@@ -1042,6 +1042,100 @@ class TestMergeForwardMedia(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(evt.media_urls), MERGE_FORWARD_MAX_MEDIA)
         self.assertIn(f"[Note: 2 additional attachment(s) omitted (limit: {MERGE_FORWARD_MAX_MEDIA})]", evt.text)
 
+    async def test_standalone_card2_stub_backfills_via_user_card_content(self) -> None:
+        stub_ws = json.dumps({
+            "title": None,
+            "elements": [[{"tag": "text", "text": "请升级至最新版本客户端，以查看内容"}]],
+        }, ensure_ascii=False)
+        card2_rest = json.dumps({
+            "schema": "2.0",
+            "header": {"title": {"tag": "plain_text", "content": "Card2 Backfill"}},
+            "body": {"elements": [{"tag": "markdown", "content": "Real Card 2.0 body"}]},
+        })
+        tr = MagicMock()
+        tr.get_message = AsyncMock(return_value=FeishuApiResult(
+            ok=True, code=0,
+            data={"items": [{"message_id": "om_card_bf", "msg_type": "interactive", "body": {"content": card2_rest}}]},
+        ))
+        adapter = _make_adapter(tr)
+        await adapter._on_ws_message(_make_ws_event(message_id="om_card_bf", msg_type="interactive", content=stub_ws))
+        tr.get_message.assert_awaited_once_with("om_card_bf")
+        self.assertEqual(adapter.handle_message.await_args.args[0].text, "Card2 Backfill\nReal Card 2.0 body")
+
+        # Raw AST json_card backfill for msg_type='card' as well
+        tr.get_message.reset_mock()
+        adapter.handle_message.reset_mock()
+        raw_ast = json.dumps({"json_card": {"body": {"tag": "body", "property": {"elements": [{"tag": "plain_text", "property": {"content": "AST Card"}}]}}}})
+        tr.get_message.return_value = FeishuApiResult(
+            ok=True, code=0,
+            data={"items": [{"message_id": "om_card_ast", "msg_type": "card", "body": {"content": raw_ast}}]},
+        )
+        await adapter._on_ws_message(_make_ws_event(message_id="om_card_ast", msg_type="card", content=stub_ws))
+        tr.get_message.assert_awaited_once_with("om_card_ast")
+        self.assertEqual(adapter.handle_message.await_args.args[0].text, "AST Card")
+
+        # When WS already contains readable card text, do NOT call get_message
+        tr.get_message.reset_mock()
+        adapter.handle_message.reset_mock()
+        await adapter._on_ws_message(_make_ws_event(message_id="om_card_ok", msg_type="interactive", content=card2_rest))
+        tr.get_message.assert_not_awaited()
+        self.assertEqual(adapter.handle_message.await_args.args[0].text, "Card2 Backfill\nReal Card 2.0 body")
+
+        # When REST backfill fails or still returns stub, keep fallback unavailable marker
+        tr_fail = MagicMock()
+        tr_fail.get_message = AsyncMock(return_value=FeishuApiResult(ok=False, code=230002, msg="forbidden"))
+        adapter_fail = _make_adapter(tr_fail)
+        await adapter_fail._on_ws_message(_make_ws_event(message_id="om_card_fail", msg_type="interactive", content=stub_ws))
+        self.assertEqual(adapter_fail.handle_message.await_args.args[0].text, "[interactive card (content unavailable)]")
+
+    def test_location_address_and_resolve_post_body_content_v2_collision(self) -> None:
+        from hermes_feishu_card2.merge_forward import describe_other_message as d, resolve_post_body
+
+        self.assertEqual(
+            d("location", json.dumps({"name": "HQ", "address": "1 Main St", "latitude": "39.9", "longitude": "116.4"})),
+            "[location: HQ, 1 Main St (39.9, 116.4)]",
+        )
+        self.assertEqual(
+            d("location", json.dumps({"name": "", "address": "1 Main St"})),
+            "[location: 1 Main St]",
+        )
+        self.assertEqual(
+            d("location", json.dumps({"name": "HQ", "address": "HQ"})),
+            "[location: HQ]",
+        )
+
+        # Top-level content_v2 with unrelated colliding sub-dict keeps top-level payload
+        payload = {"content_v2": [[{"tag": "text", "text": "hello"}]], "meta": {"files": []}}
+        self.assertIs(resolve_post_body(payload), payload)
+        text, _ = parse_inbound_post_content(json.dumps(payload))
+        self.assertEqual(text, "hello")
+
+    async def test_audio_magic_byte_sniffing(self) -> None:
+        from hermes_feishu_card2 import media as mm
+
+        async def dl(*a, **k):
+            return dl.data
+
+        with patch.object(mm, "download_message_resource", side_effect=dl), \
+                patch.object(mm, "cache_audio_from_bytes_async", AsyncMock(side_effect=lambda _d, ext=".ogg": f"/c/a{ext}")) as aud:
+            for data, ext, mime in [
+                (b"OggS\x00\x02rest", ".ogg", "audio/ogg"),
+                (b"RIFF\x00\x00\x00\x00WAVEfmt ", ".wav", "audio/wav"),
+                (b"fLaC\x00\x00\x00\x22", ".flac", "audio/flac"),
+                (b"#!AMR\nrest", ".amr", "audio/amr"),
+                (b"#!AMR-WB\nrest", ".amr", "audio/amr"),
+                (b"ID3\x04\x00rest", ".mp3", "audio/mpeg"),
+                (b"\xff\xfb\x90\x00rest", ".mp3", "audio/mpeg"),
+                (b"\xff\xf1\x50\x80rest", ".aac", "audio/aac"),
+                (b"\x00\x00\x00\x18ftypM4A rest", ".m4a", "audio/mp4"),
+                (b"\x1a\x45\xdf\xa3rest", ".webm", "audio/webm"),
+                (b"unknown-audio", ".ogg", "audio/ogg"),
+            ]:
+                dl.data = data
+                out = await mm.cache_inbound_resource(None, message_id="m", file_key="k", msg_type="audio")
+                self.assertEqual(aud.await_args.kwargs["ext"], ext)
+                self.assertEqual(out[1], mime)
+
 
 if __name__ == "__main__":
     unittest.main()

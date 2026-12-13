@@ -48,6 +48,8 @@ from .media import (
     upload_image_bytes,
 )
 from .merge_forward import (
+    INTERACTIVE_CARD_GENERIC_TEXT,
+    INTERACTIVE_CARD_UNAVAILABLE_TEXT,
     MERGE_FORWARD_FALLBACK_TEXT,
     MERGE_FORWARD_MAX_MEDIA,
     MergeForwardMediaItem,
@@ -55,6 +57,7 @@ from .merge_forward import (
     _walk_post_resources,
     describe_other_message,
     extract_interactive_card_text,
+    fetch_interactive_card_text,
     fetch_merge_forward_expansion,
     resolve_post_body,
 )
@@ -641,6 +644,15 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             post_img_keys: list[str] = []
         else:
             text, msg_kind, post_img_keys = self._extract_inbound_text(msg_type, raw_content, mentions)
+            if (
+                msg_type in {"interactive", "card"}
+                and message_id
+                and self.transport is not None
+                and text in {INTERACTIVE_CARD_UNAVAILABLE_TEXT, INTERACTIVE_CARD_GENERIC_TEXT}
+            ):
+                refetched = await fetch_interactive_card_text(self.transport, message_id)
+                if refetched:
+                    text = refetched
         if not text and msg_kind == MessageType.TEXT and not post_img_keys:
             return
 

@@ -19,6 +19,8 @@ MERGE_FORWARD_FALLBACK_TEXT = (
     "[User forwarded a merged chat history (merge_forward), but its contents "
     "could not be retrieved. Ask the user to paste the relevant text directly.]"
 )
+INTERACTIVE_CARD_GENERIC_TEXT = "[interactive card]"
+INTERACTIVE_CARD_UNAVAILABLE_TEXT = "[interactive card (content unavailable)]"
 
 _MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+\s*")
 _CARD_MAX_DEPTH = 6
@@ -296,7 +298,7 @@ def _extract_raw_card_content(payload: dict[str, Any]) -> str:
     raw_jc = payload.get("json_card")
     jc = _parse_json_dict(raw_jc) if isinstance(raw_jc, (str, dict)) else {}
     if not jc:
-        return "[interactive card]"
+        return INTERACTIVE_CARD_GENERIC_TEXT
 
     lines: list[str] = []
     header = jc.get("header")
@@ -323,7 +325,7 @@ def _extract_raw_card_content(payload: dict[str, Any]) -> str:
                 lines.append(summary_text)
 
     result = "\n".join(ln for ln in lines if ln).strip()
-    return result or "[interactive card]"
+    return result or INTERACTIVE_CARD_GENERIC_TEXT
 
 
 def _collect_card_element_lines(elem: Any, lines: list[str], depth: int = 0) -> None:
@@ -435,7 +437,7 @@ def extract_interactive_card_text(raw_content: str) -> str:
     """Extract readable plain text from Feishu Schema 1.0/2.0 or raw_card_content payloads."""
     payload = _parse_json_dict(raw_content)
     if not payload:
-        return "[interactive card]"
+        return INTERACTIVE_CARD_GENERIC_TEXT
 
     if "json_card" in payload:
         return _extract_raw_card_content(payload)
@@ -466,12 +468,12 @@ def extract_interactive_card_text(raw_content: str) -> str:
                 t for t in (_extract_inline_row_text(row, include_images=False) for row in elements) if t
             )
             if _is_legacy_upgrade_stub(non_img_text):
-                return "[interactive card (content unavailable)]"
+                return INTERACTIVE_CARD_UNAVAILABLE_TEXT
         for el in elements:
             _collect_card_element_lines(el, lines, 0)
 
     result = "\n".join(ln for ln in lines if ln).strip()
-    return result or "[interactive card]"
+    return result or INTERACTIVE_CARD_GENERIC_TEXT
 
 
 _extract_interactive_card_text = extract_interactive_card_text
@@ -612,13 +614,18 @@ def describe_other_message(msg_type: str, raw_content: str) -> str:
         return f"[shared contact: {user_label}]" if user_label else "[shared contact]"
     if t == "location":
         loc_name = str(p.get("name") or "").strip()
+        address = str(p.get("address") or "").strip()
+        if loc_name and address and address != loc_name:
+            place = f"{loc_name}, {address}"
+        else:
+            place = loc_name or address
         lat = str(p.get("latitude") or "").strip()
         lng = str(p.get("longitude") or "").strip()
         coords = f"{lat}, {lng}" if lat and lng else ""
-        if loc_name and coords:
-            return f"[location: {loc_name} ({coords})]"
-        if loc_name:
-            return f"[location: {loc_name}]"
+        if place and coords:
+            return f"[location: {place} ({coords})]"
+        if place:
+            return f"[location: {place}]"
         if coords:
             return f"[location: {coords}]"
         return "[location]"
@@ -723,6 +730,8 @@ def resolve_post_body(payload: dict[str, Any]) -> dict[str, Any]:
         candidate = payload.get(locale_key)
         if isinstance(candidate, dict):
             return candidate
+    if isinstance(payload.get("content_v2"), list):
+        return payload
     first_dict = next(
         (v for v in payload.values() if isinstance(v, dict) and any(k in v for k in ("content", "content_v2", "files"))),
         None,
@@ -1002,18 +1011,10 @@ def expand_merge_forward_items(
     return MergeForwardExpansion(transcript or None, media if transcript else [], omitted if transcript else 0)
 
 
-async def fetch_merge_forward_expansion(
-    transport: Any,
-    message_id: str,
-    *,
-    post_parser: Callable[[str], tuple[str, list[str]]],
-    max_chars: int = MERGE_FORWARD_MAX_CHARS,
-    max_media: int = MERGE_FORWARD_MAX_MEDIA,
-) -> MergeForwardExpansion:
-    """Fetch a ``merge_forward`` via REST; returns transcript and downloadable media."""
-    empty = MergeForwardExpansion(None, [])
+async def _fetch_message_items(transport: Any, message_id: str, *, label: str) -> Optional[list[Any]]:
+    """Call ``im.v1.message.get`` with ``card_msg_content_type=user_card_content`` and return items."""
     if transport is None or not message_id:
-        return empty
+        return None
     try:
         if hasattr(transport, "get_message"):
             res = await transport.get_message(message_id)
@@ -1025,20 +1026,57 @@ async def fetch_merge_forward_expansion(
                 queries=[("card_msg_content_type", "user_card_content")],
             )
     except Exception as exc:
-        logger.warning("[feishu_card2] Failed to fetch merge_forward message %s: %s", message_id, exc)
-        return empty
+        logger.warning("[feishu_card2] Failed to fetch %s message %s: %s", label, message_id, exc)
+        return None
 
     if not getattr(res, "ok", False):
         logger.warning(
-            "[feishu_card2] Failed to fetch merge_forward message %s: code=%s msg=%s",
+            "[feishu_card2] Failed to fetch %s message %s: code=%s msg=%s",
+            label,
             message_id,
             getattr(res, "code", None),
             getattr(res, "msg", None),
         )
-        return empty
+        return None
 
     items = _field(getattr(res, "data", None), "items")
-    if not isinstance(items, list):
+    return items if isinstance(items, list) and items else None
+
+
+async def fetch_interactive_card_text(transport: Any, message_id: str) -> Optional[str]:
+    """Backfill a standalone Card 2.0 message via ``im.v1.message.get`` (``user_card_content``)."""
+    items = await _fetch_message_items(transport, message_id, label="interactive")
+    if not items:
+        return None
+    target = next((it for it in items if str(_field(it, "message_id") or "").strip() == message_id), items[0])
+    body = _field(target, "body")
+    raw_content = _field(body, "content") if body is not None else None
+    if raw_content is None:
+        raw_content = _field(target, "content", "")
+    if isinstance(raw_content, (dict, list)):
+        raw_content = json.dumps(raw_content, ensure_ascii=False)
+    elif raw_content is None:
+        raw_content = ""
+    else:
+        raw_content = str(raw_content)
+    parsed = extract_interactive_card_text(raw_content)
+    if not parsed or parsed in {INTERACTIVE_CARD_UNAVAILABLE_TEXT, INTERACTIVE_CARD_GENERIC_TEXT}:
+        return None
+    return parsed
+
+
+async def fetch_merge_forward_expansion(
+    transport: Any,
+    message_id: str,
+    *,
+    post_parser: Callable[[str], tuple[str, list[str]]],
+    max_chars: int = MERGE_FORWARD_MAX_CHARS,
+    max_media: int = MERGE_FORWARD_MAX_MEDIA,
+) -> MergeForwardExpansion:
+    """Fetch a ``merge_forward`` via REST; returns transcript and downloadable media."""
+    empty = MergeForwardExpansion(None, [])
+    items = await _fetch_message_items(transport, message_id, label="merge_forward")
+    if not items:
         return empty
     return expand_merge_forward_items(
         items, message_id, post_parser=post_parser, max_chars=max_chars, max_media=max_media,

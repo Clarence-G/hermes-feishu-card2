@@ -76,6 +76,29 @@ def _sniff_image_ext_and_mime(data: bytes) -> tuple[str, str]:
     return ".png", "image/png"
 
 
+def _sniff_audio_ext_and_mime(data: bytes) -> Optional[tuple[str, str]]:
+    """Detect audio ext/MIME from magic bytes when known."""
+    if data[:4] == b"OggS":
+        return ".ogg", "audio/ogg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return ".wav", "audio/wav"
+    if data[:4] == b"fLaC":
+        return ".flac", "audio/flac"
+    if data[:6] == b"#!AMR\n" or data[:9] == b"#!AMR-WB\n":
+        return ".amr", "audio/amr"
+    if data[:3] == b"ID3":
+        return ".mp3", "audio/mpeg"
+    if len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0:
+        if (data[1] & 0x06) == 0x00:
+            return ".aac", "audio/aac"
+        return ".mp3", "audio/mpeg"
+    if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in {b"M4A ", b"M4B ", b"isom", b"mp42"}:
+        return ".m4a", "audio/mp4"
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return ".webm", "audio/webm"
+    return None
+
+
 def _safe_filename(file_name: Optional[str], fallback: str) -> str:
     """Return a sanitized single-segment filename, falling back on empty/traversal names."""
     cleaned = (file_name or "").strip()
@@ -169,9 +192,14 @@ async def cache_inbound_resource(
         path = await cache_image_from_bytes_async(data, ext=ext)
         return path, mime
     if msg_type == "audio":
-        ext = (Path(file_name).suffix.lower() if file_name else "") or ".ogg"
+        sniffed = _sniff_audio_ext_and_mime(data)
+        ext = (sniffed[0] if sniffed else "") or (Path(file_name).suffix.lower() if file_name else "") or ".ogg"
         path = await cache_audio_from_bytes_async(data, ext=ext)
-        mime = _AUDIO_EXT_MIME_MAP.get(Path(path).suffix.lower()) or mimetypes.guess_type(path)[0] or "audio/ogg"
+        mime = (
+            _AUDIO_EXT_MIME_MAP.get(Path(path).suffix.lower())
+            or mimetypes.guess_type(path)[0]
+            or (sniffed[1] if sniffed else "audio/ogg")
+        )
         if not mime.startswith("audio/"):
             mime = "audio/ogg"
         return path, mime
