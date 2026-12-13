@@ -63,7 +63,24 @@ def _sniff_image_ext_and_mime(data: bytes) -> tuple[str, str]:
         return ".webp", "image/webp"
     if data[:2] == b"BM":
         return ".bmp", "image/bmp"
+    if data[:4] in {b"II*\x00", b"MM\x00*"}:
+        return ".tiff", "image/tiff"
+    if data[:4] == b"\x00\x00\x01\x00":
+        return ".ico", "image/x-icon"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12]
+        if brand in {b"avif", b"avis"}:
+            return ".avif", "image/avif"
+        if brand in {b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"}:
+            return ".heic", "image/heic"
     return ".png", "image/png"
+
+
+def _safe_filename(file_name: Optional[str], fallback: str) -> str:
+    """Return a sanitized single-segment filename, falling back on empty/traversal names."""
+    cleaned = (file_name or "").strip()
+    name = Path(cleaned).name if cleaned else ""
+    return fallback if name in {"", ".", ".."} else name
 
 
 def map_feishu_file_type(file_path: Path, explicit: Optional[str] = None) -> str:
@@ -163,12 +180,13 @@ async def cache_inbound_resource(
         if cache_video_from_bytes_async is not None:
             path = await cache_video_from_bytes_async(data, ext=ext)
         else:
-            path = await cache_document_from_bytes_async(data, Path(file_name or f"{file_key}{ext}").name)
-        mime = _VIDEO_EXT_MIME_MAP.get(ext) or mimetypes.guess_type(f"video{ext}")[0] or "video/mp4"
+            path = await cache_document_from_bytes_async(data, _safe_filename(file_name, f"{file_key}{ext}"))
+        cached_ext = Path(path).suffix.lower() or ext
+        mime = _VIDEO_EXT_MIME_MAP.get(cached_ext) or mimetypes.guess_type(path)[0] or "video/mp4"
         if not mime.startswith("video/"):
             mime = "video/mp4"
         return path, mime
-    safe_name = Path(file_name or f"{file_key}.bin").name
+    safe_name = _safe_filename(file_name, f"{file_key}.bin")
     path = await cache_document_from_bytes_async(data, safe_name)
     guessed, _ = mimetypes.guess_type(safe_name)
     return path, guessed or "application/octet-stream"

@@ -691,6 +691,8 @@ class TestMergeForwardMedia(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(evt.text.startswith(MERGE_FORWARD_HEADER))
         self.assertEqual(evt.media_urls, ["/tmp/img_1", "/tmp/a_1", "/tmp/m_1"])
         self.assertEqual(evt.media_types, ["image/jpeg", "audio/ogg", "video/mp4"])
+        self.assertIn("[Note: 2 attachment(s) could not be downloaded: media:vid_1, report.pdf]", evt.text)
+        self.assertIsNone(CJK_RE.search(evt.text))
 
     async def test_cache_inbound_resource_routing(self) -> None:
         from hermes_feishu_card2 import media as mm
@@ -762,6 +764,283 @@ class TestMergeForwardMedia(unittest.IsolatedAsyncioTestCase):
         a = _make_adapter(None)
         self.assertEqual(a._extract_inbound_text("audio", "{}", [])[1], MessageType.VOICE)
         self.assertEqual(a._extract_inbound_text("media", "{}", [])[1], MessageType.VIDEO)
+
+    async def test_standalone_post_video_only_and_content_v2_and_folders(self) -> None:
+        tr = MagicMock()
+        adapter = _make_adapter(tr)
+
+        async def fake_cache(_tr, *, message_id, file_key, msg_type, file_name=None):
+            mime = {"image": "image/png", "media": "video/mp4", "file": "text/plain"}[msg_type]
+            return f"/tmp/{file_key}", mime
+
+        # 1. Video-only standalone post must NOT be dropped and must download video.
+        video_only_post = json.dumps({"zh_cn": {"title": "", "content": [[{"tag": "media", "file_key": "vid_only_1"}]]}})
+        with patch("hermes_feishu_card2.adapter.cache_inbound_resource", side_effect=fake_cache) as m:
+            await adapter._on_ws_message(_make_ws_event(message_id="om_vid_post", msg_type="post", content=video_only_post))
+        m.assert_awaited_once()
+        evt = adapter.handle_message.await_args.args[0]
+        self.assertEqual(evt.text, "[video]")
+        self.assertEqual(evt.media_urls, ["/tmp/vid_only_1"])
+        self.assertEqual(evt.media_types, ["video/mp4"])
+
+        # 2. content_v2-only standalone post (text + image)
+        adapter.handle_message.reset_mock()
+        cv2_post = json.dumps({
+            "content_v2": [
+                [{"tag": "text", "text": "From v2"}, {"tag": "hr"}],
+                [{"tag": "at", "user_id": "all", "user_name": ""}, {"tag": "img", "image_key": "img_v2_1"}],
+            ]
+        })
+        with patch("hermes_feishu_card2.adapter.cache_inbound_resource", side_effect=fake_cache):
+            await adapter._on_ws_message(_make_ws_event(message_id="om_cv2", msg_type="post", content=cv2_post))
+        evt2 = adapter.handle_message.await_args.args[0]
+        self.assertIn("From v2---", evt2.text)
+        self.assertIn("@all", evt2.text)
+        self.assertEqual(evt2.media_urls, ["/tmp/img_v2_1"])
+
+        # 3. Folder-only post renders [folder: docs] and does not download folder.
+        adapter.handle_message.reset_mock()
+        folder_post = json.dumps({
+            "title": "",
+            "content": [],
+            "files": [{"file_key": "dir_1", "file_name": "docs", "is_folder": True}],
+        })
+        with patch("hermes_feishu_card2.adapter.cache_inbound_resource", side_effect=fake_cache) as m3:
+            await adapter._on_ws_message(_make_ws_event(message_id="om_dir_post", msg_type="post", content=folder_post))
+        m3.assert_not_awaited()
+        self.assertEqual(adapter.handle_message.await_args.args[0].text, "[folder: docs]")
+
+        # 4. merge_forward child post with content_v2 + folder + @_user_1 at-mention
+        mf_items = [
+            {
+                "message_id": "c_cv2",
+                "upper_message_id": "om_root_cv2",
+                "create_time": "1",
+                "msg_type": "post",
+                "sender": {"name": "Alice"},
+                "mentions": [{"key": "@_user_1", "name": "Bob"}],
+                "body": {
+                    "content": json.dumps({
+                        "zh_cn": {
+                            "title": "",
+                            "content_v2": [[{"tag": "at", "user_id": "@_user_1", "user_name": ""}, {"tag": "img", "image_key": "img_cv2"}]],
+                            "files": [{"file_key": "dir_2", "file_name": "Specs", "is_folder": True}],
+                        }
+                    })
+                },
+            }
+        ]
+        exp = expand_merge_forward_items(mf_items, "om_root_cv2", post_parser=parse_inbound_post_content)
+        self.assertIn("[Alice] @Bob [image] [folder: Specs]", exp.transcript or "")
+        self.assertEqual([(mi.msg_type, mi.file_key) for mi in exp.media], [("image", "img_cv2")])
+
+    def test_bilingual_post_scopes_resources_to_active_locale(self) -> None:
+        raw = json.dumps({
+            "zh_cn": {
+                "title": "中文标题",
+                "content": [[{"tag": "img", "image_key": "img_zh"}]],
+                "files": [{"file_key": "file_zh", "file_name": "zh.pdf"}],
+            },
+            "en_us": {
+                "title": "English Title",
+                "content": [[{"tag": "img", "image_key": "img_en"}]],
+                "files": [{"file_key": "file_en", "file_name": "en.pdf"}],
+            },
+        })
+        from hermes_feishu_card2.merge_forward import _walk_post_resources
+
+        self.assertEqual(sorted(_walk_post_resources(raw)), [("file", "file_zh", "zh.pdf"), ("image", "img_zh", None)])
+        a = _make_adapter(None)
+        text, _kind, imgs = a._extract_inbound_text("post", raw, [])
+        self.assertIn("**中文标题**", text)
+        self.assertIn("[file: zh.pdf]", text)
+        self.assertNotIn("en.pdf", text)
+        self.assertEqual(imgs, ["img_zh"])
+
+    def test_standalone_interactive_and_card_and_extended_components(self) -> None:
+        a = _make_adapter(None)
+        card2_payload = json.dumps({
+            "schema": "2.0",
+            "header": {"title": {"tag": "plain_text", "content": "Report"}, "subtitle": {"tag": "plain_text", "content": "Daily"}},
+            "body": {
+                "elements": [
+                    {"tag": "img", "alt": {"tag": "plain_text", "content": "Chart"}},
+                    {"tag": "img_combination", "img_list": [{"img_key": "a"}, {"img_key": "b"}]},
+                    {
+                        "tag": "table",
+                        "columns": [{"name": "svc", "display_name": "Service"}, {"name": "st", "display_name": "Status"}],
+                        "rows": [{"svc": "api", "st": {"tag": "plain_text", "content": "ok"}}],
+                    },
+                    {
+                        "tag": "interactive_container",
+                        "elements": [{"tag": "markdown", "content": "Inside container"}],
+                    },
+                    {"tag": "action", "actions": [{"tag": "button", "text": {"tag": "plain_text", "content": "Approve"}}]},
+                    {"tag": "chart", "chart_spec": {"title": {"text": "Latency"}}},
+                    {"tag": "person", "name": "Alice"},
+                    {"tag": "person_list", "persons": [{"name": "Bob"}, {"user_id": "ou_3"}]},
+                    {"tag": "hr"},
+                    [{"tag": "text", "text": "hi"}, {"tag": "emotion", "emoji_type": "THUMBSUP"}],
+                ]
+            },
+        })
+        for mtype in ("interactive", "card"):
+            text, kind, imgs = a._extract_inbound_text(mtype, card2_payload, [])
+            self.assertEqual(kind, MessageType.TEXT)
+            self.assertEqual(imgs, [])
+            self.assertIn("Report\nDaily", text)
+            self.assertIn("[image: Chart]", text)
+            self.assertIn("[images x2]", text)
+            self.assertIn("Service | Status\napi | ok", text)
+            self.assertIn("Inside container", text)
+            self.assertIn("Approve", text)
+            self.assertIn("[chart: Latency]", text)
+            self.assertIn("[person: Alice]", text)
+            self.assertIn("[persons: Bob, ou_3]", text)
+            self.assertIn("---", text)
+            self.assertIn("hi:THUMBSUP:", text)
+
+        # Downgrade stub on standalone interactive message
+        stub_payload = json.dumps({
+            "title": None,
+            "elements": [[{"tag": "text", "text": "请升级至最新版本客户端，以查看内容"}]],
+        })
+        self.assertEqual(a._extract_inbound_text("interactive", stub_payload, [])[0], "[interactive card (content unavailable)]")
+
+        # Raw AST with header.subtitle, code_block, table, img, and block markdown children
+        raw_ast = json.dumps({
+            "json_card": {
+                "header": {"property": {"title": {"content": "AST"}, "subtitle": {"content": "Sub"}}},
+                "body": {
+                    "tag": "body",
+                    "property": {
+                        "elements": [
+                            {
+                                "tag": "markdown",
+                                "property": {
+                                    "elements": [
+                                        {"tag": "p", "property": {"elements": [{"tag": "plain_text", "property": {"content": "Para 1"}}]}},
+                                        {"tag": "code_block", "property": {"language": "py", "content": "x = 1"}},
+                                    ]
+                                },
+                            },
+                            {"tag": "img", "property": {"alt": {"content": "pic"}}},
+                        ]
+                    },
+                },
+            }
+        })
+        ast_text, _, _ = a._extract_inbound_text("interactive", raw_ast, [])
+        self.assertIn("AST\nSub\nPara 1\n```py\nx = 1\n```\n[image: pic]", ast_text)
+
+    def test_unified_share_location_system_todo_vote_and_fmt_ms(self) -> None:
+        from hermes_feishu_card2.merge_forward import _fmt_ms, describe_other_message as d
+
+        a = _make_adapter(None)
+        # _fmt_ms ignores 0 / negative / empty and handles 10-digit seconds
+        self.assertEqual(_fmt_ms("0"), "")
+        self.assertEqual(_fmt_ms(0), "")
+        self.assertEqual(_fmt_ms(-100), "")
+        self.assertEqual(_fmt_ms("1608265395"), "2020-12-18 04:23 UTC")
+
+        # share_chat with chat_id only, share_user with user_id, location with coords, system with template
+        sc = json.dumps({"chat_id": "oc_123"})
+        su = json.dumps({"user_id": "ou_456"})
+        loc_full = json.dumps({"name": "HQ", "latitude": "39.9", "longitude": "116.4"})
+        loc_coords = json.dumps({"latitude": "39.9", "longitude": "116.4"})
+        sys_tpl = json.dumps({"template": "{from_user} invited {to_chatters}", "from_user": ["Alice"], "to_chatters": ["Bob", "Carol"]})
+        sys_empty = json.dumps({})
+
+        for mtype, payload, expected in [
+            ("share_chat", sc, "[shared chat: oc_123]"),
+            ("share_user", su, "[shared contact: ou_456]"),
+            ("location", loc_full, "[location: HQ (39.9, 116.4)]"),
+            ("location", loc_coords, "[location: 39.9, 116.4]"),
+            ("system", sys_tpl, "[system: Alice invited Bob, Carol]"),
+            ("system", sys_empty, "[system message]"),
+        ]:
+            self.assertEqual(d(mtype, payload), expected)
+            self.assertEqual(a._extract_inbound_text(mtype, payload, [])[0], expected)
+
+        # todo: keeps both summary.title and rich-text summary.content (at + a) and omits due_time == "0"
+        todo_raw = json.dumps({
+            "summary": {
+                "title": "Sprint",
+                "content": [[{"tag": "text", "text": "Fix "}, {"tag": "at", "user_name": "Alice"}, {"tag": "a", "text": "PR", "href": "https://x.y"}]],
+            },
+            "due_time": "0",
+        })
+        self.assertEqual(d("todo", todo_raw), "[task: Sprint — Fix @Alice[PR](https://x.y)]")
+
+        # vote: empty topic has no leading separator, supports dict options
+        vote_raw = json.dumps({"topic": "", "options": [{"text": "Yes"}, "No"]})
+        self.assertEqual(d("vote", vote_raw), "[vote: options: Yes, No]")
+
+    def test_merge_forward_truncation_drops_omitted_entry_media_and_adds_cap_note(self) -> None:
+        # 1. Truncation before media collection: truncated item's image must not be in exp.media
+        items = [
+            _child("c1", "text", {"text": "x" * 70}, 1),
+            _child("c2", "image", {"image_key": "img_should_not_dl"}, 2),
+        ]
+        exp = expand_merge_forward_items(items, "om_root", post_parser=parse_inbound_post_content, max_chars=110)
+        self.assertIsNotNone(exp.transcript)
+        self.assertTrue((exp.transcript or "").endswith(MERGE_FORWARD_TRUNCATION_MARKER))
+        self.assertEqual(exp.media, [])
+
+        # 2. Media cap note appended when omitted > 0 and stays within max_chars with no CJK
+        many_imgs = [_child(f"ci_{i}", "image", {"image_key": f"ik_{i}"}, i) for i in range(5)]
+        exp2 = expand_merge_forward_items(many_imgs, "om_root", post_parser=parse_inbound_post_content, max_media=2, max_chars=500)
+        self.assertEqual(len(exp2.media), 2)
+        self.assertEqual(exp2.omitted_media, 3)
+        self.assertIn("[Note: 3 additional attachment(s) omitted (limit: 2)]", exp2.transcript or "")
+        self.assertLessEqual(len(exp2.transcript or ""), 500)
+        self.assertIsNone(CJK_RE.search(exp2.transcript or ""))
+
+    async def test_media_sniffing_safe_filename_and_post_media_cap(self) -> None:
+        from hermes_feishu_card2 import media as mm
+
+        async def dl(*a, **k):
+            return dl.data
+
+        with patch.object(mm, "download_message_resource", side_effect=dl), \
+                patch.object(mm, "cache_image_from_bytes_async", AsyncMock(return_value="/c/x.bin")) as img, \
+                patch.object(mm, "cache_video_from_bytes_async", AsyncMock(return_value="/c/v.mov")), \
+                patch.object(mm, "cache_document_from_bytes_async", AsyncMock(return_value="/c/k.bin")) as doc:
+            for data, ext, mime in [
+                (b"II*\x00rest", ".tiff", "image/tiff"),
+                (b"MM\x00*rest", ".tiff", "image/tiff"),
+                (b"\x00\x00\x01\x00rest", ".ico", "image/x-icon"),
+                (b"\x00\x00\x00\x18ftypavifrest", ".avif", "image/avif"),
+                (b"\x00\x00\x00\x18ftypheicrest", ".heic", "image/heic"),
+            ]:
+                dl.data = data
+                out = await mm.cache_inbound_resource(None, message_id="m", file_key="k", msg_type="image")
+                self.assertEqual(img.await_args.kwargs["ext"], ext)
+                self.assertEqual(out[1], mime)
+
+            # Video MIME derived from cached path suffix (.mov -> video/quicktime)
+            dl.data = b"video"
+            v_out = await mm.cache_inbound_resource(None, message_id="m", file_key="k", msg_type="media", file_name="clip.mp4")
+            self.assertEqual(v_out[1], "video/quicktime")
+
+            # Boundary file_names ("/", ".", "..") fall back safely to "<file_key>.bin"
+            for bad_name in ("/", ".", "..", "   "):
+                await mm.cache_inbound_resource(None, message_id="m", file_key="k_safe", msg_type="file", file_name=bad_name)
+                self.assertEqual(doc.await_args.args[1], "k_safe.bin")
+
+        # Standalone post with 12 images caps at MERGE_FORWARD_MAX_MEDIA (10) and notes omission
+        tr = MagicMock()
+        adapter = _make_adapter(tr)
+        post_12 = json.dumps({"content": [[{"tag": "img", "image_key": f"i_{n}"} for n in range(12)]]})
+
+        async def fake_cache(_tr, *, message_id, file_key, msg_type, file_name=None):
+            return f"/tmp/{file_key}.png", "image/png"
+
+        with patch("hermes_feishu_card2.adapter.cache_inbound_resource", side_effect=fake_cache):
+            await adapter._on_ws_message(_make_ws_event(message_id="om_p12", msg_type="post", content=post_12))
+        evt = adapter.handle_message.await_args.args[0]
+        self.assertEqual(len(evt.media_urls), MERGE_FORWARD_MAX_MEDIA)
+        self.assertIn(f"[Note: 2 additional attachment(s) omitted (limit: {MERGE_FORWARD_MAX_MEDIA})]", evt.text)
 
 
 if __name__ == "__main__":

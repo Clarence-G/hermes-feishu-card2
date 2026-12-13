@@ -36,6 +36,7 @@ class MergeForwardMediaItem:
 class MergeForwardExpansion:
     transcript: Optional[str]
     media: list = field(default_factory=list)
+    omitted_media: int = 0
 
 
 def _field(obj: Any, key: str, default: Any = None) -> Any:
@@ -110,6 +111,11 @@ def _extract_text_obj(val: Any) -> str:
     return ""
 
 
+_AST_BLOCK_TAGS = frozenset(
+    {"p", "paragraph", "ul", "ol", "li", "blockquote", "heading", "h1", "h2", "h3", "h4", "h5", "h6", "code_block", "hr", "table", "div"}
+)
+
+
 def _extract_inline_row_text(row: list[Any], *, include_images: bool = True) -> str:
     parts: list[str] = []
     for elem in row:
@@ -134,9 +140,54 @@ def _extract_inline_row_text(row: list[Any], *, include_images: bool = True) -> 
             code = str(elem.get("text") or elem.get("content") or "").strip()
             if code:
                 parts.append(code)
+        elif tag == "emotion":
+            emoji = str(elem.get("emoji_type") or "").strip()
+            if emoji:
+                parts.append(f":{emoji}:")
+        elif tag == "hr":
+            parts.append("---")
         elif tag == "img" and include_images:
             parts.append("[image]")
     return "".join(parts).strip()
+
+
+def _format_card_table(columns: Any, rows: Any) -> str:
+    """Format a Card 2.0 table element into readable pipe-delimited rows."""
+    col_keys: list[str] = []
+    headers: list[str] = []
+    if isinstance(columns, list):
+        for col in columns:
+            if not isinstance(col, dict):
+                continue
+            key = str(col.get("name") or col.get("data_index") or "").strip()
+            label = _extract_text_obj(col.get("display_name")) or _extract_text_obj(col.get("title")) or key
+            if key or label:
+                col_keys.append(key)
+                headers.append(label or key)
+
+    def _cell_text(val: Any) -> str:
+        if val is None:
+            return ""
+        if isinstance(val, dict):
+            return _extract_text_obj(val) or _flatten_text(val)
+        if isinstance(val, list):
+            return _flatten_text(val)
+        return str(val).strip()
+
+    lines: list[str] = []
+    if any(headers):
+        lines.append(" | ".join(headers))
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict):
+                cells = [_cell_text(row.get(k)) for k in col_keys] if col_keys else [_cell_text(v) for v in row.values()]
+            elif isinstance(row, list):
+                cells = [_cell_text(v) for v in row]
+            else:
+                continue
+            if any(cells):
+                lines.append(" | ".join(cells))
+    return "\n".join(lines).strip()
 
 
 def _is_legacy_upgrade_stub(text: str) -> bool:
@@ -159,6 +210,8 @@ def _extract_raw_card_ast_node(node: Any, depth: int = 0) -> str:
 
     if tag == "br":
         return "\n"
+    if tag == "hr":
+        return "\n---\n"
     if tag == "code_span":
         content = str(prop.get("content") or prop.get("text") or "")
         return f"`{content}`" if content else ""
@@ -168,6 +221,11 @@ def _extract_raw_card_ast_node(node: Any, depth: int = 0) -> str:
         label = str(prop.get("content") or prop.get("text") or "").strip()
         href = str(prop.get("href") or prop.get("url") or "").strip()
         return f"[{label}]({href})" if href and label else (href or label)
+    if tag == "img":
+        alt = _extract_text_obj(prop.get("alt") or node.get("alt"))
+        return f"[image: {alt}]" if alt else "[image]"
+    if tag == "table":
+        return _format_card_table(prop.get("columns") or node.get("columns"), prop.get("rows") or node.get("rows"))
 
     sub_elements = prop.get("elements")
     if not isinstance(sub_elements, list):
@@ -177,8 +235,41 @@ def _extract_raw_card_ast_node(node: Any, depth: int = 0) -> str:
     if not isinstance(sub_elements, list):
         sub_elements = node.get("columns")
 
+    if tag == "code_block":
+        lang = str(prop.get("language") or node.get("language") or "").strip()
+        code = str(prop.get("content") or prop.get("text") or node.get("content") or node.get("text") or "")
+        if not code and isinstance(sub_elements, list):
+            code = "".join(_extract_raw_card_ast_node(sub, depth + 1) for sub in sub_elements)
+        return f"\n```{lang}\n{code}\n```\n" if code else ""
+
     if tag == "markdown" and isinstance(sub_elements, list):
-        return "".join(_extract_raw_card_ast_node(sub, depth + 1) for sub in sub_elements).strip()
+        has_block = any(
+            isinstance(sub, dict) and str(sub.get("tag") or "").lower() in _AST_BLOCK_TAGS
+            for sub in sub_elements
+        )
+        if not has_block:
+            return "".join(_extract_raw_card_ast_node(sub, depth + 1) for sub in sub_elements).strip()
+        chunks: list[str] = []
+        inline_buf: list[str] = []
+        for sub in sub_elements:
+            sub_tag = str(sub.get("tag") or "").lower() if isinstance(sub, dict) else ""
+            rendered = _extract_raw_card_ast_node(sub, depth + 1)
+            if sub_tag in _AST_BLOCK_TAGS:
+                if inline_buf:
+                    inline_text = "".join(inline_buf).strip()
+                    if inline_text:
+                        chunks.append(inline_text)
+                    inline_buf.clear()
+                blk = rendered.strip()
+                if blk:
+                    chunks.append(blk)
+            else:
+                inline_buf.append(rendered)
+        if inline_buf:
+            inline_text = "".join(inline_buf).strip()
+            if inline_text:
+                chunks.append(inline_text)
+        return "\n".join(chunks).strip()
 
     parts: list[str] = []
     if tag == "collapsible_panel":
@@ -214,6 +305,9 @@ def _extract_raw_card_content(payload: dict[str, Any]) -> str:
         ht = _extract_text_obj(hdr_prop.get("title"))
         if ht:
             lines.append(ht)
+        hs = _extract_text_obj(hdr_prop.get("subtitle"))
+        if hs:
+            lines.append(hs)
 
     body = jc.get("body")
     if isinstance(body, dict):
@@ -272,6 +366,55 @@ def _collect_card_element_lines(elem: Any, lines: list[str], depth: int = 0) -> 
                         note_parts.append(sub_text)
         if note_parts:
             lines.append(" ".join(note_parts))
+    elif tag == "img":
+        alt = _extract_text_obj(elem.get("alt"))
+        lines.append(f"[image: {alt}]" if alt else "[image]")
+    elif tag == "img_combination":
+        imgs = elem.get("img_list")
+        lines.append(f"[images x{len(imgs)}]" if isinstance(imgs, list) and imgs else "[images]")
+    elif tag == "table":
+        tbl = _format_card_table(elem.get("columns"), elem.get("rows"))
+        if tbl:
+            lines.append(tbl)
+    elif tag == "action":
+        labels = [
+            lbl
+            for act in (elem.get("actions") or ())
+            if isinstance(act, dict)
+            for lbl in (_extract_text_obj(act.get("text")),)
+            if lbl
+        ]
+        if labels:
+            lines.append(" | ".join(labels))
+    elif tag == "button":
+        btn_text = _extract_text_obj(elem.get("text"))
+        if btn_text:
+            lines.append(btn_text)
+    elif tag == "chart":
+        spec = elem.get("chart_spec")
+        title = ""
+        if isinstance(spec, dict):
+            raw_title = spec.get("title")
+            title = _extract_text_obj(raw_title.get("text") if isinstance(raw_title, dict) else raw_title)
+        lines.append(f"[chart: {title}]" if title else "[chart]")
+    elif tag == "person":
+        label = str(elem.get("name") or elem.get("user_name") or elem.get("user_id") or "").strip()
+        lines.append(f"[person: {label}]" if label else "[person]")
+    elif tag == "person_list":
+        persons = elem.get("persons")
+        if isinstance(persons, list) and persons:
+            labels = [
+                str(p.get("name") or p.get("user_name") or p.get("user_id") or "").strip()
+                if isinstance(p, dict)
+                else str(p or "").strip()
+                for p in persons
+            ]
+            labels = [x for x in labels if x]
+            lines.append(f"[persons: {', '.join(labels)}]" if labels else f"[persons x{len(persons)}]")
+        else:
+            lines.append("[persons]")
+    elif tag == "hr":
+        lines.append("---")
     elif tag == "collapsible_panel":
         hdr = elem.get("header")
         if isinstance(hdr, dict):
@@ -283,12 +426,13 @@ def _collect_card_element_lines(elem: Any, lines: list[str], depth: int = 0) -> 
     elif tag == "column_set":
         for col in elem.get("columns") or ():
             _collect_card_element_lines(col, lines, depth + 1)
-    elif tag in {"column", "form"}:
+    elif tag in {"column", "form", "interactive_container"}:
         for sub in elem.get("elements") or ():
             _collect_card_element_lines(sub, lines, depth + 1)
 
 
-def _extract_interactive_card_text(raw_content: str) -> str:
+def extract_interactive_card_text(raw_content: str) -> str:
+    """Extract readable plain text from Feishu Schema 1.0/2.0 or raw_card_content payloads."""
     payload = _parse_json_dict(raw_content)
     if not payload:
         return "[interactive card]"
@@ -330,6 +474,9 @@ def _extract_interactive_card_text(raw_content: str) -> str:
     return result or "[interactive card]"
 
 
+_extract_interactive_card_text = extract_interactive_card_text
+
+
 def _extract_child_text(
     item: Any,
     *,
@@ -369,14 +516,24 @@ def _extract_child_text(
     if msg_type == "post":
         text, img_keys = post_parser(raw_content)
         text = _replace_mentions(text, mention_map) if text else ""
+        resources = _walk_post_resources(raw_content)
+        unique_imgs: list[str] = []
+        seen_imgs: set[str] = set()
+        for k in [str(x).strip() for x in img_keys] + [k for t, k, _n in resources if t == "image"]:
+            if k and k not in seen_imgs:
+                seen_imgs.add(k)
+                unique_imgs.append(k)
         markers: list[str] = []
-        if img_keys:
-            markers.append("[image]" if len(img_keys) == 1 else f"[image x{len(img_keys)}]")
-        n_video = len(_extract_post_media_keys(raw_content))
+        if unique_imgs:
+            markers.append("[image]" if len(unique_imgs) == 1 else f"[image x{len(unique_imgs)}]")
+        n_video = sum(1 for t, _k, _n in resources if t == "media")
         if n_video:
             markers.append("[video]" if n_video == 1 else f"[video x{n_video}]")
-        for _k, fname in _extract_post_files(raw_content):
-            markers.append(f"[file: {fname}]" if fname else "[file]")
+        for t, _k, fname in resources:
+            if t == "file":
+                markers.append(f"[file: {fname}]" if fname else "[file]")
+        for folder_name in _extract_post_folders(raw_content):
+            markers.append(f"[folder: {folder_name}]" if folder_name else "[folder]")
         if markers:
             marker = " ".join(markers)
             return f"{text} {marker}" if text else marker
@@ -394,22 +551,8 @@ def _extract_child_text(
         parsed = _parse_json_dict(raw_content)
         file_name = str(parsed.get("file_name") or "").strip()
         return f"[video: {file_name}]" if file_name else "[video]"
-    if msg_type == "sticker":
-        return "[sticker]"
     if msg_type in {"interactive", "card"}:
-        return _extract_interactive_card_text(raw_content)
-    if msg_type == "share_chat":
-        parsed = _parse_json_dict(raw_content)
-        chat_label = str(parsed.get("chat_name") or parsed.get("name") or parsed.get("chat_id") or "").strip()
-        return f"[shared chat: {chat_label}]" if chat_label else "[shared chat]"
-    if msg_type == "share_user":
-        return "[shared contact]"
-    if msg_type == "location":
-        parsed = _parse_json_dict(raw_content)
-        loc_name = str(parsed.get("name") or "").strip()
-        return f"[location: {loc_name}]" if loc_name else "[location]"
-    if msg_type == "system":
-        return "[system message]"
+        return extract_interactive_card_text(raw_content)
     if msg_type == "merge_forward":
         return "[nested forwarded chat]"
     if msg_type:
@@ -435,10 +578,19 @@ def _flatten_text(val: Any, depth: int = 0) -> str:
 
 
 def _fmt_ms(val: Any) -> str:
+    if val is None or isinstance(val, bool):
+        return ""
+    try:
+        ts = int(val) if isinstance(val, (int, float)) else int(str(val).strip())
+    except (TypeError, ValueError):
+        return ""
+    if ts <= 0:
+        return ""
+    seconds = ts / 1000.0 if ts >= 10_000_000_000 else float(ts)
     try:
         from datetime import datetime, timezone
 
-        return datetime.fromtimestamp(int(str(val)) / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     except (TypeError, ValueError, OverflowError, OSError):
         return ""
 
@@ -446,11 +598,46 @@ def _fmt_ms(val: Any) -> str:
 def describe_other_message(msg_type: str, raw_content: str) -> str:
     """Readable one-line description for message types without a dedicated renderer.
 
-    Covers folder, hongbao, video_chat, todo, vote, calendar shares, and unknown future types,
+    Covers share_chat, share_user, location, system, sticker, folder, hongbao,
+    video_chat, todo, vote, calendar shares, and unknown future types,
     so they never degrade to raw JSON or an opaque ``[xxx message]``.
     """
     t = (msg_type or "").strip().lower()
     p = _parse_json_dict(raw_content)
+    if t == "share_chat":
+        chat_label = str(p.get("chat_name") or p.get("name") or p.get("chat_id") or "").strip()
+        return f"[shared chat: {chat_label}]" if chat_label else "[shared chat]"
+    if t == "share_user":
+        user_label = str(p.get("user_name") or p.get("name") or p.get("user_id") or "").strip()
+        return f"[shared contact: {user_label}]" if user_label else "[shared contact]"
+    if t == "location":
+        loc_name = str(p.get("name") or "").strip()
+        lat = str(p.get("latitude") or "").strip()
+        lng = str(p.get("longitude") or "").strip()
+        coords = f"{lat}, {lng}" if lat and lng else ""
+        if loc_name and coords:
+            return f"[location: {loc_name} ({coords})]"
+        if loc_name:
+            return f"[location: {loc_name}]"
+        if coords:
+            return f"[location: {coords}]"
+        return "[location]"
+    if t == "system":
+        template = str(p.get("template") or "").strip()
+        if template:
+            def _join_names(val: Any) -> str:
+                if isinstance(val, list):
+                    return ", ".join(str(x).strip() for x in val if str(x).strip())
+                return str(val or "").strip()
+
+            rendered = template
+            rendered = rendered.replace("{from_user}", _join_names(p.get("from_user")))
+            rendered = rendered.replace("{to_chatters}", _join_names(p.get("to_chatters")))
+            rendered = rendered.replace("{divider_text}", _extract_text_obj(p.get("divider_text")))
+            rendered = " ".join(rendered.split()).strip()
+            if rendered:
+                return f"[system: {rendered}]"
+        return "[system message]"
     if t == "folder":
         name = str(p.get("file_name") or "").strip()
         return f"[folder: {name}]" if name else "[folder]"
@@ -462,15 +649,55 @@ def describe_other_message(msg_type: str, raw_content: str) -> str:
         label = " ".join(x for x in (topic, f"({start})" if start else "") if x)
         return f"[video call: {label}]" if label else "[video call]"
     if t == "todo":
-        title = _flatten_text(p.get("summary")) or str(p.get("title") or "").strip()
+        summary = p.get("summary")
+        title_parts: list[str] = []
+        if isinstance(summary, dict):
+            s_title = str(summary.get("title") or "").strip()
+            if s_title:
+                title_parts.append(s_title)
+            s_rows = summary.get("content")
+            if not isinstance(s_rows, list) or not s_rows:
+                s_rows = summary.get("content_v2")
+            if isinstance(s_rows, list):
+                row_texts = [
+                    rt
+                    for row in s_rows
+                    if isinstance(row, list)
+                    for rt in (_extract_inline_row_text(row),)
+                    if rt
+                ]
+                if row_texts:
+                    title_parts.append(" ".join(row_texts))
+            elif not title_parts:
+                flat = _flatten_text(summary)
+                if flat:
+                    title_parts.append(flat)
+        else:
+            flat = _flatten_text(summary)
+            if flat:
+                title_parts.append(flat)
+        title = " — ".join(title_parts) if title_parts else str(p.get("title") or "").strip()
         due = _fmt_ms(p.get("due_time"))
         label = " ".join(x for x in (title, f"(due {due})" if due else "") if x)
         return f"[task: {label}]" if label else "[task]"
     if t == "vote":
         topic = str(p.get("topic") or "").strip()
         opts = p.get("options")
-        opt_text = ", ".join(str(o).strip() for o in opts if str(o).strip()) if isinstance(opts, list) else ""
-        label = topic + (f" — options: {opt_text}" if opt_text else "")
+        opt_items: list[str] = []
+        if isinstance(opts, list):
+            for o in opts:
+                txt = _flatten_text(o) if isinstance(o, (dict, list)) else str(o or "").strip()
+                if txt:
+                    opt_items.append(txt)
+        opt_text = ", ".join(opt_items)
+        if topic and opt_text:
+            label = f"{topic} — options: {opt_text}"
+        elif topic:
+            label = topic
+        elif opt_text:
+            label = f"options: {opt_text}"
+        else:
+            label = ""
         return f"[vote: {label}]" if label else "[vote]"
     if t in {"share_calendar_event", "calendar", "general_calendar", "share_calendar"}:
         summary = str(p.get("summary") or "").strip()
@@ -488,13 +715,57 @@ def describe_other_message(msg_type: str, raw_content: str) -> str:
     return f"[{t} message]"
 
 
+def resolve_post_body(payload: dict[str, Any]) -> dict[str, Any]:
+    """Select the primary locale body of a Feishu ``post`` payload."""
+    if isinstance(payload.get("content"), list):
+        return payload
+    for locale_key in ("zh_cn", "en_us", "ja_jp"):
+        candidate = payload.get(locale_key)
+        if isinstance(candidate, dict):
+            return candidate
+    first_dict = next(
+        (v for v in payload.values() if isinstance(v, dict) and any(k in v for k in ("content", "content_v2", "files"))),
+        None,
+    )
+    return first_dict if first_dict is not None else payload
+
+
+def _walk_post_scope(
+    raw_content: str,
+    on_node: Callable[[dict[str, Any]], None],
+) -> None:
+    """Walk the active locale body (plus top-level ``content_v2``/``files`` if wrapped)."""
+    payload = _parse_json_dict(raw_content)
+    if not payload:
+        return
+    body = resolve_post_body(payload)
+
+    def walk(node: Any, depth: int = 0) -> None:
+        if depth > 12:
+            return
+        if isinstance(node, dict):
+            on_node(node)
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    walk(v, depth + 1)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, depth + 1)
+
+    walk(body)
+    if body is not payload:
+        if isinstance(payload.get("content_v2"), (dict, list)):
+            walk(payload["content_v2"])
+        if isinstance(payload.get("files"), list):
+            on_node({"files": payload["files"]})
+
+
 def _walk_post_resources(raw_content: str) -> list[tuple[str, str, Optional[str]]]:
     """Every downloadable resource in a ``post`` payload as ``(msg_type, key, name)``.
 
-    Scans the whole structure (any locale, ``content``/``content_v2``, ``img``/``media``/``file``
-    tags and the top-level ``files`` array) so new layouts don't silently drop attachments.
+    Scans the active locale body (plus top-level ``content_v2``/``files``) for
+    ``img``/``media``/``file`` tags and ``files`` arrays (skipping folders).
     """
-    payload = _parse_json_dict(raw_content)
     out: list[tuple[str, str, Optional[str]]] = []
     seen: set[tuple[str, str]] = set()
 
@@ -504,31 +775,43 @@ def _walk_post_resources(raw_content: str) -> list[tuple[str, str, Optional[str]
             seen.add((kind, k))
             out.append((kind, k, str(name or "").strip() or None))
 
-    def walk(node: Any, depth: int = 0) -> None:
-        if depth > 12:
-            return
-        if isinstance(node, dict):
-            tag = str(node.get("tag") or "").lower()
-            if tag == "img":
-                add("image", node.get("image_key"))
-            elif tag == "media":
-                add("media", node.get("file_key"))
-            elif tag == "file":
-                add("file", node.get("file_key"), node.get("file_name"))
-            files = node.get("files")
-            if isinstance(files, list):
-                for f in files:
-                    if isinstance(f, dict) and not f.get("is_folder"):
-                        add("file", f.get("file_key"), f.get("file_name"))
-            for v in node.values():
-                if isinstance(v, (dict, list)):
-                    walk(v, depth + 1)
-        elif isinstance(node, list):
-            for v in node:
-                walk(v, depth + 1)
+    def visit(node: dict[str, Any]) -> None:
+        tag = str(node.get("tag") or "").lower()
+        if tag == "img":
+            add("image", node.get("image_key"))
+        elif tag == "media":
+            add("media", node.get("file_key"))
+        elif tag == "file":
+            add("file", node.get("file_key"), node.get("file_name"))
+        files = node.get("files")
+        if isinstance(files, list):
+            for f in files:
+                if isinstance(f, dict) and not f.get("is_folder"):
+                    add("file", f.get("file_key"), f.get("file_name"))
 
-    walk(payload)
+    _walk_post_scope(raw_content, visit)
     return out
+
+
+def _extract_post_folders(raw_content: str) -> list[str]:
+    """Folder names attached via ``files`` arrays with ``is_folder=True``."""
+    folders: list[str] = []
+    seen: set[tuple[str, str]] = set()
+
+    def visit(node: dict[str, Any]) -> None:
+        files = node.get("files")
+        if isinstance(files, list):
+            for f in files:
+                if isinstance(f, dict) and f.get("is_folder"):
+                    fk = str(f.get("file_key") or "").strip()
+                    name = str(f.get("file_name") or "").strip()
+                    sig = (fk, name)
+                    if sig not in seen:
+                        seen.add(sig)
+                        folders.append(name)
+
+    _walk_post_scope(raw_content, visit)
+    return folders
 
 
 def _extract_post_media_keys(raw_content: str) -> list[str]:
@@ -690,6 +973,8 @@ def expand_merge_forward_items(
             if not body_text:
                 continue
             entry = f"[{sender}] {body_text}" if sender else body_text
+            if not _append_entry(entry, depth):
+                return
             if max_media > 0:
                 for m in _extract_child_media(item, post_parser=post_parser):
                     mk = (m.msg_type, m.file_key)
@@ -700,8 +985,6 @@ def expand_merge_forward_items(
                         continue
                     seen_media.add(mk)
                     media.append(m)
-            if not _append_entry(entry, depth):
-                return
 
     _walk(root_message_id, 0)
     if omitted:
@@ -709,7 +992,14 @@ def expand_merge_forward_items(
             "[feishu_card2] Capped merge_forward media for %s at %d (omitted %d)",
             root_message_id, max_media, omitted,
         )
-    return MergeForwardExpansion(transcript or None, media if transcript else [])
+        if transcript and not truncated:
+            note = f"\n[Note: {omitted} additional attachment(s) omitted (limit: {max_media})]"
+            if len(transcript) + len(note) <= max_chars:
+                transcript += note
+            elif max_chars >= len(note):
+                cutoff = max_chars - len(note)
+                transcript = transcript[:cutoff].rstrip() + note
+    return MergeForwardExpansion(transcript or None, media if transcript else [], omitted if transcript else 0)
 
 
 async def fetch_merge_forward_expansion(

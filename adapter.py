@@ -49,10 +49,14 @@ from .media import (
 )
 from .merge_forward import (
     MERGE_FORWARD_FALLBACK_TEXT,
+    MERGE_FORWARD_MAX_MEDIA,
     MergeForwardMediaItem,
+    _extract_post_folders,
     _walk_post_resources,
     describe_other_message,
+    extract_interactive_card_text,
     fetch_merge_forward_expansion,
+    resolve_post_body,
 )
 from .transport import FeishuApiResult, FeishuTransport
 from .turn_registry import get_turn_registry
@@ -139,18 +143,8 @@ def parse_inbound_post_content(raw_content: str, mention_keys: Optional[dict[str
         return "", []
     if not isinstance(payload, dict):
         return "", []
-    # Feishu post payloads can be wrapped under locale key (`zh_cn`/`en_us`) or directly have `content`.
-    body = payload
-    if "content" not in payload:
-        for locale_key in ("zh_cn", "en_us", "ja_jp"):
-            candidate = payload.get(locale_key)
-            if isinstance(candidate, dict):
-                body = candidate
-                break
-        else:
-            first_dict = next((v for v in payload.values() if isinstance(v, dict) and "content" in v), None)
-            if first_dict is not None:
-                body = first_dict
+    # Feishu post payloads can be wrapped under locale key (`zh_cn`/`en_us`) or directly have `content`/`content_v2`.
+    body = resolve_post_body(payload)
 
     lines: list[str] = []
     image_keys: list[str] = []
@@ -159,6 +153,8 @@ def parse_inbound_post_content(raw_content: str, mention_keys: Optional[dict[str
         lines.append(f"**{title}**")
 
     rows = body.get("content")
+    if not isinstance(rows, list) or not rows:
+        rows = body.get("content_v2")
     if isinstance(rows, list):
         for row in rows:
             if not isinstance(row, list):
@@ -176,12 +172,16 @@ def parse_inbound_post_content(raw_content: str, mention_keys: Optional[dict[str
                     href = str(elem.get("href") or "").strip()
                     row_parts.append(f"[{label}]({href})" if href and label else (href or label))
                 elif tag == "at":
-                    user_id = str(elem.get("user_id") or "")
-                    user_name = str(elem.get("user_name") or "")
+                    user_id = str(elem.get("user_id") or "").strip()
+                    user_name = str(elem.get("user_name") or "").strip()
                     if mention_keys and user_id in mention_keys:
                         row_parts.append("")
                     elif user_name:
                         row_parts.append(f"@{user_name}")
+                    elif user_id.lower() == "all":
+                        row_parts.append("@all")
+                    elif user_id.startswith("@_user_"):
+                        row_parts.append(user_id)
                 elif tag == "code_block":
                     lang = str(elem.get("language") or "").strip()
                     code = str(elem.get("text") or elem.get("content") or "")
@@ -190,6 +190,8 @@ def parse_inbound_post_content(raw_content: str, mention_keys: Optional[dict[str
                     emoji = str(elem.get("emoji_type") or "").strip()
                     if emoji:
                         row_parts.append(f":{emoji}:")
+                elif tag == "hr":
+                    row_parts.append("---")
                 elif tag == "img":
                     img_key = str(elem.get("image_key") or "").strip()
                     if img_key:
@@ -642,13 +644,29 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if not text and msg_kind == MessageType.TEXT and not post_img_keys:
             return
 
+        failed_downloads: list[str] = []
+        omitted_counts: list[int] = []
         media_urls, media_types, media_filenames = await self._collect_inbound_media(
             message_id=message_id,
             msg_type=msg_type,
             raw_content=raw_content,
             post_image_keys=post_img_keys,
             merge_forward_media=merge_forward_media,
+            failed_out=failed_downloads,
+            omitted_out=omitted_counts,
         )
+        if omitted_counts and omitted_counts[0] > 0:
+            text = (
+                f"{text}\n[Note: {omitted_counts[0]} additional attachment(s) omitted "
+                f"(limit: {MERGE_FORWARD_MAX_MEDIA})]"
+            ).strip()
+        if failed_downloads:
+            shown = ", ".join(failed_downloads[:5])
+            suffix = ", ..." if len(failed_downloads) > 5 else ""
+            text = (
+                f"{text}\n[Note: {len(failed_downloads)} attachment(s) could not be downloaded: "
+                f"{shown}{suffix}]"
+            ).strip()
 
         root_id = str(getattr(message, "root_id", "") or "").strip() or None
         parent_id = str(getattr(message, "parent_id", "") or "").strip() or None
@@ -682,6 +700,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         raw_content: str,
         post_image_keys: list[str],
         merge_forward_media: Optional[list[MergeForwardMediaItem]] = None,
+        failed_out: Optional[list[str]] = None,
+        omitted_out: Optional[list[int]] = None,
     ) -> tuple[list[str], list[str], list[str]]:
         if not message_id or self.transport is None:
             return [], [], []
@@ -708,32 +728,57 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 if key and (kind, key) not in seen_post:
                     seen_post.add((kind, key))
                     targets.append((key, kind, name))
+            if len(targets) > MERGE_FORWARD_MAX_MEDIA:
+                omitted = len(targets) - MERGE_FORWARD_MAX_MEDIA
+                targets = targets[:MERGE_FORWARD_MAX_MEDIA]
+                logger.info(
+                    "[feishu_card2] Capped post media for %s at %d (omitted %d)",
+                    message_id,
+                    MERGE_FORWARD_MAX_MEDIA,
+                    omitted,
+                )
+                if omitted_out is not None:
+                    omitted_out.append(omitted)
         elif msg_type == "merge_forward" and merge_forward_media:
             # Feishu only serves child resources via the TOP-LEVEL merge_forward message_id.
             for m in merge_forward_media:
                 if m.file_key:
                     targets.append((m.file_key, m.msg_type, m.file_name))
 
+        if not targets:
+            return [], [], []
+
+        sem = asyncio.Semaphore(4)
+
+        async def _fetch_one(file_key: str, kind: str, fname: Optional[str]) -> Optional[tuple[str, str, str]]:
+            async with sem:
+                try:
+                    cached = await cache_inbound_resource(
+                        self.transport,
+                        message_id=message_id,
+                        file_key=file_key,
+                        msg_type=kind,
+                        file_name=fname,
+                    )
+                except Exception as exc:
+                    logger.warning("[feishu_card2] Failed caching inbound %s (%s): %s", kind, file_key, exc)
+                    cached = None
+            if cached:
+                local_path, mime = cached
+                return local_path, mime, (fname or Path(local_path).name)
+            if failed_out is not None:
+                failed_out.append(fname or f"{kind}:{file_key}")
+            return None
+
+        results = await asyncio.gather(*(_fetch_one(fk, k, fn) for fk, k, fn in targets))
         media_urls: list[str] = []
         media_types: list[str] = []
         media_filenames: list[str] = []
-        for file_key, kind, fname in targets:
-            try:
-                cached = await cache_inbound_resource(
-                    self.transport,
-                    message_id=message_id,
-                    file_key=file_key,
-                    msg_type=kind,
-                    file_name=fname,
-                )
-            except Exception as exc:
-                logger.warning("[feishu_card2] Failed caching inbound %s (%s): %s", kind, file_key, exc)
-                cached = None
-            if cached:
-                local_path, mime = cached
-                media_urls.append(local_path)
-                media_types.append(mime)
-                media_filenames.append(fname or Path(local_path).name)
+        for item in results:
+            if item is not None:
+                media_urls.append(item[0])
+                media_types.append(item[1])
+                media_filenames.append(item[2])
         return media_urls, media_types, media_filenames
 
     def _bot_mentioned(self, mentions: list[Any]) -> bool:
@@ -788,14 +833,25 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if msg_type == "post":
             text, img_keys = parse_inbound_post_content(raw_content, mention_keys)
             text = _MENTION_PLACEHOLDER_RE.sub("", text).strip()
-            extra = [
-                f"[file: {n}]" if n else "[file]"
-                for t, _k, n in _walk_post_resources(raw_content)
-                if t == "file"
-            ]
+            resources = _walk_post_resources(raw_content)
+            merged_imgs: list[str] = []
+            seen_imgs: set[str] = set()
+            for k in [str(x).strip() for x in img_keys] + [k for t, k, _n in resources if t == "image"]:
+                if k and k not in seen_imgs:
+                    seen_imgs.add(k)
+                    merged_imgs.append(k)
+            extra: list[str] = []
+            n_video = sum(1 for t, _k, _n in resources if t == "media")
+            if n_video:
+                extra.append("[video]" if n_video == 1 else f"[video x{n_video}]")
+            for t, _k, n in resources:
+                if t == "file":
+                    extra.append(f"[file: {n}]" if n else "[file]")
+            for folder_name in _extract_post_folders(raw_content):
+                extra.append(f"[folder: {folder_name}]" if folder_name else "[folder]")
             if extra:
-                text = f"{text} {' '.join(extra)}".strip()
-            return text, MessageType.TEXT, img_keys
+                text = f"{text} {' '.join(extra)}".strip() if text else " ".join(extra)
+            return text, MessageType.TEXT, merged_imgs
 
         if msg_type == "image":
             return "[User sent an image]", MessageType.PHOTO, []
@@ -808,8 +864,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if msg_type == "merge_forward":
             return MERGE_FORWARD_FALLBACK_TEXT, MessageType.TEXT, []
 
-        if msg_type == "interactive":
-            return raw_content.strip(), MessageType.TEXT, []
+        if msg_type in {"interactive", "card"}:
+            return extract_interactive_card_text(raw_content), MessageType.TEXT, []
         if msg_type:
             return describe_other_message(msg_type, raw_content), MessageType.TEXT, []
         return raw_content.strip(), MessageType.TEXT, []
