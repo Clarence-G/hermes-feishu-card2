@@ -8,6 +8,8 @@ is actually invoked.
 from __future__ import annotations
 
 import dataclasses
+import sys
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from gateway.platform_registry import PlatformEntry
@@ -31,6 +33,16 @@ from .config import (
 __all__ = ["register"]
 
 _PLUGIN_CONFIG_GETTER: Optional[Callable[[str, Any], Any]] = None
+_CONFIG_GETTERS_SLOTS_KEY = "_hermes_feishu_card2_config_getters"
+
+
+def _config_getter_slot_key() -> tuple[str, str]:
+    return (__name__, str(Path(__file__).resolve()))
+
+
+def _get_config_getter_slot() -> dict[tuple[str, str], Optional[Callable[[str, Any], Any]]]:
+    return sys.__dict__.setdefault(_CONFIG_GETTERS_SLOTS_KEY, {})
+
 
 _HOOK_NAMES = (
     "pre_llm_call",
@@ -44,12 +56,16 @@ _HOOK_NAMES = (
 
 def get_plugin_config(key: str, default: Any = None) -> Any:
     """Read plugin settings via the active PluginContext getter when registered."""
-    if _PLUGIN_CONFIG_GETTER is None:
+    slots = sys.__dict__.get(_CONFIG_GETTERS_SLOTS_KEY)
+    getter = slots.get(_config_getter_slot_key()) if isinstance(slots, dict) else None
+    if getter is None:
+        getter = _PLUGIN_CONFIG_GETTER
+    if getter is None:
         return default
     try:
-        return _PLUGIN_CONFIG_GETTER(key, default)
+        return getter(key, default)
     except TypeError:
-        return _PLUGIN_CONFIG_GETTER(key)
+        return getter(key)
     except Exception:
         return default
 
@@ -85,6 +101,7 @@ def register(ctx: Any) -> None:
     """Register the ``feishu_card2`` platform adapter and lifecycle hooks."""
     global _PLUGIN_CONFIG_GETTER
     _PLUGIN_CONFIG_GETTER = getattr(ctx, "get_config", None)
+    _get_config_getter_slot()[_config_getter_slot_key()] = _PLUGIN_CONFIG_GETTER
 
     entry_fields = {f.name for f in dataclasses.fields(PlatformEntry)}
     optional_entry_kwargs: dict[str, Any] = {

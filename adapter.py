@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import sys
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -233,6 +234,18 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         self._max_thread_cache = 2048
         self._stream_manager = CardStreamManager(self, get_turn_registry())
         self._action_router = CardActionRouter(self)
+
+    def rewire_plugin_handlers(self) -> None:
+        super().rewire_plugin_handlers()
+        current = self._get_plugin_config
+        if (
+            getattr(current, "__module__", None) == (__package__ or "")
+            and getattr(current, "__name__", None) == "get_plugin_config"
+        ):
+            package_module = sys.modules.get(__package__ or "")
+            refreshed = getattr(package_module, "get_plugin_config", None)
+            if callable(refreshed):
+                self._get_plugin_config = refreshed
 
     @property
     def credentials(self) -> FeishuCard2Credentials:

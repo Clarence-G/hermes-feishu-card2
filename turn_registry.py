@@ -9,8 +9,10 @@ Correlates ``send_stream_frame`` sessions with Hermes global plugin hooks
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from gateway.session_context import get_session_env
@@ -20,17 +22,37 @@ from .config import PLATFORM_NAME
 DEFAULT_TURN_TTL_SECONDS = 30 * 60
 
 
+def _normalize_platform_value(raw: Any) -> str:
+    return str(getattr(raw, "value", raw) or "").strip().lower()
+
+
+_SHARED_STATE_SLOTS_KEY = "_hermes_feishu_card2_turn_registry_states"
+
+
+def _get_shared_global_state() -> dict[str, Any]:
+    states = sys.__dict__.setdefault(_SHARED_STATE_SLOTS_KEY, {})
+    slot_key = (__package__ or __name__, str(Path(__file__).resolve()))
+    return states.setdefault(slot_key, {})
+
+
 class TurnContextRegistry:
     """Thread-safe registry mapping active Feishu Card 2.0 stream sessions."""
 
-    def __init__(self, *, ttl_seconds: float = DEFAULT_TURN_TTL_SECONDS) -> None:
-        self._lock = threading.RLock()
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = DEFAULT_TURN_TTL_SECONDS,
+        _state: Optional[dict[str, Any]] = None,
+    ) -> None:
+        if _state is None:
+            _state = {}
+        self._lock = _state.setdefault("lock", threading.RLock())
         self._ttl_seconds = ttl_seconds
-        self._by_route: dict[tuple[str, str], Any] = {}
-        self._by_reply_to: dict[tuple[str, str], Any] = {}
-        self._by_session_id: dict[str, Any] = {}
-        self._by_session_key: dict[str, Any] = {}
-        self._created_at: dict[int, float] = {}
+        self._by_route: dict[tuple[str, str], Any] = _state.setdefault("by_route", {})
+        self._by_reply_to: dict[tuple[str, str], Any] = _state.setdefault("by_reply_to", {})
+        self._by_session_id: dict[str, Any] = _state.setdefault("by_session_id", {})
+        self._by_session_key: dict[str, Any] = _state.setdefault("by_session_key", {})
+        self._created_at: dict[int, float] = _state.setdefault("created_at", {})
 
     def register_stream(
         self,
@@ -54,7 +76,7 @@ class TurnContextRegistry:
                 self._by_session_key[session_key] = session
 
             # Also bind immediately if currently inside a matching Hermes session context.
-            env_platform = str(get_session_env("HERMES_SESSION_PLATFORM", "") or "").strip().lower()
+            env_platform = _normalize_platform_value(get_session_env("HERMES_SESSION_PLATFORM", ""))
             if env_platform == PLATFORM_NAME:
                 env_sid = str(get_session_env("HERMES_SESSION_ID", "") or "").strip()
                 env_skey = str(get_session_env("HERMES_SESSION_KEY", "") or "").strip()
@@ -73,10 +95,14 @@ class TurnContextRegistry:
         """Remove all index references pointing to ``session``."""
         with self._lock:
             self._created_at.pop(id(session), None)
-            self._by_route = {k: v for k, v in self._by_route.items() if v is not session}
-            self._by_reply_to = {k: v for k, v in self._by_reply_to.items() if v is not session}
-            self._by_session_id = {k: v for k, v in self._by_session_id.items() if v is not session}
-            self._by_session_key = {k: v for k, v in self._by_session_key.items() if v is not session}
+            for key in [k for k, v in self._by_route.items() if v is session]:
+                self._by_route.pop(key, None)
+            for key in [k for k, v in self._by_reply_to.items() if v is session]:
+                self._by_reply_to.pop(key, None)
+            for key in [k for k, v in self._by_session_id.items() if v is session]:
+                self._by_session_id.pop(key, None)
+            for key in [k for k, v in self._by_session_key.items() if v is session]:
+                self._by_session_key.pop(key, None)
 
     def get_by_route(self, chat_id: str, thread_id: Optional[str] = None) -> Optional[Any]:
         with self._lock:
@@ -85,8 +111,11 @@ class TurnContextRegistry:
 
     def lookup_for_hook(self, kwargs: dict[str, Any], *, is_stream_hook: bool = False) -> Optional[Any]:
         """Resolve an active ``CardStreamSession`` ONLY when the hook belongs to ``feishu_card2``."""
-        env_platform = str(get_session_env("HERMES_SESSION_PLATFORM", "") or "").strip().lower()
-        surface = str(kwargs.get("surface") or "").strip().lower()
+        env_platform = _normalize_platform_value(get_session_env("HERMES_SESSION_PLATFORM", ""))
+        # The gateway normally passes ``surface`` as a string platform key, but defensively unwrap
+        # ``.value`` in case a caller or test passes a ``gateway.config.Platform`` enum directly
+        # (on Python 3.11+ str(Platform.FEISHU_CARD2) is "Platform.FEISHU_CARD2", not "feishu_card2").
+        surface = _normalize_platform_value(kwargs.get("surface"))
 
         if is_stream_hook:
             if surface and surface != PLATFORM_NAME:
@@ -187,10 +216,14 @@ class TurnContextRegistry:
         expired_set = set(expired_ids)
         for sid in expired_ids:
             self._created_at.pop(sid, None)
-        self._by_route = {k: v for k, v in self._by_route.items() if id(v) not in expired_set}
-        self._by_reply_to = {k: v for k, v in self._by_reply_to.items() if id(v) not in expired_set}
-        self._by_session_id = {k: v for k, v in self._by_session_id.items() if id(v) not in expired_set}
-        self._by_session_key = {k: v for k, v in self._by_session_key.items() if id(v) not in expired_set}
+        for key in [k for k, v in self._by_route.items() if id(v) in expired_set]:
+            self._by_route.pop(key, None)
+        for key in [k for k, v in self._by_reply_to.items() if id(v) in expired_set]:
+            self._by_reply_to.pop(key, None)
+        for key in [k for k, v in self._by_session_id.items() if id(v) in expired_set]:
+            self._by_session_id.pop(key, None)
+        for key in [k for k, v in self._by_session_key.items() if id(v) in expired_set]:
+            self._by_session_key.pop(key, None)
 
 
 def _schedule_on_session_loop(session: Any, coro: Any) -> None:
@@ -208,7 +241,7 @@ def _schedule_on_session_loop(session: Any, coro: Any) -> None:
         asyncio.run_coroutine_threadsafe(coro, loop)
 
 
-_GLOBAL_REGISTRY = TurnContextRegistry()
+_GLOBAL_REGISTRY = TurnContextRegistry(_state=_get_shared_global_state())
 
 
 def get_turn_registry() -> TurnContextRegistry:
