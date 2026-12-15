@@ -308,6 +308,14 @@ def _is_approval_boundary_text(text: str) -> bool:
     return ("等待审批" in s) or ("awaiting approval" in s) or ("waiting for approval" in s)
 
 
+def _is_streaming_mode_closed_error(res: Any) -> bool:
+    """Return True when CardKit reports the card's streaming mode was closed server-side."""
+    if getattr(res, "code", None) == ERR_STREAM_TIMEOUT_CLOSED:
+        return True
+    msg = str(getattr(res, "msg", "") or "").lower()
+    return "streaming mode is closed" in msg
+
+
 def _strip_tool_progress_overlay(text: str) -> str:
     """Suppress temporary Gateway tool-progress overlay lines already tracked in thinking_panel."""
     if not text or not text.strip():
@@ -375,6 +383,7 @@ class CardStreamSession:
         self._card_lock = asyncio.Lock()
         self._bucket = AsyncTokenBucket(rate=qps_limit, capacity=max(1.0, qps_limit))
         self._sequence: int = 0
+        self._streaming_closed_by_server: bool = False
 
         self.full_text: str = ""
         self.segment_start_offset: int = 0
@@ -838,6 +847,7 @@ class CardStreamSession:
             self.card_id = None
             return False
         self.card_message_id = str(msg_res.data.get("message_id") or "")
+        self._streaming_closed_by_server = False
         self.state = StreamState.STREAMING
         return True
 
@@ -958,17 +968,37 @@ class CardStreamSession:
             task.add_done_callback(_log_bg)
             raise
 
+    async def _best_effort_cleanup_card_before_fallback_locked(self) -> None:
+        """Best-effort finalize the original card's status/panel before sending static fallback."""
+        if not self.card_id:
+            return
+        if not (self._panel_inserted or self._status_notice or not self._status_deleted):
+            return
+        had_status = bool(self._status_notice)
+        self._status_notice = ""
+        self._approval_notice_active = False
+        try:
+            await self._finalize_panel_after_close_locked(had_status=had_status)
+        except Exception as exc:
+            logger.warning(
+                "[feishu_card2] CardKit fallback cleanup failed for card=%s: %s",
+                self.card_id,
+                exc,
+            )
+
     async def _finalize_stream_inner(self) -> bool:
         async with self._card_lock:
             if self.state == StreamState.CLOSED:
                 return True
             if self.state == StreamState.FALLBACK_STATIC or not self.card_id:
+                await self._best_effort_cleanup_card_before_fallback_locked()
                 return await self._flush_fallback_static()
 
             self.state = StreamState.FINALIZING
             # Push the final body FIRST so the user's answer lands immediately under tight timeouts.
             ok = await self._flush_body_locked(is_final=True)
             if not ok and self.state == StreamState.FALLBACK_STATIC:
+                await self._best_effort_cleanup_card_before_fallback_locked()
                 return await self._flush_fallback_static()
 
             had_status = bool(self._status_notice)
@@ -1503,8 +1533,32 @@ class CardStreamSession:
         )
         return await self._put_content_simple(element_id, new_content)
 
+    async def _patch_element_content_with_retry(self, element_id: str, content: str) -> str:
+        """Non-streaming in-place content PATCH with one sequence-conflict retry."""
+        res = await self._patch_element_safe(element_id, {"content": content})
+        if res.ok:
+            return "ok"
+        if res.code == ERR_SEQUENCE_CONFLICT:
+            self._sequence += 10
+            retry = await self._patch_element_safe(element_id, {"content": content})
+            if retry.ok:
+                return "ok"
+            res = retry
+        if res.code == ERR_BODY_TOO_LARGE:
+            return "rollover"
+        logger.warning(
+            "[feishu_card2] CardKit PATCH content failed element=%s code=%s msg=%s",
+            element_id,
+            getattr(res, "code", None),
+            getattr(res, "msg", ""),
+        )
+        return "fallback"
+
     async def _put_content_with_recovery(self, element_id: str, content: str) -> str:
         """Returns 'ok', 'rollover', or 'fallback'."""
+        if self._streaming_closed_by_server:
+            return await self._patch_element_content_with_retry(element_id, content)
+
         res = await self._put_content_simple(element_id, content)
         if res.ok:
             return "ok"
@@ -1514,8 +1568,10 @@ class CardStreamSession:
             retry = await self._put_content_simple(element_id, content)
             if retry.ok:
                 return "ok"
+            res = retry
 
-        if res.code == ERR_STREAM_TIMEOUT_CLOSED:
+        if _is_streaming_mode_closed_error(res):
+            original_res = res
             reopened = await self._patch_settings_safe(
                 streaming_mode=True,
                 summary=content[:60] or t("stream_summary_continuing", self.language),
@@ -1524,7 +1580,26 @@ class CardStreamSession:
                 retry = await self._put_content_simple(element_id, content)
                 if retry.ok:
                     return "ok"
-            return "rollover"
+            patch_result = await self._patch_element_content_with_retry(element_id, content)
+            if patch_result == "ok":
+                self._streaming_closed_by_server = True
+                logger.info(
+                    "[feishu_card2] CardKit streaming mode closed by server; switched to in-place PATCH updates element=%s (code=%s)",
+                    element_id,
+                    getattr(original_res, "code", None),
+                )
+                return "ok"
+            if patch_result == "rollover":
+                return "rollover"
+            if original_res.code == ERR_STREAM_TIMEOUT_CLOSED:
+                return "rollover"
+            logger.warning(
+                "[feishu_card2] CardKit streaming mode closed and in-place PATCH failed element=%s code=%s msg=%s; falling back to static",
+                element_id,
+                getattr(original_res, "code", None),
+                getattr(original_res, "msg", ""),
+            )
+            return "fallback"
 
         if res.code == ERR_BODY_TOO_LARGE:
             return "rollover"
@@ -1715,6 +1790,13 @@ class CardStreamManager:
     def _key(self, chat_id: str, thread_id: Optional[str]) -> tuple[str, str]:
         return (chat_id, thread_id or "")
 
+    def _touch_registry_session(self, session: Optional[CardStreamSession]) -> None:
+        if session is None:
+            return
+        touch = getattr(self._registry, "touch_stream", None)
+        if callable(touch):
+            touch(session)
+
     def _cancel_pending_final_timer(self, key: tuple[str, str]) -> None:
         task = self._pending_final_timers.pop(key, None)
         if task is not None and not task.done():
@@ -1809,6 +1891,8 @@ class CardStreamManager:
                 thread_id=thread_id,
                 reply_to=reply_to,
             )
+
+        self._touch_registry_session(session)
 
         if session.awaiting_approval_resume and not finalize:
             if not (text or "").strip():
@@ -1964,6 +2048,7 @@ class CardStreamManager:
         session = self._find_active_session(chat_id, thread_id)
         if session is None:
             return None
+        self._touch_registry_session(session)
         if await session.set_status_notice(text):
             return f"{VIRTUAL_STATUS_MSG_PREFIX}{session.chat_id}|{session.thread_id or ''}"
         return None
@@ -1976,6 +2061,7 @@ class CardStreamManager:
         session = self._find_active_session(chat_id, thread_id or None)
         if session is None:
             return False
+        self._touch_registry_session(session)
         return await session.set_status_notice(text)
 
     async def clear_status_notice_by_virtual_id(self, virtual_id: str) -> bool:

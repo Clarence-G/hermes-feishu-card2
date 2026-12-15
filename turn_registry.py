@@ -85,11 +85,28 @@ class TurnContextRegistry:
                 if env_skey:
                     self._by_session_key[env_skey] = session
 
+    def touch_stream(self, session: Any) -> None:
+        """Refresh the sliding-TTL activity timestamp for a still-indexed session."""
+        if session is None:
+            return
+        with self._lock:
+            sid = id(session)
+            indexed = (
+                sid in self._created_at
+                or any(v is session for v in self._by_route.values())
+                or any(v is session for v in self._by_reply_to.values())
+                or any(v is session for v in self._by_session_id.values())
+                or any(v is session for v in self._by_session_key.values())
+            )
+            if indexed:
+                self._created_at[sid] = time.monotonic()
+
     def bind_session_id(self, session_id: Optional[str], session: Any) -> None:
         if not session_id:
             return
         with self._lock:
             self._by_session_id[str(session_id)] = session
+            self._created_at[id(session)] = time.monotonic()
 
     def unregister_stream(self, session: Any) -> None:
         """Remove all index references pointing to ``session``."""
@@ -142,9 +159,13 @@ class TurnContextRegistry:
         with self._lock:
             self._evict_expired_locked()
             if session_id and session_id in self._by_session_id:
-                return self._by_session_id[session_id]
+                matched = self._by_session_id[session_id]
+                self._created_at[id(matched)] = time.monotonic()
+                return matched
             if task_id and task_id in self._by_session_id:
-                return self._by_session_id[task_id]
+                matched = self._by_session_id[task_id]
+                self._created_at[id(matched)] = time.monotonic()
+                return matched
 
             # Fall back to route/reply binding ONLY when Hermes SessionContext confirms feishu_card2.
             if env_platform != PLATFORM_NAME:
@@ -153,16 +174,19 @@ class TurnContextRegistry:
                 matched = self._by_session_key[session_key]
                 if session_id:
                     self._by_session_id[session_id] = matched
+                self._created_at[id(matched)] = time.monotonic()
                 return matched
             if chat_id and (chat_id, thread_id) in self._by_route:
                 matched = self._by_route[(chat_id, thread_id)]
                 if session_id:
                     self._by_session_id[session_id] = matched
+                self._created_at[id(matched)] = time.monotonic()
                 return matched
             if chat_id and msg_id and (chat_id, msg_id) in self._by_reply_to:
                 matched = self._by_reply_to[(chat_id, msg_id)]
                 if session_id:
                     self._by_session_id[session_id] = matched
+                self._created_at[id(matched)] = time.monotonic()
                 return matched
         return None
 
