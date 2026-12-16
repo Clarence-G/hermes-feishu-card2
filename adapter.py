@@ -618,6 +618,49 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             logger.debug("[feishu_card2] get_chat_info(%s) failed: %s", chat_id, exc)
         return {"name": chat_id, "type": "group" if chat_id.startswith("oc_") else "dm"}
 
+    def _is_inbound_fetch_authorized(
+        self,
+        *,
+        sender_open_id: str,
+        chat_type: str,
+        chat_id: str,
+        thread_id: Optional[str] = None,
+    ) -> bool:
+        """Authorize inbound REST expansion / attachment cache fetches (fail-closed)."""
+        sender = str(sender_open_id or "").strip()
+        chat_kind = str(chat_type or "").lower()
+        chat = str(chat_id or "").strip()
+
+        parent_check = getattr(self, "_is_sender_authorized", None)
+        if callable(parent_check):
+            result = parent_check(sender, chat_type, chat_id, thread_id=thread_id)
+            if result is True:
+                return True
+            if result is False:
+                return False
+
+        creds = resolve_credentials(self.config)
+        allowed_users = list(creds.allowed_users or [])
+        group_allowed_chats = list(creds.group_allowed_chats or [])
+
+        if chat_kind == "group":
+            if group_allowed_chats:
+                if "*" not in group_allowed_chats and chat not in group_allowed_chats:
+                    return False
+                if not allowed_users:
+                    return True
+            if allowed_users:
+                return bool(sender and ("*" in allowed_users or sender in allowed_users))
+            return bool(creds.allow_all_users)
+
+        if not sender:
+            return False
+        if allowed_users:
+            return bool("*" in allowed_users or sender in allowed_users)
+        if creds.allow_all_users:
+            return True
+        return False
+
     async def _on_ws_message(self, data: Any) -> None:
         event_obj = getattr(data, "event", None)
         if event_obj is None:
@@ -642,23 +685,44 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         is_group = raw_chat_type == "group"
         chat_type = "group" if is_group else "dm"
 
+        root_id = str(getattr(message, "root_id", "") or "").strip() or None
+        parent_id = str(getattr(message, "parent_id", "") or "").strip() or None
+        thread_id = root_id or parent_id
+
         mentions = getattr(message, "mentions", None) or []
         settings = self.behavior_settings
         if is_group and settings.require_mention_in_group:
             if not self._bot_mentioned(mentions):
                 return
 
+        fetch_allowed = self._is_inbound_fetch_authorized(
+            sender_open_id=sender_open_id,
+            chat_type=chat_type,
+            chat_id=chat_id,
+            thread_id=thread_id,
+        )
+
         msg_type = str(getattr(message, "message_type", "") or "text").lower()
         raw_content = str(getattr(message, "content", "") or "")
         merge_forward_media: list[MergeForwardMediaItem] = []
         if msg_type == "merge_forward":
-            text, merge_forward_media = await self._expand_merge_forward(message_id)
+            if fetch_allowed:
+                text, merge_forward_media = await self._expand_merge_forward(message_id)
+            else:
+                logger.debug(
+                    "[feishu_card2] Skipping merge_forward REST expansion for unauthorized sender=%s chat=%s msg=%s",
+                    sender_open_id,
+                    chat_id,
+                    message_id,
+                )
+                text, merge_forward_media = MERGE_FORWARD_FALLBACK_TEXT, []
             msg_kind = MessageType.TEXT
             post_img_keys: list[str] = []
         else:
             text, msg_kind, post_img_keys = self._extract_inbound_text(msg_type, raw_content, mentions)
             if (
-                msg_type in {"interactive", "card"}
+                fetch_allowed
+                and msg_type in {"interactive", "card"}
                 and message_id
                 and self.transport is not None
                 and text in {INTERACTIVE_CARD_UNAVAILABLE_TEXT, INTERACTIVE_CARD_GENERIC_TEXT}
@@ -671,15 +735,18 @@ class FeishuCard2Adapter(BasePlatformAdapter):
 
         failed_downloads: list[str] = []
         omitted_counts: list[int] = []
-        media_urls, media_types, media_filenames = await self._collect_inbound_media(
-            message_id=message_id,
-            msg_type=msg_type,
-            raw_content=raw_content,
-            post_image_keys=post_img_keys,
-            merge_forward_media=merge_forward_media,
-            failed_out=failed_downloads,
-            omitted_out=omitted_counts,
-        )
+        if fetch_allowed:
+            media_urls, media_types, media_filenames = await self._collect_inbound_media(
+                message_id=message_id,
+                msg_type=msg_type,
+                raw_content=raw_content,
+                post_image_keys=post_img_keys,
+                merge_forward_media=merge_forward_media,
+                failed_out=failed_downloads,
+                omitted_out=omitted_counts,
+            )
+        else:
+            media_urls, media_types, media_filenames = [], [], []
         if omitted_counts and omitted_counts[0] > 0:
             text = (
                 f"{text}\n[Note: {omitted_counts[0]} additional attachment(s) omitted "
@@ -693,10 +760,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 f"{shown}{suffix}]"
             ).strip()
 
-        root_id = str(getattr(message, "root_id", "") or "").strip() or None
-        parent_id = str(getattr(message, "parent_id", "") or "").strip() or None
-        thread_id = root_id or parent_id
-        self.remember_message_thread(message_id, thread_id)
+        if fetch_allowed:
+            self.remember_message_thread(message_id, thread_id)
 
         source = SessionSource(
             platform=self.platform,

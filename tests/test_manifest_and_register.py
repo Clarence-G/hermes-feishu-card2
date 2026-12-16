@@ -145,7 +145,15 @@ class TestConfigPrecedenceAndIsolation(unittest.TestCase):
 
 class TestPhase1Adapter(unittest.IsolatedAsyncioTestCase):
     def _build_adapter(self, *, get_config=None) -> FeishuCard2Adapter:
-        cfg = PlatformConfig(enabled=True, extra={"app_id": "cli_123", "app_secret": "sec_123"})
+        cfg = PlatformConfig(
+            enabled=True,
+            extra={
+                "app_id": "cli_123",
+                "app_secret": "sec_123",
+                "allowed_users": ["ou_user_1"],
+                "group_allowed_chats": ["oc_group_1"],
+            },
+        )
         transport = MagicMock()
         transport.ensure_client = MagicMock()
         transport.probe_bot_info_raw = AsyncMock(return_value={"open_id": "ou_bot_999", "app_name": "Hermes"})
