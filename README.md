@@ -2,6 +2,9 @@
 
 ![Feishu Card 2.0 Banner](docs/media/banner.png)
 
+> [!TIP]
+> **Installed via `hermes plugins install feishu-card2`?** If this plugin makes your Feishu/Lark experience smoother, please take a second to drop a ⭐ **Star** on [**github.com/HateYouLittle/hermes-feishu-card2**](https://github.com/HateYouLittle/hermes-feishu-card2) — it helps more Hermes users discover it and keeps maintenance going! Questions, ideas, and bug reports are always welcome in [Issues](https://github.com/HateYouLittle/hermes-feishu-card2/issues).
+
 Independent third-party **Feishu / Lark Card JSON 2.0 & CardKit v1 streaming gateway platform plugin** for [Hermes Agent](https://github.com/NousResearch/hermes-agent) (Manifest v2, plugin ID `feishu-card2`, registered platform `feishu_card2`).
 
 This plugin uses only the public Hermes plugin APIs (`register_platform`, public `register_hook` events, `gateway.platforms._shared`, and `gateway.session_context`) with zero runtime overrides or patches to Hermes core.
@@ -99,6 +102,9 @@ hermes config set plugins.entries.feishu-card2.settings.thinking_preview_lines 2
 ---
 
 ## 中文文档
+
+> [!TIP]
+> **通过 `hermes plugins install feishu-card2` 安装的朋友**：如果这个插件让你的飞书 / Lark 体验更顺手，欢迎顺手去 [**GitHub 仓库（HateYouLittle/hermes-feishu-card2）**](https://github.com/HateYouLittle/hermes-feishu-card2) 点一颗 ⭐ **Star** 支持一下！遇到问题或有新想法也欢迎直接提 [Issue](https://github.com/HateYouLittle/hermes-feishu-card2/issues)。
 
 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 的独立第三方 **飞书 / Lark Card JSON 2.0 & CardKit v1 流式渠道插件**（Manifest v2，插件 ID `feishu-card2`，注册平台名 `feishu_card2`）。
 
