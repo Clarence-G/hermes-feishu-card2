@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -167,11 +168,14 @@ def format_custom_card_inbound_text(ctx: CardCallbackContext, *, lang: Optional[
 class CardActionRouter:
     """Handles approval, clarify, model/choice picker, and custom card callbacks."""
 
+    _MAX_APPROVAL_ENTRIES = 512
+    _MAX_CLARIFY_ENTRIES = 512
+
     def __init__(self, adapter: Any) -> None:
         self._adapter = adapter
         self._pickers: dict[str, ActivePickerState] = {}
-        self._clarify_messages: dict[str, tuple[str, str, str]] = {}  # clarify_id -> (message_id, question, chat_id)
-        self._approvals: dict[str, tuple[str, str]] = {}  # request_id/session_key -> (command summary, chat_id)
+        self._clarify_messages: OrderedDict[str, tuple[str, str, str]] = OrderedDict()  # clarify_id -> (message_id, question, chat_id)
+        self._approvals: OrderedDict[str, tuple[str, str]] = OrderedDict()  # request_id/session_key -> (command summary, chat_id)
 
     @property
     def _language(self) -> str:
@@ -196,6 +200,9 @@ class CardActionRouter:
         key = request_id or session_key
         if key:
             self._approvals[key] = (command, str(chat_id or "").strip())
+            self._approvals.move_to_end(key)
+            while len(self._approvals) > self._MAX_APPROVAL_ENTRIES:
+                self._approvals.popitem(last=False)
 
     def remember_clarify(
         self,
@@ -207,6 +214,9 @@ class CardActionRouter:
     ) -> None:
         if clarify_id and message_id:
             self._clarify_messages[clarify_id] = (message_id, question, str(chat_id or "").strip())
+            self._clarify_messages.move_to_end(clarify_id)
+            while len(self._clarify_messages) > self._MAX_CLARIFY_ENTRIES:
+                self._clarify_messages.popitem(last=False)
 
     def get_clarify_message(self, clarify_id: str) -> Optional[tuple[str, str]]:
         entry = self._clarify_messages.get(clarify_id)

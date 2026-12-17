@@ -61,9 +61,13 @@ logger = logging.getLogger(__name__)
 
 # Known Feishu / CardKit v1 error codes
 ERR_STREAM_TIMEOUT_CLOSED = 200850
-ERR_CARD_PERMISSION_OR_LIMIT = 200810
+# 200810: Card is currently processing an interactive callback and temporarily rejects updates.
+ERR_CARD_INTERACTING = 200810
+ERR_CARD_PERMISSION_OR_LIMIT = ERR_CARD_INTERACTING  # backward-compatible alias
 ERR_BODY_TOO_LARGE = 200860
-ERR_CARD_SCHEMA_OR_CONTENT = 300309
+# 300309: Card streaming mode is closed (server auto-closed or streaming_mode not active).
+ERR_CARD_STREAMING_CLOSED = 300309
+ERR_CARD_SCHEMA_OR_CONTENT = ERR_CARD_STREAMING_CLOSED  # backward-compatible alias
 ERR_SEQUENCE_CONFLICT = 300317
 VIRTUAL_STATUS_MSG_PREFIX = "__feishu_card2_stream_status__:"
 VIRTUAL_PROGRESS_MSG_PREFIX = "__feishu_card2_stream_progress__:"
@@ -827,12 +831,20 @@ class CardStreamSession:
             if self.state == StreamState.CLOSED or not self.card_id:
                 return
             self.state = StreamState.FINALIZING
+            had_status = bool(self._status_notice)
+            self._status_notice = ""
+            self._approval_notice_active = False
+            for entry in self._tool_entries:
+                if entry.get("status") == "running":
+                    entry["status"] = "error"
             seg = prepare_card_markdown(self._current_raw_segment())
             final_body = f"{seg}\n\n> [{resolved_reason}]" if seg.strip() else f"> [{resolved_reason}]"
             await self._put_content_with_recovery(EL_MD_BODY, final_body)
-            if not self._status_deleted:
-                await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
             await self._patch_settings_safe(streaming_mode=False, summary=resolved_reason)
+            try:
+                await self._finalize_panel_after_close_locked(had_status=had_status)
+            except Exception as exc:
+                logger.warning("[feishu_card2] CardKit interrupt panel finalize failed: %s", exc)
             self.state = StreamState.CLOSED
 
     async def _create_initial_card(self, *, title: Optional[str] = None) -> bool:
@@ -1695,10 +1707,17 @@ class CardStreamSession:
             )
             return "fallback"
 
+        if res.code == ERR_CARD_INTERACTING:
+            await asyncio.sleep(0.3)
+            retry = await self._put_content_simple(element_id, content)
+            if retry.ok:
+                return "ok"
+            res = retry
+
         if res.code == ERR_BODY_TOO_LARGE:
             return "rollover"
 
-        if res.code in {ERR_CARD_PERMISSION_OR_LIMIT, ERR_CARD_SCHEMA_OR_CONTENT} or not res.ok:
+        if res.code in {ERR_CARD_INTERACTING, ERR_CARD_STREAMING_CLOSED} or not res.ok:
             logger.warning(
                 "[feishu_card2] CardKit content update unrecoverable (code=%s msg=%s), falling back to static",
                 res.code,

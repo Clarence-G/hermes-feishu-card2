@@ -48,6 +48,30 @@ hermes gateway setup
 
 > Note: Disable the built-in `feishu` platform if you run `feishu_card2` with the same Feishu/Lark bot credentials to avoid duplicate WebSocket listeners.
 
+### Feishu / Lark Open Platform Prerequisites
+
+1. Create a custom app in the [Feishu Open Platform](https://open.feishu.cn/) (or [Lark](https://open.larksuite.com/)) and enable the **Bot** capability.
+2. Enable the recommended app scopes:
+   - `im:message`, `im:message:send_as_bot`, `im:message:readonly`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`
+   - `im:resource` (inbound/outbound images, files, audio, and video)
+   - `im:chat:readonly` (chat metadata & `chat_mode` resolution)
+   - `cardkit:card:write`, `cardkit:card:read` (required for CardKit v1 streaming cards)
+3. Under **Events & Callbacks**, choose **Receive events via persistent WebSocket connection**:
+   - Event subscription: `im.message.receive_v1`
+   - Callback subscription: `card.action.trigger`
+4. Publish an app version so the scopes and subscriptions take effect.
+
+### Core Plugin Settings
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `streaming_enabled` | `true` | Enable CardKit v1 typewriter streaming (when `false`, sends static Card 2.0 cards) |
+| `show_thinking` | `true` | Show collapsible reasoning panel when reasoning deltas arrive |
+| `show_tool_timeline` | `true` | Show tool execution progress inside the collapsible panel |
+| `throttle_ms` | `200` | Minimum interval in ms between streaming body flushes (`50`–`2000`) |
+| `require_mention_in_group` | `true` | Require `@bot` mention to trigger replies in group chats |
+| `language` | `en` | User-facing UI language (`en` or `zh`) |
+
 ## Configuration: `language` Setting (English-First)
 
 User-facing cards, approval buttons, picker navigation, callback toasts, and `hermes gateway setup` prompts default to **English (`en`)**.
@@ -96,7 +120,7 @@ hermes config set plugins.entries.feishu-card2.settings.thinking_preview_lines 2
 
 - **External network connections**: Establishes a background WebSocket long connection (`lark-oapi`) and persistent HTTPS REST connections (`httpx.AsyncClient`) to `open.feishu.cn` (or `open.larksuite.com`, or a user-configured HTTPS domain) for bot probing, CardKit v1 streaming, IM messaging, interactive callbacks, and inbound/outbound media transfers.
 - **Credentials & access control**: Reads `FEISHU_CARD2_APP_ID`, `FEISHU_CARD2_APP_SECRET`, and optional `FEISHU_CARD2_*` settings exclusively via Hermes's profile-scoped config/secret helpers (`extra_or_secret`), never directly from `.env` files or other tools' credential stores.
-- **File & media access**: Downloads inbound Feishu images/files/audio into Hermes's temp/media cache directory, uploads explicit `MEDIA:/absolute/path/to/file` attachments referenced in agent replies, and fetches outbound image URLs through Hermes's SSRF-checked HTTP client (`platform_http_client`).
+- **File & media access**: Downloads inbound Feishu images, files, audio, and videos (`media`) into Hermes's temp/media cache directory; for authorized senders, calls `im.v1.message.get` to expand `merge_forward` transcripts and backfill standalone Card 2.0 stubs; uploads explicit `MEDIA:/absolute/path/to/file` attachments referenced in agent replies; and fetches outbound image URLs through Hermes's SSRF-checked HTTP client (`platform_http_client`).
 - **Telemetry & updates**: Zero telemetry or usage reporting; no self-updating code; no runtime monkey-patching of Hermes core.
 
 ---
@@ -233,9 +257,10 @@ FEISHU_E2E_CHAT_ID=oc_xxx \
 | `230099` | Card 2.0 中出现了旧版 1.0 `wide_screen_mode` | `card_budget.sanitize_card_schema2` 自动清理并强制 `width_mode: "fill"` |
 | `11310` | 单张卡片内 Markdown 表格超过 5 个 | 自动保留前 5 个表格，第 6 个起转为对齐代码块 |
 | `200860` | 单卡请求体超过 30 KB 平台硬上限 | 按 28 KB 软上限在 Markdown 边界触发分段拆卡（`ROLLOVER`） |
-| `200850` | CardKit 流式模式超时自动关闭 | 自动尝试 `PATCH /settings` 重开流式，失败则封存旧卡并新开续答卡 |
-| `200810` | 应用未开启 `cardkit:card:write` 或被限流 | 自动降级为静态 Card 2.0 或纯文本发送；请核对开放平台权限 |
-| `300317` | 并发更新导致 `sequence` 乱序/重复 | 单卡 `asyncio.Lock` 串行写 + 冲突自动顺延重试 |
+| `200850` | CardKit 流式模式超时自动关闭 | 自动尝试 `PATCH /settings` 重开流式，失败则原地 `PATCH` 内容或封存旧卡并新开续答卡 |
+| `200810` | 卡片正在处理交互回调，暂时无法更新 | 自动短暂退避重试 1 次（0.3s），仍失败则降级为静态 Card 2.0 或纯文本发送 |
+| `300309` | 卡片流式模式已被服务端关闭（或未开启 `streaming_mode`） | 自动尝试重开流式或切换为原地 `PATCH` 更新正文，失败则降级为静态卡片 |
+| `300317` | 并发更新导致 `sequence` 乱序/重复 | 单卡 `asyncio.Lock` 串行写 + 全写接口自动顺延 `sequence` 重试 |
 | `99992402` | 关流时 `summary.content` 为空或字段校验失败 | `build_settings_payload` 保证始终写入非空摘要 |
 | `9499` | `DELETE .../elements/:id` 缺少请求体 `sequence` | `card_stream._delete_element_safe` 强制将 `sequence` 置于 JSON 请求体 |
 | `99992354` | 回复锚点传入了非法 `reply_to` message_id | `open_message_id` 为空时不设回复锚点，直接走 `send_message` |

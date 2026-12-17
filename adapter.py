@@ -332,6 +332,10 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if bot_info:
                 self._bot_open_id = bot_info.get("open_id", "")
                 self._bot_name = bot_info.get("app_name", "")
+            if not self._bot_open_id:
+                logger.warning(
+                    "[feishu_card2] Bot identity probe returned no open_id; group @mention detection will not match unknown mentions"
+                )
             try:
                 self.transport.start_ws(
                     self._main_loop,
@@ -959,9 +963,6 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 return True
             if self._bot_name and m_name == self._bot_name:
                 return True
-            # When bot open_id probe hasn't populated in tests, match any explicit @_all or bot mention
-            if not self._bot_open_id and str(getattr(m, "key", "") or "").startswith("@_user_"):
-                return True
         return False
 
     async def _expand_merge_forward(self, message_id: str) -> tuple[str, list[MergeForwardMediaItem]]:
@@ -978,13 +979,25 @@ class FeishuCard2Adapter(BasePlatformAdapter):
     def _extract_inbound_text(
         self, msg_type: str, raw_content: str, mentions: list[Any]
     ) -> tuple[str, MessageType, list[str]]:
-        mention_keys: dict[str, str] = {}
+        bot_mention_keys: dict[str, str] = {}
+        mention_replacements: dict[str, str] = {}
         for m in mentions or ():
             key = str(getattr(m, "key", "") or "").strip()
             m_id = getattr(m, "id", None)
             m_open_id = str(getattr(m_id, "open_id", "") or "").strip()
-            if key and (not self._bot_open_id or m_open_id == self._bot_open_id):
-                mention_keys[key] = str(getattr(m, "name", "") or "")
+            m_name = str(getattr(m, "name", "") or "").strip()
+            is_bot = bool(
+                (self._bot_open_id and m_open_id == self._bot_open_id)
+                or (not self._bot_open_id and self._bot_name and m_name == self._bot_name)
+            )
+            if is_bot:
+                if key:
+                    bot_mention_keys[key] = m_name
+                    mention_replacements[key] = ""
+                if m_open_id:
+                    bot_mention_keys[m_open_id] = m_name
+            elif key:
+                mention_replacements[key] = f"@{m_name}" if m_name else ""
 
         if msg_type == "text":
             try:
@@ -992,13 +1005,15 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             except (TypeError, ValueError):
                 parsed = {"text": raw_content}
             text = str(parsed.get("text") or "") if isinstance(parsed, dict) else str(raw_content)
-            for key in sorted(mention_keys, key=len, reverse=True):
-                text = text.replace(key, "")
+            for key in sorted(mention_replacements, key=len, reverse=True):
+                text = text.replace(key, mention_replacements[key])
             text = _MENTION_PLACEHOLDER_RE.sub("", text).strip()
             return text, MessageType.TEXT, []
 
         if msg_type == "post":
-            text, img_keys = parse_inbound_post_content(raw_content, mention_keys)
+            text, img_keys = parse_inbound_post_content(raw_content, bot_mention_keys)
+            for key in sorted(mention_replacements, key=len, reverse=True):
+                text = text.replace(key, mention_replacements[key])
             text = _MENTION_PLACEHOLDER_RE.sub("", text).strip()
             resources = _walk_post_resources(raw_content)
             merged_imgs: list[str] = []

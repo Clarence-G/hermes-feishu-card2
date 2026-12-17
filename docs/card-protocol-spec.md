@@ -1,6 +1,6 @@
 # 飞书 CardKit v1 与 Card JSON 2.0 协议及模板规范
 
-> **状态**：v1.2 协议核验修订版（已对齐飞书官方文档与 Hermes 宿主契约）
+> **状态**：v0.1.7+ 实现同步版（已对齐飞书 CardKit v1 / IM v1 官方文档与 Hermes 宿主公开插件契约）
 
 本规范是 `card_stream.py`、`card_builder.py`、`card_budget.py` 与 `card_actions.py` 的唯一协议参考，固化了经官方文档与实测验证的飞书 OpenAPI 报文结构、频控硬约束与错误处理策略。
 
@@ -12,9 +12,11 @@
 
 ### 1.1 必备权限（Scopes）
 - `im:message` / `im:message:send_as_bot`（发送与回复消息）
+- `im:message:readonly`（读取合并转发 `merge_forward` 子消息与独立 Card 2.0 占位回填）
+- `im:chat:readonly`（查询群名称与 `chat_mode`，区分单聊/群聊/话题群）
 - `im:message.p2p_msg:readonly`（接收单聊消息）
 - `im:message.group_at_msg:readonly`（接收群聊 `@机器人` 消息）
-- `im:resource`（上传/下载图片与文件资源）
+- `im:resource`（上传/下载图片、文件、语音与视频资源）
 - `cardkit:card:write`（**核心**：创建、流式更新、修改配置与更新 CardKit 卡片实体）
 - `cardkit:card:read`（可选，读取卡片实体状态）
 
@@ -99,11 +101,11 @@
 | `element_id` 格式约束 | 含非法字符、非字母开头或超过 **20 字符** | 统一正则校验 `^[a-zA-Z][a-zA-Z0-9_]{0,19}$` |
 | `11310` (`card table number over limit`) | 单卡 Markdown 表格超过 **5 个** | 渲染前扫描表格数，第 6 个起自动降级为代码块 |
 | 单卡 **10 QPS** / 群聊 **5 QPS** | 高频透传 LLM Token Delta | 按 `card_id` 加串行锁 + 200ms 正文节流 + 1000ms 思考/工具合并窗口 |
-| `200850` (`Card streaming timeout`) | 长工具/慢推理轮次导致飞书自动关闭流式模式 | 优先尝试一次 `PATCH /settings` 重开 `streaming_mode: true`；失败则 `ROLLOVER` 封存旧卡并新开续答卡 |
-| `200810`（卡片正在交互中） | 卡片交互回调进行中尝试流式更新 | 审批/Clarify/选择器一律独立发卡，不与流式卡混用；若遇 `200810` 则退避重试或转新卡 |
+| `200850` (`Card streaming timeout`) | 长工具/慢推理轮次导致飞书自动关闭流式模式 | 优先尝试一次 `PATCH /settings` 重开 `streaming_mode: true`；失败则切换原地 `PATCH` 更新正文，仍失败再 `ROLLOVER` 封存旧卡并新开续答卡 |
+| `200810`（卡片正在交互中） | 卡片交互回调进行中暂时拒绝更新 | 审批/Clarify/选择器一律独立发卡，不与流式卡混用；`PUT /content` 遇 `200810` 先短暂退避重试 1 次（0.3s），仍失败再降级为静态卡 |
 | `300302` (`update_multi is false`) | 流式模式下未设 `update_multi: true` | 建卡与更新强制设置 `"update_multi": true` |
-| `300309` (`Card streaming closed`) | 建卡未开 `streaming_mode: true` 或关流后滞后帧继续写入 | 建卡强制开启 `streaming_mode: true`；关流或打断后状态机置 `CLOSED` 丢弃滞后帧 |
-| `300317`（`sequence` 未连续递增） | 并发写同一张卡导致 `sequence` 乱序或重复 | 单卡强串行 `asyncio.Lock` + 单调递增整数计数器 |
+| `300309` (`Card streaming closed`) | 服务端自动关闭流式或建卡未开 `streaming_mode: true` | 建卡强制开启 `streaming_mode: true`；若长轮次中服务端关流，自动尝试重开或切换原地 `PATCH` 恢复，失败则降级为静态卡；关流或打断后状态机置 `CLOSED` 丢弃滞后帧 |
+| `300317`（`sequence` 未连续递增） | 并发写同一张卡导致 `sequence` 乱序或重复 | 单卡强串行 `asyncio.Lock` + 全 CardKit 写接口统一自动顺延 `sequence` 重试一次 |
 | `99992402` (`field validation failed`) | `PATCH /settings` 缺少 `summary` 或 JSON 字段不合法 | 关流函数强制注入非空 `summary.content` 与 `uuid4` |
 | `9499` (`Missing required parameter: Sequence`) | `DELETE /elements/:id` 把 `sequence` 放到了 URL query | 统一通过 JSON Body 传递 `sequence` |
 | `230072`（消息编辑超 20 次） | 误用 `im.v1.message.update` 做流式输出 | 主路径完全走 CardKit v1；非流式降级只发静态卡，不循环 edit |
@@ -221,8 +223,8 @@
 - 切换分页或确认选择时，均在回调响应中直接同步返回更新后的 Card JSON 2.0；实际切换调用宿主传入的异步 `on_model_selected` / `on_choice_selected` 回调完成。
 
 ### 4.5 Slash 命令确认卡（Slash Confirm Card，走静态 Card 2.0）
-- 主要用于 `/reload-mcp` 等需二次确认的高影响操作（`once` / `always` / `cancel`），涉及非公开白名单的 `tools.slash_confirm`。
-- v0.1 保留向后兼容与特性探测设计，未获取宿主公开确认回调时自动沿用 Hermes 原生文本确认路径，绝不触发私有导入告警。
+- 主要用于 `/reload-mcp` 等需二次确认的高影响操作（`once` / `always` / `cancel`）。
+- 上游 Hermes Agent 已将 `approval.slash_confirm:resolve`（及 `gateway.approval_actor:slash_confirm_refusal`）正式公开至 `hermes_cli/data/plugin_api.json` 白名单；后续接入原生 Slash 确认卡片时可直接采用该公开契约并保留旧版宿主回退兼容。
 
 ### 4.6 Cron 与独立投递卡（Cron / Standalone Delivery Card，走静态 Card 2.0）
 - 顶部 `header` 标注任务名称与执行时间（`blue` / `green` / `red` 按成功或失败区分）。

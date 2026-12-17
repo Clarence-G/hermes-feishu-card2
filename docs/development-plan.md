@@ -1,7 +1,8 @@
 # Hermes 第三方飞书 Card 2.0 渠道插件 — 详细开发实施方案
 
-> **状态**：设计定稿（v1.2 协议与宿主契约核验修订版，待研发实施）  
-> **目标宿主**：Hermes Agent `>= 0.23.3`（Python `>= 3.11`）  
+> **状态**：已实现架构同步版（对应 `v0.1.7+`，已落地双模式防抖流式面板、`merge_forward` 展开、独立 Card 2.0 回填与全量鉴权加固）
+>
+> **目标宿主**：Hermes Agent `>= 0.23.0`（Python `>= 3.11`）
 > **插件形态**：独立第三方 `kind: platform` 目录插件（Manifest v2，in-process 优先）  
 > **标识约定**：插件包 ID 为 `feishu-card2`（用于 `plugin.yaml`、`plugins.entries.feishu-card2`、`plugin_data_dir("feishu-card2")`）；注册平台名为 `feishu_card2`（用于 `ctx.register_platform`、`gateway.platforms.feishu_card2`、`deliver=feishu_card2`）
 
@@ -56,7 +57,10 @@ hermes-feishu-card2/
 ├── card_builder.py             # 6 类 Card JSON 2.0 模板生成器
 ├── card_budget.py              # 30 KB / 200 元素 / 5 Table 预算检查与 Markdown-aware 拆卡器
 ├── card_actions.py             # card.action.trigger 回调分发、群聊鉴权与表单提取
-├── media.py                    # 图片/文件/语音上传下载与 SSRF 安全封装
+├── i18n.py                     # 英文优先（en/zh）双语文案目录与本地化辅助
+├── merge_forward.py            # merge_forward 递归展开、独立 Card 2.0 占位回填与富文本资源提取
+├── media.py                    # 图片/文件/语音/视频上传下载与 SSRF 安全封装
+├── setup_wizard.py             # hermes gateway setup 交互式配置向导
 ├── standalone.py               # 脱离 Gateway 的 standalone_sender_fn（供 Cron / hermes send）
 ├── scripts/
 │   └── feishu_smoke.py         # 真实飞书测试群端到端冒烟验收脚本
@@ -88,9 +92,9 @@ hermes-feishu-card2/
 | 平台注册元数据 | `gateway.platform_registry` (`PlatformEntry`) | 通过 `dataclasses.fields(PlatformEntry)` 做向后兼容特性探测 |
 | 去重与 SSRF 客户端 | `gateway.platforms.helpers` (`MessageDeduplicator`, `platform_http_client`) | 防重连重复消费、SSRF 安全媒体下载 |
 | 会话上下文读取 | `gateway.session_context` (`get_session_env`) | 在生命周期 Hook 中读取 `HERMES_SESSION_PLATFORM` / `HERMES_SESSION_CHAT_ID` / `HERMES_SESSION_THREAD_ID` / `HERMES_SESSION_KEY` / `HERMES_SESSION_MESSAGE_ID` |
-| 高危命令审批 | `tools.approval` (`resolve_gateway_approval_card`), `gateway.approval_actor` (`approval_refusal`, `refusal_text`) | 审批按钮点击鉴权与结算 |
+| 高危命令审批 | `tools.approval` (`resolve_gateway_approval_card`), `gateway.approval_actor` (`approval_refusal`, `approval_is_list_only`, `refusal_text`) | 审批按钮点击鉴权、静默拒绝与结算 |
 | Clarify 澄清提问 | `tools.clarify_gateway` (`get_pending`, `resolve_gateway_clarify`, `mark_awaiting_text`, `SKIPPED`), `gateway.approval_actor` (`clarify_refusal`) | 单选/多选/自定义输入按钮交互与鉴权 |
-| 模型与选项选择器 | `BasePlatformAdapter.send_model_picker` / `send_choice_picker`, `gateway.approval_actor` (`picker_refusal`, `update_prompt_refusal`, `slash_confirm_refusal`) | 原生模型/选项切换卡片与选择器鉴权 |
+| 模型、选项选择器与 Slash 确认 | `BasePlatformAdapter.send_model_picker` / `send_choice_picker`, `gateway.approval_actor` (`picker_refusal`, `update_prompt_refusal`, `slash_confirm_refusal`), `approval.slash_confirm:resolve` | 原生模型/选项切换卡片与选择器鉴权；`approval.slash_confirm:resolve` 现已正式列入 `plugin_api.json` 公开白名单 |
 | 持久化与单例工具 | `plugins.plugin_storage` (`plugin_data_dir`, `plugin_db`), `plugins.plugin_utils` (`lazy_singleton`, `SingletonSlot`) | 状态与并发原语写入独立插件数据目录（`[SILENT]`/`NO_REPLY` 已由 `GatewayStreamConsumer` 统一过滤） |
 | 配置向导 | `hermes_cli.gateway_setup_wizard`, `hermes_cli.setup`, `hermes_cli.cli_output` | 接入 `hermes gateway setup` 交互式配置向导 |
 
@@ -103,7 +107,7 @@ hermes-feishu-card2/
 | 能力 | 探测方式与降级策略 |
 | --- | --- |
 | 原生流式传输（`SUPPORTS_NATIVE_STREAMING` / `send_stream_frame`） | 适配器声明 `SUPPORTS_NATIVE_STREAMING = True`、实现 `supports_native_streaming(chat_type, metadata)` 与 `async def send_stream_frame(text, *, finalize=False, chat_id=None, reply_to=None, **kwargs) -> bool`（必须返回 `bool`；首帧可能是空文本 `("", finalize=False)`；因宿主不传 `thread_id`/`metadata`，需基于 `reply_to` 本地缓存反查话题锚点；覆写 `format_tool_event(...) -> None` 避免向正文注入重复工具文本）。审批断点期间宿主会退回 `adapter.send()`；旧版宿主不调用 `send_stream_frame` 时亦由 `send()` 静态 Card 2.0 兜底 |
-| 模型切换与 Slash 确认卡片（`send_model_picker` / `send_slash_confirm`） | `BasePlatformAdapter.send_model_picker` 由 `GatewayRunner` 直接下发 `providers` 与 `on_model_selected` 回调，无需导入内部模块；`send_slash_confirm`（用于 `/reload-mcp` 的 `once\|always\|cancel` 确认）所涉 `tools.slash_confirm` 不在 `plugin_api.json` 白名单中，v0.1 **禁止静态顶层导入**，直接沿用 Hermes 原生文本确认路径，绝不触发 `hermes plugins validate` 私有导入警告 |
+| 模型切换与 Slash 确认卡片（`send_model_picker` / `send_slash_confirm`） | `BasePlatformAdapter.send_model_picker` 由 `GatewayRunner` 直接下发 `providers` 与 `on_model_selected` 回调，无需导入内部模块；`approval.slash_confirm:resolve` 已于上游正式公开至 `hermes_cli/data/plugin_api.json` 白名单，接入时可通过 `try/except ImportError` 对旧版宿主保持优雅降级 |
 
 ### 3.3 配置单一真相源与 `plugin.yaml` 规范
 
@@ -118,7 +122,8 @@ label: Feishu Card 2.0
 kind: platform
 manifest_version: 2
 api_version: 1
-version: 0.1.0
+version: 0.1.7
+requires_hermes: ">=0.23.0"
 license: MIT
 description: Full Feishu/Lark Card JSON 2.0 & CardKit v1 streaming adapter for Hermes Agent
 tags: [gateway, feishu, lark, card2]

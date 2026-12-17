@@ -423,8 +423,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "zh": "2. 开启 WebSocket 长连接订阅：im.message.receive_v1 与 card.action.trigger",
     },
     "setup_step_3": {
-        "en": "3. Recommended scopes: im:message, im:message:send_as_bot, cardkit:card:write, im:resource.",
-        "zh": "3. 权限建议：im:message、im:message:send_as_bot、cardkit:card:write、im:resource",
+        "en": "3. Recommended scopes: im:message, im:message:send_as_bot, im:message:readonly, im:chat:readonly, cardkit:card:write, im:resource.",
+        "zh": "3. 权限建议：im:message、im:message:send_as_bot、im:message:readonly、im:chat:readonly、cardkit:card:write、im:resource",
     },
     "setup_prompt_app_id": {
         "en": "Feishu App ID (cli_...)",
