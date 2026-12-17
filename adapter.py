@@ -232,6 +232,10 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         # preserves Feishu thread anchors even when the core stream consumer omits thread_id.
         self._message_threads: OrderedDict[str, str] = OrderedDict()
         self._max_thread_cache = 2048
+        # Bounded LRU cache mapping chat_id -> normalized chat_type ("dm" | "group" | "forum").
+        # Feishu DM and group chat_ids both start with "oc_", so prefix matching is invalid.
+        self._chat_types: OrderedDict[str, str] = OrderedDict()
+        self._max_chat_type_cache = 2048
         self._stream_manager = CardStreamManager(self, get_turn_registry())
         self._action_router = CardActionRouter(self)
 
@@ -273,6 +277,33 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if not reply_to:
             return None
         return self._message_threads.get(reply_to.strip())
+
+    def remember_chat_type(self, chat_id: Optional[str], chat_type: Optional[str]) -> None:
+        cid = str(chat_id or "").strip()
+        raw = str(chat_type or "").strip().lower()
+        if not cid or not raw:
+            return
+        if raw in {"dm", "p2p"}:
+            normalized = "dm"
+        elif any(tok in raw for tok in ("topic", "thread", "forum")):
+            normalized = "forum"
+        elif raw == "group":
+            normalized = "group"
+        else:
+            return
+        self._chat_types[cid] = normalized
+        self._chat_types.move_to_end(cid)
+        while len(self._chat_types) > self._max_chat_type_cache:
+            self._chat_types.popitem(last=False)
+
+    def lookup_chat_type(self, chat_id: Optional[str], default: str = "group") -> str:
+        cid = str(chat_id or "").strip()
+        if cid.startswith("ou_"):
+            return "dm"
+        if cid and cid in self._chat_types:
+            self._chat_types.move_to_end(cid)
+            return self._chat_types[cid]
+        return default
 
     async def connect(self, *, is_reconnect: bool = False, **kwargs: Any) -> bool:
         self._creds = resolve_credentials(self.config)
@@ -605,18 +636,29 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if chat_id.startswith("ou_"):
             return {"name": chat_id, "type": "dm"}
         if self.transport is None:
-            return {"name": chat_id, "type": "group" if chat_id.startswith("oc_") else "dm"}
+            return {"name": chat_id, "type": self.lookup_chat_type(chat_id, default="group" if chat_id.startswith("oc_") else "dm")}
         try:
             res = await self.transport.get_chat_info(chat_id)
             if res.ok and res.data:
-                chat_type = "dm" if res.data.get("chat_type") in {"p2p", "private"} else "group"
+                chat_mode = str(res.data.get("chat_mode") or "").strip().lower()
+                raw_chat_type = str(res.data.get("chat_type") or "").strip().lower()
+                if chat_mode == "p2p":
+                    chat_type = "dm"
+                elif any(tok in chat_mode for tok in ("topic", "thread", "forum")):
+                    chat_type = "forum"
+                elif chat_mode == "group":
+                    chat_type = "group"
+                else:
+                    # Feishu chat_type="private" denotes a private group, never a DM.
+                    chat_type = "dm" if raw_chat_type == "p2p" else "group"
+                self.remember_chat_type(chat_id, chat_type)
                 return {
                     "name": str(res.data.get("name") or chat_id),
                     "type": chat_type,
                 }
         except Exception as exc:
             logger.debug("[feishu_card2] get_chat_info(%s) failed: %s", chat_id, exc)
-        return {"name": chat_id, "type": "group" if chat_id.startswith("oc_") else "dm"}
+        return {"name": chat_id, "type": self.lookup_chat_type(chat_id, default="group" if chat_id.startswith("oc_") else "dm")}
 
     def _is_inbound_fetch_authorized(
         self,
@@ -643,7 +685,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         allowed_users = list(creds.allowed_users or [])
         group_allowed_chats = list(creds.group_allowed_chats or [])
 
-        if chat_kind == "group":
+        if chat_kind in {"group", "forum", "topic"}:
             if group_allowed_chats:
                 if "*" not in group_allowed_chats and chat not in group_allowed_chats:
                     return False
@@ -761,6 +803,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             ).strip()
 
         if fetch_allowed:
+            self.remember_chat_type(chat_id, chat_type)
             self.remember_message_thread(message_id, thread_id)
 
         source = SessionSource(
@@ -970,6 +1013,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             request_id=request_id,
             session_key=session_key,
             command=command,
+            chat_id=prompt.chat_id,
         )
         card = build_approval_card(
             command=command,
@@ -980,6 +1024,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             lang=self.behavior_settings.language,
         )
         meta = dict(getattr(prompt, "metadata", None) or {})
+        if meta.get("chat_type"):
+            self.remember_chat_type(prompt.chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         return await self.send(prompt.chat_id, prompt.text or command, metadata=meta)
 
@@ -994,6 +1040,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
     ) -> SendResult:
         """Send single-choice or multi-choice form Card 2.0 prompt."""
         meta = dict(metadata or {})
+        if meta.get("chat_type"):
+            self.remember_chat_type(chat_id, meta.get("chat_type"))
         multi_select = bool(meta.get("multi_select"))
         card = build_clarify_card(
             clarify_id=clarify_id,
@@ -1005,7 +1053,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         res = await self.send(chat_id, question, metadata=meta)
         if res.success and res.message_id:
-            self._action_router.remember_clarify(clarify_id, res.message_id, question)
+            self._action_router.remember_clarify(clarify_id, res.message_id, question, chat_id=chat_id)
         return res
 
     async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:
@@ -1058,6 +1106,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             lang=lang,
         )
         meta = dict(metadata or {})
+        if meta.get("chat_type"):
+            self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         res = await self.send(chat_id, picker_title, metadata=meta)
         if res.success and res.message_id:
@@ -1094,6 +1144,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             lang=lang,
         )
         meta = dict(metadata or {})
+        if meta.get("chat_type"):
+            self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         res = await self.send(chat_id, resolved_title, metadata=meta)
         if res.success and res.message_id:
@@ -1297,7 +1349,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             event = getattr(data, "event", None)
             action = getattr(event, "action", None)
             val = getattr(action, "value", None)
-            if isinstance(val, dict) and val.get("hermes_route") == "approval":
+            if (
+                isinstance(val, dict)
+                and val.get("hermes_route") == "approval"
+                and getattr(resp, "card", None) is not None
+            ):
                 ctx = getattr(event, "context", None)
                 chat_id = str(getattr(ctx, "open_chat_id", "") or "").strip()
                 loop = self._main_loop

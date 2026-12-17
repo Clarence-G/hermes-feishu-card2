@@ -82,7 +82,7 @@ def normalize_base_response(resp: Any) -> FeishuApiResult:
         data = {}
         inner = getattr(resp, "data", None)
         if inner is not None:
-            for key in ("message_id", "card_id", "chat_id", "name", "chat_type", "image_key", "file_key", "items"):
+            for key in ("message_id", "card_id", "chat_id", "name", "chat_type", "chat_mode", "image_key", "file_key", "items"):
                 val = getattr(inner, key, None)
                 if val is not None:
                     data[key] = val

@@ -15,6 +15,18 @@ from gateway.approval_actor import (
     picker_refusal,
     refusal_text,
 )
+try:
+    from gateway.approval_actor import approval_is_list_only
+except ImportError:  # pragma: no cover - backward compatibility with older Hermes versions
+    def approval_is_list_only(_session_key: str, _request_id: Optional[str]) -> bool:
+        return False
+
+try:
+    from gateway.platforms.base import unauthorized_action_notice
+except ImportError:  # pragma: no cover - backward compatibility with older Hermes versions
+    def unauthorized_action_notice(_platform: Any) -> str:
+        return "You are not authorized to perform this action."
+
 from gateway.platforms.event import MessageEvent, MessageType, SessionSource
 from tools.approval import resolve_gateway_approval_card
 from tools.clarify_gateway import get_pending, mark_awaiting_text, resolve_gateway_clarify
@@ -158,25 +170,55 @@ class CardActionRouter:
     def __init__(self, adapter: Any) -> None:
         self._adapter = adapter
         self._pickers: dict[str, ActivePickerState] = {}
-        self._clarify_messages: dict[str, tuple[str, str]] = {}  # clarify_id -> (message_id, question)
-        self._approvals: dict[str, str] = {}  # request_id/session_key -> command summary
+        self._clarify_messages: dict[str, tuple[str, str, str]] = {}  # clarify_id -> (message_id, question, chat_id)
+        self._approvals: dict[str, tuple[str, str]] = {}  # request_id/session_key -> (command summary, chat_id)
 
     @property
     def _language(self) -> str:
         settings = getattr(self._adapter, "behavior_settings", None)
         return getattr(settings, "language", DEFAULT_LANGUAGE)
 
-    def remember_approval(self, *, request_id: Optional[str], session_key: str, command: str) -> None:
+    def _adapter_extra(self) -> Any:
+        return getattr(getattr(self._adapter, "config", None), "extra", None)
+
+    def _unauthorized_toast(self) -> str:
+        platform = getattr(self._adapter, "platform", "feishu_card2")
+        return unauthorized_action_notice(platform)
+
+    def remember_approval(
+        self,
+        *,
+        request_id: Optional[str],
+        session_key: str,
+        command: str,
+        chat_id: str = "",
+    ) -> None:
         key = request_id or session_key
         if key:
-            self._approvals[key] = command
+            self._approvals[key] = (command, str(chat_id or "").strip())
 
-    def remember_clarify(self, clarify_id: str, message_id: str, question: str) -> None:
+    def remember_clarify(
+        self,
+        clarify_id: str,
+        message_id: str,
+        question: str,
+        *,
+        chat_id: str = "",
+    ) -> None:
         if clarify_id and message_id:
-            self._clarify_messages[clarify_id] = (message_id, question)
+            self._clarify_messages[clarify_id] = (message_id, question, str(chat_id or "").strip())
 
     def get_clarify_message(self, clarify_id: str) -> Optional[tuple[str, str]]:
-        return self._clarify_messages.get(clarify_id)
+        entry = self._clarify_messages.get(clarify_id)
+        if not entry:
+            return None
+        return (entry[0], entry[1])
+
+    def get_clarify_chat_id(self, clarify_id: str) -> str:
+        entry = self._clarify_messages.get(clarify_id)
+        if not entry or len(entry) < 3:
+            return ""
+        return entry[2]
 
     def register_picker(self, state: ActivePickerState) -> None:
         self._pickers[state.picker_id] = state
@@ -186,24 +228,30 @@ class CardActionRouter:
             if oldest != state.picker_id:
                 self._pickers.pop(oldest, None)
 
-    def _is_actor_admitted(self, clicker_id: str, chat_id: str) -> bool:
-        """Check adapter-level admission / allowlists for card button presses."""
+    def _resolve_chat_type(self, chat_id: str) -> str:
+        cid = str(chat_id or "").strip()
+        if cid.startswith("ou_"):
+            return "dm"
+        lookup = getattr(self._adapter, "lookup_chat_type", None)
+        if callable(lookup):
+            return str(lookup(cid, default="group") or "group")
+        return "group" if cid.startswith("oc_") else "dm"
+
+    def _is_actor_admitted(self, clicker_id: str, chat_id: str, chat_type: Optional[str] = None) -> bool:
+        """Check adapter-level admission / allowlists (fail-closed, unified with inbound authz)."""
         if not clicker_id:
             return False
-        creds = self._adapter.credentials
-        is_group = bool(chat_id and chat_id.startswith("oc_"))
-        if is_group:
-            if creds.group_allowed_chats and chat_id not in creds.group_allowed_chats:
-                return False
-            if creds.allowed_users and not creds.allow_all_users:
-                return clicker_id in creds.allowed_users
-            return True
-        if creds.allow_all_users:
-            return True
-        if creds.allowed_users:
-            return clicker_id in creds.allowed_users
-        # When no static list is set, let Gateway actor helpers decide by owner/session authority.
-        return True
+        resolved_type = chat_type or self._resolve_chat_type(chat_id)
+        auth_fn = getattr(self._adapter, "_is_inbound_fetch_authorized", None)
+        if callable(auth_fn):
+            return bool(
+                auth_fn(
+                    sender_open_id=clicker_id,
+                    chat_type=resolved_type,
+                    chat_id=chat_id,
+                )
+            )
+        return False
 
     def handle_action_sync(self, data: Any) -> Any:
         """Process a card.action.trigger event synchronously within 3 seconds."""
@@ -223,20 +271,35 @@ class CardActionRouter:
         request_id = ctx.action_value.get("request_id")
         session_key = str(ctx.action_value.get("session_key") or "")
         choice = str(ctx.action_value.get("choice") or "deny")
-        admin_ids = tuple(self._adapter.credentials.allowed_users)
-        admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
+        approval_key = request_id or session_key
+        stored = self._approvals.get(approval_key) if approval_key else None
+        expected_chat_id = stored[1] if isinstance(stored, tuple) and len(stored) >= 2 else ""
 
+        if expected_chat_id and ctx.chat_id and ctx.chat_id != expected_chat_id:
+            if approval_is_list_only(session_key, request_id):
+                return build_callback_response()
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
+        if not admitted:
+            if approval_is_list_only(session_key, request_id):
+                return build_callback_response()
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        extra = self._adapter_extra()
         refusal = approval_refusal(
             session_key,
             ctx.clicker_id,
-            admin_ids=admin_ids,
+            extra=extra,
             request_id=request_id,
             choice=choice,
             admitted=admitted,
         )
         if refusal:
+            if approval_is_list_only(session_key, request_id):
+                return build_callback_response()
             return build_callback_response(
-                toast_text=refusal_text(ctx.clicker_id or t("actor_default_user", lang)) if "owner" in refusal.lower() else refusal,
+                toast_text=refusal_text(refusal),
                 toast_type="warning",
             )
 
@@ -245,10 +308,12 @@ class CardActionRouter:
             choice,
             request_id,
             actor_id=ctx.clicker_id,
-            admin_ids=admin_ids,
+            extra=extra,
             admitted=admitted,
         )
-        command = self._approvals.pop(request_id or session_key, "") or str(ctx.action_value.get("command") or "")
+        popped = self._approvals.pop(approval_key, None) if approval_key else None
+        saved_cmd = popped[0] if isinstance(popped, tuple) else (popped or "")
+        command = saved_cmd or str(ctx.action_value.get("command") or "")
         decision_label = get_approval_choice_label(choice, lang)
         if resolved_count <= 0:
             card = build_approval_resolved_card(
@@ -281,17 +346,23 @@ class CardActionRouter:
         lang = self._language
         clarify_id = str(ctx.action_value.get("clarify_id") or "")
         mode = str(ctx.action_value.get("mode") or "single")
-        admin_ids = tuple(self._adapter.credentials.allowed_users)
-        admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
+        expected_chat_id = self.get_clarify_chat_id(clarify_id)
+        if expected_chat_id and ctx.chat_id and ctx.chat_id != expected_chat_id:
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
 
+        admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
+        if not admitted:
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        extra = self._adapter_extra()
         refusal = clarify_refusal(
             clarify_id,
             ctx.clicker_id,
-            admin_ids=admin_ids,
+            extra=extra,
             admitted=admitted,
         )
         if refusal:
-            return build_callback_response(toast_text=refusal, toast_type="warning")
+            return build_callback_response(toast_text=refusal_text(refusal), toast_type="warning")
 
         pending = get_pending(clarify_id)
         if pending is None:
@@ -302,7 +373,8 @@ class CardActionRouter:
                 toast_type="warning",
             )
 
-        question = str(getattr(pending, "question", "") or (self._clarify_messages.get(clarify_id) or ("", ""))[1])
+        clarify_entry = self.get_clarify_message(clarify_id)
+        question = str(getattr(pending, "question", "") or (clarify_entry[1] if clarify_entry else ""))
         if mode == "custom_text":
             mark_awaiting_text(clarify_id)
             return build_callback_response(
@@ -353,6 +425,10 @@ class CardActionRouter:
     def _handle_picker(self, ctx: CardCallbackContext) -> Any:
         lang = self._language
         picker_id = str(ctx.action_value.get("picker_id") or "")
+        admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
+        if not admitted:
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
         state = self._pickers.get(picker_id)
         if state is None:
             return build_callback_response(
@@ -361,9 +437,12 @@ class CardActionRouter:
                 toast_type="warning",
             )
 
-        refusal = picker_refusal(state.on_selected, ctx.clicker_id)
+        if state.chat_id and ctx.chat_id and ctx.chat_id != state.chat_id:
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        refusal = picker_refusal(state.on_selected, ctx.clicker_id, extra=self._adapter_extra())
         if refusal:
-            return build_callback_response(toast_text=refusal, toast_type="warning")
+            return build_callback_response(toast_text=refusal_text(refusal), toast_type="warning")
 
         action_kind = str(ctx.action_value.get("action_kind") or "select")
         if action_kind == "page":
@@ -465,7 +544,7 @@ class CardActionRouter:
             )
 
         reply_anchor = ctx.open_message_id if ctx.open_message_id else None
-        chat_type = "group" if chat_id.startswith("oc_") else "dm"
+        chat_type = self._resolve_chat_type(chat_id)
         thread_id = self._adapter.lookup_thread_for_reply(reply_anchor)
         source = SessionSource(
             platform=self._adapter.platform,

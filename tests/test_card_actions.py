@@ -238,6 +238,273 @@ class TestInteractiveCardsPhase3(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(synthetic.reply_to_message_id, "om_anchor_88")
         self.assertIn("value_1", synthetic.text)
 
+    async def test_cr01_approval_passes_extra_no_admin_ids_refusal_text_and_list_only(self) -> None:
+        adapter, _tr = self._build_adapter()
+        adapter.config.extra["allowed_users"] = ["ou_alice", "ou_bob"]
+        adapter.config.extra["group_allow_admin_from"] = ["ou_admin"]
+        adapter._creds = None  # ensure resolve_credentials reads updated extra
+
+        prompt = ExecApprovalPrompt(
+            chat_id="oc_group_1",
+            session_key="sess_cr01",
+            text="Approve?",
+            actions=[],
+            command="ls -la",
+            description="check",
+            smart_denied=False,
+            request_id="req_cr01",
+        )
+        await adapter._send_exec_approval_prompt(prompt)
+
+        # 1. Refusal passes extra, NEVER admin_ids, and passes requester ("Alice") to refusal_text
+        with (
+            patch("hermes_feishu_card2.card_actions.approval_refusal", return_value="Alice") as mock_ref,
+            patch("hermes_feishu_card2.card_actions.approval_is_list_only", return_value=False),
+            patch("hermes_feishu_card2.card_actions.refusal_text", side_effect=lambda r: f"Only {r} may answer") as mock_fmt,
+            patch("hermes_feishu_card2.card_actions.resolve_gateway_approval_card") as mock_res,
+        ):
+            ev = _make_card_trigger(
+                clicker_id="ou_bob",
+                chat_id="oc_group_1",
+                action_value={
+                    "hermes_route": "approval",
+                    "request_id": "req_cr01",
+                    "session_key": "sess_cr01",
+                    "choice": "once",
+                },
+            )
+            resp = adapter._on_card_action(ev)
+            self.assertNotIn("admin_ids", mock_ref.call_args.kwargs)
+            self.assertIs(mock_ref.call_args.kwargs["extra"], adapter.config.extra)
+            mock_fmt.assert_called_once_with("Alice")
+            self.assertEqual(resp.toast.content, "Only Alice may answer")
+            self.assertIsNone(resp.card)
+            mock_res.assert_not_called()
+
+        # 2. approval_is_list_only=True -> silent refusal (no toast, no card)
+        with (
+            patch("hermes_feishu_card2.card_actions.approval_refusal", return_value="Alice"),
+            patch("hermes_feishu_card2.card_actions.approval_is_list_only", return_value=True),
+            patch("hermes_feishu_card2.card_actions.resolve_gateway_approval_card") as mock_res,
+        ):
+            ev = _make_card_trigger(
+                clicker_id="ou_bob",
+                chat_id="oc_group_1",
+                action_value={
+                    "hermes_route": "approval",
+                    "request_id": "req_cr01",
+                    "session_key": "sess_cr01",
+                    "choice": "once",
+                },
+            )
+            resp = adapter._on_card_action(ev)
+            self.assertIsNone(resp.toast)
+            self.assertIsNone(resp.card)
+            mock_res.assert_not_called()
+
+        # 3. Authorized clicker resolves passing extra and NO admin_ids
+        with (
+            patch("hermes_feishu_card2.card_actions.approval_refusal", return_value=None) as mock_ref,
+            patch("hermes_feishu_card2.card_actions.resolve_gateway_approval_card", return_value=1) as mock_res,
+        ):
+            ev = _make_card_trigger(
+                clicker_id="ou_alice",
+                chat_id="oc_group_1",
+                action_value={
+                    "hermes_route": "approval",
+                    "request_id": "req_cr01",
+                    "session_key": "sess_cr01",
+                    "choice": "once",
+                },
+            )
+            resp = adapter._on_card_action(ev)
+            self.assertNotIn("admin_ids", mock_ref.call_args.kwargs)
+            self.assertIs(mock_ref.call_args.kwargs["extra"], adapter.config.extra)
+            self.assertNotIn("admin_ids", mock_res.call_args.kwargs)
+            self.assertIs(mock_res.call_args.kwargs["extra"], adapter.config.extra)
+            self.assertIsNotNone(resp.card)
+
+    async def test_cr01_picker_and_cross_chat_admission_and_refusal_text(self) -> None:
+        adapter, tr = self._build_adapter()
+        adapter.config.extra["allowed_users"] = ["ou_owner_1", "ou_bob"]
+        adapter.config.extra["group_allowed_chats"] = ["oc_group_1", "oc_group_other"]
+
+        selected_calls = []
+
+        async def on_selected(chat_id, val):
+            selected_calls.append((chat_id, val))
+            return f"Picked {val}"
+
+        await adapter.send_choice_picker(
+            "oc_group_1",
+            "Choose option",
+            [{"value": "a", "label": "A"}],
+            "sess_p1",
+            on_selected,
+        )
+        sent_card = json.loads(tr.send_message.await_args.args[2])
+        picker_id = next(el["value"]["picker_id"] for el in sent_card["body"]["elements"] if el.get("tag") == "button")
+
+        # 1. Unauthorized clicker blocked EVEN when picker_refusal returns None
+        with patch("hermes_feishu_card2.card_actions.picker_refusal", return_value=None) as mock_pref:
+            resp = adapter._on_card_action(
+                _make_card_trigger(
+                    clicker_id="ou_stranger",
+                    chat_id="oc_group_1",
+                    action_value={"hermes_route": "picker", "picker_id": picker_id, "action_kind": "select", "value": "a"},
+                )
+            )
+            self.assertIsNotNone(resp.toast)
+            self.assertIsNone(resp.card)
+            mock_pref.assert_not_called()
+            self.assertEqual(selected_calls, [])
+
+        # 2. Cross-chat click blocked even for admitted user
+        with patch("hermes_feishu_card2.card_actions.picker_refusal", return_value=None) as mock_pref:
+            resp = adapter._on_card_action(
+                _make_card_trigger(
+                    clicker_id="ou_owner_1",
+                    chat_id="oc_group_other",
+                    action_value={"hermes_route": "picker", "picker_id": picker_id, "action_kind": "select", "value": "a"},
+                )
+            )
+            self.assertIsNotNone(resp.toast)
+            self.assertIsNone(resp.card)
+            mock_pref.assert_not_called()
+            self.assertEqual(selected_calls, [])
+
+        # 3. Admitted non-opener hits picker_refusal with extra and formats with refusal_text
+        with (
+            patch("hermes_feishu_card2.card_actions.picker_refusal", return_value="Alice") as mock_pref,
+            patch("hermes_feishu_card2.card_actions.refusal_text", side_effect=lambda r: f"Only {r} can pick") as mock_fmt,
+        ):
+            resp = adapter._on_card_action(
+                _make_card_trigger(
+                    clicker_id="ou_bob",
+                    chat_id="oc_group_1",
+                    action_value={"hermes_route": "picker", "picker_id": picker_id, "action_kind": "select", "value": "a"},
+                )
+            )
+            self.assertIs(mock_pref.call_args.kwargs["extra"], adapter.config.extra)
+            mock_fmt.assert_called_once_with("Alice")
+            self.assertEqual(resp.toast.content, "Only Alice can pick")
+            self.assertIsNone(resp.card)
+
+        # 4. Cross-chat clarify click blocked
+        await adapter.send_clarify("oc_group_1", "Pick?", ["yes", "no"], "clr_cross", "sess_c1")
+        with patch("hermes_feishu_card2.card_actions.resolve_gateway_clarify") as mock_clr_res:
+            resp = adapter._on_card_action(
+                _make_card_trigger(
+                    clicker_id="ou_owner_1",
+                    chat_id="oc_group_other",
+                    action_value={"hermes_route": "clarify", "clarify_id": "clr_cross", "choice_label": "yes"},
+                )
+            )
+            self.assertIsNotNone(resp.toast)
+            self.assertIsNone(resp.card)
+            mock_clr_res.assert_not_called()
+
+    async def test_cr02_dm_oc_chat_id_not_blocked_by_group_allowlist_and_pairing_fail_closed(self) -> None:
+        from hermes_feishu_card2.transport import normalize_base_response
+
+        adapter, tr = self._build_adapter()
+        adapter.config.extra["allowed_users"] = ["ou_owner"]
+        adapter.config.extra["group_allowed_chats"] = ["oc_group_only"]
+        adapter._bot_open_id = "ou_bot_1"
+
+        # 1. Simulate inbound DM message with oc_dm_1 -> caches chat_type="dm"
+        dm_inbound = types.SimpleNamespace(
+            event=types.SimpleNamespace(
+                sender=types.SimpleNamespace(sender_type="user", sender_id=types.SimpleNamespace(open_id="ou_owner")),
+                message=types.SimpleNamespace(
+                    message_id="om_dm_in_1",
+                    chat_id="oc_dm_1",
+                    chat_type="p2p",
+                    message_type="text",
+                    content='{"text":"hello"}',
+                    mentions=[],
+                    root_id=None,
+                    parent_id=None,
+                ),
+            )
+        )
+        await adapter._on_ws_message(dm_inbound)
+        self.assertEqual(adapter.lookup_chat_type("oc_dm_1"), "dm")
+
+        # DM approval callback must be admitted and NOT rejected by group_allowed_chats
+        with (
+            patch("hermes_feishu_card2.card_actions.approval_refusal", return_value=None),
+            patch("hermes_feishu_card2.card_actions.resolve_gateway_approval_card", return_value=1) as mock_res,
+        ):
+            resp = adapter._on_card_action(
+                _make_card_trigger(
+                    clicker_id="ou_owner",
+                    chat_id="oc_dm_1",
+                    action_value={"hermes_route": "approval", "request_id": "req_dm_1", "session_key": "sk_dm", "choice": "once"},
+                )
+            )
+            mock_res.assert_called_once()
+            self.assertIsNotNone(resp.card)
+
+        # DM custom card/form must construct SessionSource(chat_type="dm")
+        adapter._on_card_action(
+            _make_card_trigger(
+                clicker_id="ou_owner",
+                chat_id="oc_dm_1",
+                action_value={"k": "v"},
+                form_value={"f": "1"},
+            )
+        )
+        self.assertEqual(adapter._last_custom_event.source.chat_type, "dm")
+
+        # 2. Pairing mode (allowed_users=[], allow_all_users=False): fail-closed without auth callback
+        cfg_pair = PlatformConfig(
+            enabled=True,
+            extra={"app_id": "cli_p", "app_secret": "sec_p", "allowed_users": [], "allow_all_users": False},
+        )
+        pair_adapter = FeishuCard2Adapter(cfg_pair, get_plugin_config=lambda _k, d=None: d, transport=tr)
+        pair_adapter.remember_chat_type("oc_dm_pair", "dm")
+        self.assertFalse(pair_adapter._action_router._is_actor_admitted("ou_stranger", "oc_dm_pair"))
+
+        # With _is_sender_authorized callback wired: stranger -> False, paired -> True
+        pair_adapter.set_authorization_check(lambda uid, _ct, _cid: uid == "ou_paired")
+        self.assertFalse(pair_adapter._action_router._is_actor_admitted("ou_stranger", "oc_dm_pair"))
+        self.assertTrue(pair_adapter._action_router._is_actor_admitted("ou_paired", "oc_dm_pair"))
+
+        # 3. get_chat_info uses chat_mode (not chat_type="private")
+        tr.get_chat_info = AsyncMock(
+            return_value=FeishuApiResult(
+                ok=True,
+                code=0,
+                data={"name": "Private Team", "chat_type": "private", "chat_mode": "group"},
+            )
+        )
+        info_grp = await adapter.get_chat_info("oc_priv_grp")
+        self.assertEqual(info_grp, {"name": "Private Team", "type": "group"})
+        self.assertEqual(adapter.lookup_chat_type("oc_priv_grp"), "group")
+
+        tr.get_chat_info = AsyncMock(
+            return_value=FeishuApiResult(
+                ok=True,
+                code=0,
+                data={"name": "Alice DM", "chat_type": "p2p", "chat_mode": "p2p"},
+            )
+        )
+        info_dm = await adapter.get_chat_info("oc_dm_info")
+        self.assertEqual(info_dm, {"name": "Alice DM", "type": "dm"})
+        self.assertEqual(adapter.lookup_chat_type("oc_dm_info"), "dm")
+
+        # normalize_base_response preserves chat_mode attribute fallback
+        fake_resp = types.SimpleNamespace(
+            success=lambda: True,
+            code=0,
+            msg="ok",
+            raw=None,
+            data=types.SimpleNamespace(name="Topic Room", chat_type="private", chat_mode="topic"),
+        )
+        normalized = normalize_base_response(fake_resp)
+        self.assertEqual(normalized.data.get("chat_mode"), "topic")
+
 
 if __name__ == "__main__":
     unittest.main()
