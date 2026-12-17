@@ -14,7 +14,7 @@ from typing import Any, Callable, Optional
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, ExecApprovalPrompt, SendResult
-from gateway.platforms.event import MessageEvent, MessageType, SessionSource
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, SessionSource
 from gateway.platforms.helpers import MessageDeduplicator
 
 from .card_actions import ActivePickerState, CardActionRouter
@@ -70,6 +70,15 @@ logger = logging.getLogger(__name__)
 _FEISHU_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,128}$")
 _VALID_REPLY_MSG_RE = re.compile(r"^om_[a-zA-Z0-9_]+$")
 _MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+\s*")
+
+# Processing-status reactions (opt-in via ``processing_reactions``). Feishu reactions render
+# as prominent badges, so only the start (Typing) and failure (CrossMark) are marked; the
+# reply itself is the success signal.
+_REACTION_IN_PROGRESS = "Typing"
+_REACTION_FAILURE = "CrossMark"
+# Bound on the (message_id -> reaction_id) handle cache. Happy-path entries drain on
+# completion; the cap is a safeguard against unbounded growth from delete-failures.
+_PROCESSING_REACTION_CACHE_MAX = 256
 
 
 def _resolve_platform_enum() -> Platform:
@@ -236,6 +245,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         # Feishu DM and group chat_ids both start with "oc_", so prefix matching is invalid.
         self._chat_types: OrderedDict[str, str] = OrderedDict()
         self._max_chat_type_cache = 2048
+        # message_id -> reaction_id for the in-progress "Typing" badge (drained on completion).
+        self._pending_processing_reactions: OrderedDict[str, str] = OrderedDict()
         self._stream_manager = CardStreamManager(self, get_turn_registry())
         self._action_router = CardActionRouter(self)
 
@@ -605,6 +616,91 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         except Exception as exc:
             logger.debug("[feishu_card2] delete_message(%s) failed: %s", message_id, exc)
             return False
+
+    # --- Processing status reactions (opt-in; driven by core lifecycle hooks) ---
+
+    def _reactions_enabled(self) -> bool:
+        return self.behavior_settings.processing_reactions
+
+    async def _add_reaction(self, chat_id: str, message_id: str, emoji: str) -> str | None:
+        """React ``emoji`` on a message; return the ``reaction_id`` needed for later removal."""
+        del chat_id  # Feishu REST reactions are addressed by message_id alone; kept for base contract.
+        if self.transport is None or not message_id or not emoji:
+            return None
+        try:
+            res = await self.transport.request_json(
+                "POST",
+                "/open-apis/im/v1/messages/:message_id/reactions",
+                paths={"message_id": message_id},
+                body={"reaction_type": {"emoji_type": emoji}},
+            )
+            if res.ok:
+                return str(res.data.get("reaction_id") or "") or None
+            logger.debug(
+                "[feishu_card2] Add reaction %s on %s rejected: code=%s msg=%s",
+                emoji,
+                message_id,
+                res.code,
+                res.msg,
+            )
+        except Exception as exc:  # noqa: BLE001 - lifecycle hooks must never break message flow
+            logger.debug("[feishu_card2] Add reaction %s on %s failed: %s", emoji, message_id, exc)
+        return None
+
+    async def _remove_reaction(self, chat_id: str, message_id: str, reaction_id: str | None = None) -> bool:
+        del chat_id  # Feishu REST reactions are addressed by message_id alone; kept for base contract.
+        if self.transport is None or not message_id or not reaction_id:
+            return False
+        try:
+            res = await self.transport.request_json(
+                "DELETE",
+                "/open-apis/im/v1/messages/:message_id/reactions/:reaction_id",
+                paths={"message_id": message_id, "reaction_id": reaction_id},
+            )
+            if res.ok:
+                return True
+            logger.debug(
+                "[feishu_card2] Remove reaction %s on %s rejected: code=%s msg=%s",
+                reaction_id,
+                message_id,
+                res.code,
+                res.msg,
+            )
+        except Exception as exc:  # noqa: BLE001 - lifecycle hooks must never break message flow
+            logger.debug("[feishu_card2] Remove reaction %s on %s failed: %s", reaction_id, message_id, exc)
+        return False
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        message_id = getattr(event, "message_id", None)
+        if not self._reactions_enabled() or not message_id or message_id in self._pending_processing_reactions:
+            return
+        chat_id = getattr(event.source, "chat_id", None)
+        if not chat_id:
+            return
+        reaction_id = await self._add_reaction(chat_id, message_id, _REACTION_IN_PROGRESS)
+        if reaction_id:
+            cache = self._pending_processing_reactions
+            cache[message_id] = reaction_id
+            cache.move_to_end(message_id)
+            while len(cache) > _PROCESSING_REACTION_CACHE_MAX:
+                cache.popitem(last=False)
+
+    async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
+        message_id = getattr(event, "message_id", None)
+        if not self._reactions_enabled() or not message_id:
+            return
+        chat_id = getattr(event.source, "chat_id", None)
+        if not chat_id:
+            return
+        start_reaction_id = self._pending_processing_reactions.get(message_id)
+        if start_reaction_id:
+            if not await self._remove_reaction(chat_id, message_id, start_reaction_id):
+                # Don't stack a second badge on a Typing we couldn't remove; keep the handle
+                # so the LRU eventually evicts it.
+                return
+            self._pending_processing_reactions.pop(message_id, None)
+        if outcome is ProcessingOutcome.FAILURE:
+            await self._add_reaction(chat_id, message_id, _REACTION_FAILURE)
 
     async def _send_one_card_or_text(
         self,

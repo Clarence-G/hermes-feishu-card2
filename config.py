@@ -186,6 +186,7 @@ class FeishuCard2BehaviorSettings:
     panel_streaming_mode: str = DEFAULT_PANEL_STREAMING_MODE
     panel_throttle_ms: int = DEFAULT_PANEL_THROTTLE_MS
     thinking_preview_lines: int = DEFAULT_THINKING_PREVIEW_LINES
+    processing_reactions: bool = False
 
 
 def _extract_extra(config: Any) -> dict[str, Any]:
@@ -272,6 +273,7 @@ def resolve_behavior_settings(
             min_value=1,
             max_value=6,
         ),
+        processing_reactions=parse_bool(reader("processing_reactions", False), False),
     )
 
 
