@@ -116,6 +116,15 @@ hermes config set plugins.entries.feishu-card2.settings.thinking_preview_lines 2
 > - To stream model reasoning deltas into the thinking panel, also enable:
 >   `hermes config set plugins.stream_reasoning_deltas true`
 
+## Runtime footer (`/footer`)
+
+When the Hermes gateway runtime footer is enabled (`display.runtime_footer` / `/footer on`), this plugin renders it in the card's grey `footer_note` slot instead of appending it as body text:
+
+- **Non-streamed replies**: the footer travels inside the reply (`FooteredReply`) and is rendered as the grey footer note of the last card — never as trailing body text.
+- **Streamed replies**: the gateway currently sends the footer as a separate trailing message. Once Hermes passes the `_runtime_footer` metadata flag on that send, it is attached to the streaming card's footer note (no extra message); on Hermes versions without the flag it still arrives as a separate small grey card.
+
+No plugin setting is required — with the gateway footer off, behaviour is byte-for-byte unchanged.
+
 ## Security & Behavior Disclosure
 
 - **External network connections**: Establishes a background WebSocket long connection (`lark-oapi`) and persistent HTTPS REST connections (`httpx.AsyncClient`) to `open.feishu.cn` (or `open.larksuite.com`, or a user-configured HTTPS domain) for bot probing, CardKit v1 streaming, IM messaging, interactive callbacks, and inbound/outbound media transfers.

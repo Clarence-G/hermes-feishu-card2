@@ -17,6 +17,7 @@ from .card_budget import (
     split_markdown_for_cards,
 )
 from .card_builder import (
+    EL_FOOTER_NOTE,
     EL_MD_BODY,
     EL_PANEL_DIVIDER,
     EL_PANEL_NOTICE,
@@ -399,6 +400,7 @@ class CardStreamSession:
         self._tool_entries: list[dict[str, str]] = []
         self._active_tools: dict[str, list[int]] = {}
         self._status_notice: str = ""
+        self._footer_note: str = ""
 
         self._status_deleted: bool = False
         self._panel_inserted: bool = False
@@ -657,6 +659,41 @@ class CardStreamSession:
             async with self._card_lock:
                 await self._flush_panel_locked()
 
+    async def set_footer_note(self, text: str) -> bool:
+        """Attach/replace the grey ``footer_note`` markdown element on the current card.
+
+        Per the CardKit protocol the slot is inserted on demand via ``POST /elements``
+        and updated in place afterwards; the write stays valid after ``streaming_mode``
+        is closed (e.g. attaching the Hermes runtime footer right after adoption).
+        """
+        normalized = (text or "").strip()
+        if not normalized or not self.card_id:
+            return False
+        if normalized == self._footer_note:
+            return True
+        async with self._card_lock:
+            if not self.card_id:
+                return False
+            content = f"<font color='grey'>{normalized}</font>"
+            if self._footer_note:
+                res = await self._patch_element_safe(EL_FOOTER_NOTE, {"content": content})
+            else:
+                res = await self._post_elements_safe(
+                    target_element_id=EL_MD_BODY,
+                    elements=[{"tag": "markdown", "element_id": EL_FOOTER_NOTE, "content": content}],
+                    insert_type="insert_after",
+                )
+            if not res.ok:
+                logger.warning(
+                    "[feishu_card2] CardKit footer_note write failed card=%s code=%s msg=%s",
+                    self.card_id,
+                    res.code,
+                    res.msg,
+                )
+                return False
+            self._footer_note = normalized
+            return True
+
     def _build_card_budget_probe(self, markdown_segment: str) -> dict[str, Any]:
         card = build_streaming_card(
             title=t("stream_reply_cont_title", self.language, part=self._part_index) if self._part_index > 1 else None,
@@ -852,6 +889,7 @@ class CardStreamSession:
         self._sequence = 0
         self._status_deleted = False
         self._panel_inserted = False
+        self._footer_note = ""
         self._last_sent_body = ""
         self._reset_live_panel_state()
         card_dict = build_streaming_card(title=title, lang=self.language)
@@ -2115,6 +2153,7 @@ class CardStreamManager:
         content: str,
         *,
         thread_id: Optional[str] = None,
+        footer_note: str | None = None,
     ) -> Optional[str]:
         """Deliver a final ``adapter.send()`` into a parked or approval-suspended Card 1."""
         key = self._key(chat_id, thread_id)
@@ -2143,6 +2182,15 @@ class CardStreamManager:
             logger.warning("[feishu_card2] adopt_final_send failed for card (%s): %s", session.card_id, exc)
             return None
         if ok:
+            if footer_note:
+                try:
+                    await session.set_footer_note(footer_note)
+                except Exception as exc:  # noqa: BLE001 - best-effort attach must never fail the send
+                    logger.warning(
+                        "[feishu_card2] Footer note attach failed for adopted card (%s): %s",
+                        session.card_id,
+                        exc,
+                    )
             logger.info(
                 "[feishu_card2] Adopted final send into card (%s) (chat=%s, thread=%s)",
                 session.card_id,
@@ -2178,6 +2226,23 @@ class CardStreamManager:
         if await session.set_status_notice(text):
             return f"{VIRTUAL_STATUS_MSG_PREFIX}{session.chat_id}|{session.thread_id or ''}"
         return None
+
+    async def set_footer_note(self, chat_id: str, text: str, *, thread_id: str | None = None) -> bool:
+        """Attach the Hermes runtime footer to the active stream card's ``footer_note`` slot."""
+        session = self._find_active_session(chat_id, thread_id)
+        if session is None:
+            return False
+        self._touch_registry_session(session)
+        try:
+            return await session.set_footer_note(text)
+        except Exception as exc:  # noqa: BLE001 - best-effort attach must never fail the send
+            logger.warning(
+                "[feishu_card2] Footer note attach failed (chat=%s, thread=%s): %s",
+                chat_id,
+                thread_id or "",
+                exc,
+            )
+            return False
 
     async def update_status_notice_by_virtual_id(self, virtual_id: str, text: str) -> bool:
         if not virtual_id.startswith(VIRTUAL_STATUS_MSG_PREFIX):

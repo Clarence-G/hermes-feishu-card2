@@ -469,6 +469,42 @@ class FeishuCard2Adapter(BasePlatformAdapter):
 
         meta = metadata or {}
         thread_id = self.lookup_thread_for_reply(reply_to, meta.get("thread_id"))
+
+        # Hermes runtime footer: gateway.core wraps non-streamed final replies as a
+        # ``FooteredReply`` (a ``str`` subclass carrying ``.runtime_footer``). Duck-typed on
+        # purpose — never import ``gateway.runtime_footer`` at module import time.
+        footer = ""
+        if isinstance(content, str):
+            footer = str(getattr(content, "runtime_footer", "") or "")
+        if footer:
+            text = str(content)
+            tail = "\n\n" + footer
+            if text.endswith(tail):
+                content = text[: -len(tail)]
+
+        # Streamed replies: the gateway delivers the footer AFTER the stream as a
+        # footer-only send flagged via metadata. Current Hermes versions do not set the
+        # flag yet — without it the footer keeps flowing through the normal text paths.
+        if meta.get("_runtime_footer"):
+            footer_text = (footer or str(content or "")).strip()
+            if not footer_text:
+                return SendResult(success=True, message_id="")
+            if await self._stream_manager.set_footer_note(chat_id, footer_text, thread_id=thread_id):
+                return SendResult(success=True, message_id="")
+            card = build_static_card(
+                " ",
+                footer_note=footer_text,
+                summary=footer_text[:60],
+                prepare_markdown=False,
+            )
+            return await self._send_one_card_or_text(
+                chat_id=chat_id,
+                card_json=json.dumps(card, ensure_ascii=False),
+                plain_fallback=footer_text,
+                reply_to=reply_to,
+                reply_in_thread=bool(thread_id),
+            )
+
         explicit_card = meta.get("card_json")
         if (
             meta.get("_interim_send")
@@ -501,6 +537,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 chat_id,
                 content,
                 thread_id=thread_id,
+                footer_note=footer or None,
             )
             if adopted_id:
                 return SendResult(
@@ -531,6 +568,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 chunk,
                 title=title,
                 template=str(meta.get("template") or "blue"),
+                footer_note=footer if idx == len(chunks) - 1 else None,
                 summary=chunk[:60],
                 prepare_markdown=False,
             )
