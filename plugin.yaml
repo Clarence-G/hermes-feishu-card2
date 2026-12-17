@@ -63,6 +63,11 @@ config_schema:
     type: bool
     default: true
     label: "Show tool execution progress"
+  footer_stats:
+    type: bool
+    default: true
+    label: "Show turn stats in the card footer"
+    description: "Append a grey one-line footer with elapsed time and tool count to every reply card; merges with the Hermes runtime footer line when one is present (false = opt out)"
   throttle_ms:
     type: int
     default: 200
