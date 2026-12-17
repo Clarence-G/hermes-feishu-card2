@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import threading
 import time
 import uuid
@@ -20,19 +21,24 @@ from .i18n import t
 
 logger = logging.getLogger(__name__)
 
-_WS_SHIM_LOCK = threading.Lock()
-_WS_THREAD_LOCAL = threading.local()
-_WS_SHIMS_INSTALLED_MODS: set[int] = set()
+_WS_SHIM_LOCK_KEY = "_hermes_feishu_card2_ws_shim_lock"
+_WS_THREAD_LOCAL_KEY = "_hermes_feishu_card2_ws_thread_local"
+_WS_SHIM_LOCK: threading.Lock = sys.__dict__.setdefault(_WS_SHIM_LOCK_KEY, threading.Lock())
+_WS_THREAD_LOCAL: threading.local = sys.__dict__.setdefault(_WS_THREAD_LOCAL_KEY, threading.local())
 
 
 class _ThreadLocalLoopProxy:
     """Route ``lark_oapi.ws.client.loop`` to the active WS thread's own event loop."""
 
-    def __init__(self, fallback_loop: Any) -> None:
+    _is_hermes_ws_loop_proxy = True
+
+    def __init__(self, fallback_loop: Any, *, thread_local: Optional[threading.local] = None) -> None:
         object.__setattr__(self, "_fallback_loop", fallback_loop)
+        object.__setattr__(self, "_thread_local", thread_local if thread_local is not None else _WS_THREAD_LOCAL)
 
     def _current_loop(self) -> Any:
-        loop = getattr(_WS_THREAD_LOCAL, "loop", None)
+        tl = object.__getattribute__(self, "_thread_local")
+        loop = getattr(tl, "loop", None)
         if loop is not None:
             return loop
         return object.__getattribute__(self, "_fallback_loop")
@@ -50,6 +56,8 @@ class _ThreadLocalLoopProxy:
 class _RequestsWithEndpointTimeout:
     """Wrap ``lark_oapi.ws.client.requests`` so WS endpoint POST calls always have a timeout."""
 
+    _is_hermes_requests_timeout_wrapper = True
+
     def __init__(self, wrapped: Any, *, default_timeout: tuple[float, float] = (10.0, 30.0)) -> None:
         self._wrapped = wrapped
         self._default_timeout = default_timeout
@@ -65,16 +73,15 @@ class _RequestsWithEndpointTimeout:
 def _install_ws_shims(ws_client_mod: Any) -> None:
     """Idempotently install multi-profile WS isolation and endpoint timeout shims."""
     with _WS_SHIM_LOCK:
-        mod_id = id(ws_client_mod)
-        if mod_id in _WS_SHIMS_INSTALLED_MODS:
-            return
         current_loop = getattr(ws_client_mod, "loop", None)
-        if not isinstance(current_loop, _ThreadLocalLoopProxy):
-            ws_client_mod.loop = _ThreadLocalLoopProxy(current_loop)
+        if getattr(current_loop, "_is_hermes_ws_loop_proxy", False) is not True:
+            ws_client_mod.loop = _ThreadLocalLoopProxy(current_loop, thread_local=_WS_THREAD_LOCAL)
         orig_requests = getattr(ws_client_mod, "requests", None)
-        if orig_requests is not None and not isinstance(orig_requests, _RequestsWithEndpointTimeout):
+        if (
+            orig_requests is not None
+            and getattr(orig_requests, "_is_hermes_requests_timeout_wrapper", False) is not True
+        ):
             ws_client_mod.requests = _RequestsWithEndpointTimeout(orig_requests)
-        _WS_SHIMS_INSTALLED_MODS.add(mod_id)
 
 
 @dataclass(frozen=True)

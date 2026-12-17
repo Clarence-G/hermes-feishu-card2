@@ -22,12 +22,6 @@ except ImportError:  # pragma: no cover - backward compatibility with older Herm
     def approval_is_list_only(_session_key: str, _request_id: Optional[str]) -> bool:
         return False
 
-try:
-    from gateway.platforms.base import unauthorized_action_notice
-except ImportError:  # pragma: no cover - backward compatibility with older Hermes versions
-    def unauthorized_action_notice(_platform: Any) -> str:
-        return "You are not authorized to perform this action."
-
 from gateway.platforms.event import MessageEvent, MessageType, SessionSource
 from tools.approval import resolve_gateway_approval_card
 from tools.clarify_gateway import get_pending, mark_awaiting_text, resolve_gateway_clarify
@@ -186,8 +180,7 @@ class CardActionRouter:
         return getattr(getattr(self._adapter, "config", None), "extra", None)
 
     def _unauthorized_toast(self) -> str:
-        platform = getattr(self._adapter, "platform", "feishu_card2")
-        return unauthorized_action_notice(platform)
+        return t("card_action_unauthorized_toast", self._language)
 
     def remember_approval(
         self,
@@ -290,12 +283,12 @@ class CardActionRouter:
                 return build_callback_response()
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
 
-        admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
-        if not admitted:
+        if not ctx.clicker_id:
             if approval_is_list_only(session_key, request_id):
                 return build_callback_response()
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
 
+        admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
         extra = self._adapter_extra()
         refusal = approval_refusal(
             session_key,
@@ -321,11 +314,14 @@ class CardActionRouter:
             extra=extra,
             admitted=admitted,
         )
-        popped = self._approvals.pop(approval_key, None) if approval_key else None
-        saved_cmd = popped[0] if isinstance(popped, tuple) else (popped or "")
-        command = saved_cmd or str(ctx.action_value.get("command") or "")
-        decision_label = get_approval_choice_label(choice, lang)
         if resolved_count <= 0:
+            if not admitted:
+                if approval_is_list_only(session_key, request_id):
+                    return build_callback_response()
+                return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+            popped = self._approvals.pop(approval_key, None) if approval_key else None
+            saved_cmd = popped[0] if isinstance(popped, tuple) else (popped or "")
+            command = saved_cmd or str(ctx.action_value.get("command") or "")
             card = build_approval_resolved_card(
                 command=command,
                 decision_label=t("approval_expired_label", lang),
@@ -338,6 +334,11 @@ class CardActionRouter:
                 toast_text=t("approval_expired_toast", lang),
                 toast_type="warning",
             )
+
+        popped = self._approvals.pop(approval_key, None) if approval_key else None
+        saved_cmd = popped[0] if isinstance(popped, tuple) else (popped or "")
+        command = saved_cmd or str(ctx.action_value.get("command") or "")
+        decision_label = get_approval_choice_label(choice, lang)
 
         card = build_approval_resolved_card(
             command=command,
@@ -554,35 +555,61 @@ class CardActionRouter:
             )
 
         reply_anchor = ctx.open_message_id if ctx.open_message_id else None
-        chat_type = self._resolve_chat_type(chat_id)
         thread_id = self._adapter.lookup_thread_for_reply(reply_anchor)
-        source = SessionSource(
-            platform=self._adapter.platform,
-            chat_id=chat_id,
-            chat_type=chat_type,
-            user_id=ctx.clicker_id or None,
-            thread_id=thread_id,
-        )
-        evt = MessageEvent(
-            text=text,
-            source=source,
-            message_id=f"card_cb_{uuid.uuid4().hex[:12]}",
-            message_type=MessageType.TEXT,
-            reply_to_message_id=reply_anchor,
-            allow_gateway_control=False,
-        )
+        message_id = f"card_cb_{uuid.uuid4().hex[:12]}"
+
+        def _build_event(resolved_chat_type: str) -> MessageEvent:
+            source = SessionSource(
+                platform=self._adapter.platform,
+                chat_id=chat_id,
+                chat_type=resolved_chat_type,
+                user_id=ctx.clicker_id or None,
+                thread_id=thread_id,
+            )
+            return MessageEvent(
+                text=text,
+                source=source,
+                message_id=message_id,
+                message_type=MessageType.TEXT,
+                reply_to_message_id=reply_anchor,
+                allow_gateway_control=False,
+            )
+
         loop: Optional[asyncio.AbstractEventLoop] = getattr(self._adapter, "_main_loop", None)
         if loop is not None and not loop.is_closed():
+            async def _dispatch_custom_event() -> None:
+                resolved_type = self._resolve_chat_type(chat_id)
+                has_cached_fn = getattr(self._adapter, "has_cached_chat_type", None)
+                is_cached = (
+                    bool(has_cached_fn(chat_id))
+                    if callable(has_cached_fn)
+                    else (chat_id in getattr(self._adapter, "_chat_types", {}))
+                )
+                get_info = getattr(self._adapter, "get_chat_info", None)
+                if chat_id.startswith("oc_") and not is_cached and callable(get_info):
+                    try:
+                        info = await get_info(chat_id)
+                        if isinstance(info, dict) and info.get("type"):
+                            remember = getattr(self._adapter, "remember_chat_type", None)
+                            if callable(remember):
+                                remember(chat_id, info["type"])
+                                resolved_type = self._resolve_chat_type(chat_id)
+                            else:
+                                resolved_type = str(info["type"]).strip().lower() or resolved_type
+                    except Exception as exc:
+                        logger.debug("[feishu_card2] Cold-start chat_type lookup failed for %s: %s", chat_id, exc)
+                await self._adapter.handle_message(_build_event(resolved_type))
+
             try:
                 running = asyncio.get_running_loop()
             except RuntimeError:
                 running = None
-            coro = self._adapter.handle_message(evt)
+            coro = _dispatch_custom_event()
             if running is loop:
                 loop.create_task(coro)
             else:
                 asyncio.run_coroutine_threadsafe(coro, loop)
         else:
-            self._adapter._last_custom_event = evt  # helpful hook in sync unit tests without running loop
+            self._adapter._last_custom_event = _build_event(self._resolve_chat_type(chat_id))  # helpful hook in sync unit tests without running loop
 
         return build_callback_response(toast_text=t("card_action_submitted_toast", lang), toast_type="success")

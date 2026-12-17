@@ -984,8 +984,11 @@ class CardStreamSession:
             streaming_mode=False,
             summary=head_prepared[:60] if head_prepared else t("stream_part_summary", self.language, part=self._part_index),
         )
-        if self._panel_inserted or self._has_live_panel_activity():
-            await self._finalize_panel_after_close_locked(had_status=bool(self._status_notice))
+        had_status = bool(self._status_notice)
+        self._status_notice = ""
+        self._approval_notice_active = False
+        if self._panel_inserted or had_status or self._has_live_panel_activity():
+            await self._finalize_panel_after_close_locked(had_status=had_status)
         self._archive_panel_content_for_rollover()
 
         consumed_from_full = max(1, cut - len(self._carry_prefix))
@@ -1076,17 +1079,26 @@ class CardStreamSession:
             )
             card = build_static_card(chunk, title=title, summary=chunk[:60], prepare_markdown=False)
             card_json = json.dumps(card, ensure_ascii=False)
-            if self._fallback_send_fn is not None:
-                sent_ok = await self._fallback_send_fn(self.chat_id, chunk, self.reply_to, card_json)
-            else:
-                res = await self._send_card_reference(card_json)
-                sent_ok = res.ok
-                if not sent_ok:
-                    text_res = await self._send_card_reference(
-                        json.dumps({"text": chunk}, ensure_ascii=False),
-                        msg_type="text",
-                    )
-                    sent_ok = text_res.ok
+            try:
+                if self._fallback_send_fn is not None:
+                    sent_ok = await self._fallback_send_fn(self.chat_id, chunk, self.reply_to, card_json)
+                else:
+                    res = await self._send_card_reference(card_json)
+                    sent_ok = res.ok
+                    if not sent_ok:
+                        text_res = await self._send_card_reference(
+                            json.dumps({"text": chunk}, ensure_ascii=False),
+                            msg_type="text",
+                        )
+                        sent_ok = text_res.ok
+            except Exception as exc:
+                logger.warning(
+                    "[feishu_card2] Fallback static send failed for chunk %d/%d: %s",
+                    idx + 1,
+                    len(chunks),
+                    exc,
+                )
+                sent_ok = False
             if not sent_ok:
                 all_ok = False
         self.state = StreamState.CLOSED
@@ -1676,6 +1688,13 @@ class CardStreamSession:
         if res.ok:
             return "ok"
 
+        if res.code == ERR_CARD_INTERACTING:
+            await asyncio.sleep(0.3)
+            retry = await self._put_content_simple(element_id, content)
+            if retry.ok:
+                return "ok"
+            res = retry
+
         if _is_streaming_mode_closed_error(res):
             original_res = res
             reopened = await self._patch_settings_safe(
@@ -1706,13 +1725,6 @@ class CardStreamSession:
                 getattr(original_res, "msg", ""),
             )
             return "fallback"
-
-        if res.code == ERR_CARD_INTERACTING:
-            await asyncio.sleep(0.3)
-            retry = await self._put_content_simple(element_id, content)
-            if retry.ok:
-                return "ok"
-            res = retry
 
         if res.code == ERR_BODY_TOO_LARGE:
             return "rollover"

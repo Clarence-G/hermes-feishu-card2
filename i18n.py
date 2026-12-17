@@ -405,6 +405,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Submitted.",
         "zh": "已提交",
     },
+    "card_action_unauthorized_toast": {
+        "en": "You are not authorized to perform this action.",
+        "zh": "您无权执行此操作。",
+    },
     "callback_timeout_error": {
         "en": "Action timed out or failed. Please try again later.",
         "zh": "操作处理超时或异常，请稍后重试",

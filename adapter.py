@@ -305,6 +305,10 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return self._chat_types[cid]
         return default
 
+    def has_cached_chat_type(self, chat_id: Optional[str]) -> bool:
+        cid = str(chat_id or "").strip()
+        return bool(cid and cid in self._chat_types)
+
     async def connect(self, *, is_reconnect: bool = False, **kwargs: Any) -> bool:
         self._creds = resolve_credentials(self.config)
         if not self._creds.is_configured:
@@ -365,6 +369,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
 
     async def _on_ws_unexpected_exit(self, exc: Optional[BaseException] = None) -> None:
         """Report unexpected WebSocket thread termination so GatewayRunner can reconnect."""
+        if not self._running:
+            return
         reason = f"Feishu WebSocket stopped unexpectedly: {exc}" if exc else "Feishu WebSocket stopped unexpectedly"
         logger.warning("[feishu_card2] %s", reason)
         set_fatal = getattr(self, "_set_fatal_error", None)
@@ -383,7 +389,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         self._mark_disconnected()
         if self.transport is not None:
             try:
-                self.transport.stop_ws()
+                await asyncio.to_thread(self.transport.stop_ws)
             except Exception as exc:
                 logger.debug("[feishu_card2] Error stopping WS transport: %s", exc)
             aclose_fn = getattr(self.transport, "aclose", None)
@@ -574,7 +580,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             summary=(content or "")[:60],
         )
         card_json = json.dumps(card, ensure_ascii=False)
-        res = await self.transport.patch_message(message_id, card_json)
+        try:
+            res = await self.transport.patch_message(message_id, card_json)
+        except Exception as exc:
+            logger.warning("[feishu_card2] edit_message(%s) failed: %s", message_id, exc)
+            return SendResult(success=False, error=str(exc))
         if not res.ok:
             return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
         return SendResult(success=True, message_id=message_id, raw_response=res.data)
@@ -606,29 +616,33 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         reply_in_thread: bool,
         thread_id: Optional[str] = None,
     ) -> SendResult:
-        res = await self._dispatch_outbound(
-            chat_id=chat_id,
-            msg_type="interactive",
-            content=card_json,
-            reply_to=reply_to,
-            reply_in_thread=reply_in_thread,
-            thread_id=thread_id,
-        )
-        if not res.ok:
-            logger.warning(
-                "[feishu_card2] Interactive card send failed (code=%s msg=%s), falling back to plain text",
-                res.code,
-                res.msg,
-            )
-            text_payload = json.dumps({"text": plain_fallback or ""}, ensure_ascii=False)
+        try:
             res = await self._dispatch_outbound(
                 chat_id=chat_id,
-                msg_type="text",
-                content=text_payload,
+                msg_type="interactive",
+                content=card_json,
                 reply_to=reply_to,
                 reply_in_thread=reply_in_thread,
                 thread_id=thread_id,
             )
+            if not res.ok:
+                logger.warning(
+                    "[feishu_card2] Interactive card send failed (code=%s msg=%s), falling back to plain text",
+                    res.code,
+                    res.msg,
+                )
+                text_payload = json.dumps({"text": plain_fallback or ""}, ensure_ascii=False)
+                res = await self._dispatch_outbound(
+                    chat_id=chat_id,
+                    msg_type="text",
+                    content=text_payload,
+                    reply_to=reply_to,
+                    reply_in_thread=reply_in_thread,
+                    thread_id=thread_id,
+                )
+        except Exception as exc:
+            logger.warning("[feishu_card2] Outbound message send error (chat=%s): %s", chat_id, exc)
+            return SendResult(success=False, error=str(exc))
         if not res.ok:
             return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
         return SendResult(
