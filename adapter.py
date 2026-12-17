@@ -71,7 +71,7 @@ _FEISHU_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,128}$")
 _VALID_REPLY_MSG_RE = re.compile(r"^om_[a-zA-Z0-9_]+$")
 _MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+\s*")
 
-# Processing-status reactions (opt-in via ``processing_reactions``). Feishu reactions render
+# Processing-status reactions (on by default; opt out via ``processing_reactions: false``). Feishu reactions render
 # as prominent badges, so only the start (Typing) and failure (CrossMark) are marked; the
 # reply itself is the success signal.
 _REACTION_IN_PROGRESS = "Typing"

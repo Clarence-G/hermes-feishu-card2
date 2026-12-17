@@ -57,9 +57,9 @@ def _make_event(message_id: str = "om_in_react_1", chat_id: str = "oc_react") ->
     )
 
 
-def _make_adapter(transport, *, reactions: bool) -> FeishuCard2Adapter:
+def _make_adapter(transport, *, reactions: bool = True) -> FeishuCard2Adapter:
     cfg = PlatformConfig(enabled=True, extra={"app_id": "cli_react", "app_secret": "sec_react"})
-    settings = {"processing_reactions": True} if reactions else {}
+    settings = {} if reactions else {"processing_reactions": False}
     return FeishuCard2Adapter(
         cfg,
         get_plugin_config=lambda k, d=None: settings.get(k, d),
@@ -68,7 +68,17 @@ def _make_adapter(transport, *, reactions: bool) -> FeishuCard2Adapter:
 
 
 class TestProcessingReactions(unittest.IsolatedAsyncioTestCase):
-    async def test_disabled_by_default_makes_no_rest_calls(self) -> None:
+    async def test_enabled_by_default_adds_typing_reaction(self) -> None:
+        tr = ReactionMockTransport()
+        adapter = _make_adapter(tr)  # no setting at all -> default
+        self.assertTrue(adapter._reactions_enabled())
+        evt = _make_event()
+        await adapter.on_processing_start(evt)
+        self.assertEqual(len(tr.calls), 1)
+        self.assertEqual(tr.calls[0]["method"], "POST")
+        self.assertIn("/reactions", tr.calls[0]["uri"])
+
+    async def test_disabled_makes_no_rest_calls(self) -> None:
         tr = ReactionMockTransport()
         adapter = _make_adapter(tr, reactions=False)
         self.assertFalse(adapter._reactions_enabled())

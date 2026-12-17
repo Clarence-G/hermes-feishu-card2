@@ -118,14 +118,14 @@ hermes config set plugins.entries.feishu-card2.settings.thinking_preview_lines 2
 
 ## Configuration: Processing Status Reactions
 
-Optionally have the bot react to your inbound message while it is being processed (off by default, so existing behaviour is unchanged):
+The bot reacts to your inbound message while it is being processed — on by default, the same acknowledgement the built-in `feishu` adapter gives; set `false` to opt out:
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `processing_reactions` | `false` | React `Typing` to the inbound message while Hermes works on it, remove it on completion, and react `CrossMark` on failure (`SUCCESS`/`CANCELLED` leave the message unreacted) |
+| `processing_reactions` | `true` | React `Typing` to the inbound message while Hermes works on it, remove it on completion, and react `CrossMark` on failure (`SUCCESS`/`CANCELLED` leave the message unreacted) |
 
 ```bash
-hermes config set plugins.entries.feishu-card2.settings.processing_reactions true
+hermes config set plugins.entries.feishu-card2.settings.processing_reactions false
 ```
 
 ## Security & Behavior Disclosure
@@ -221,7 +221,7 @@ hermes config set plugins.entries.feishu-card2.settings.show_thinking true
 hermes config set plugins.entries.feishu-card2.settings.show_tool_timeline true
 hermes config set plugins.entries.feishu-card2.settings.throttle_ms 200
 hermes config set plugins.entries.feishu-card2.settings.require_mention_in_group true
-hermes config set plugins.entries.feishu-card2.settings.processing_reactions false  # 处理状态表情回复（默认关闭；开启后处理中回复 Typing，失败时换为 CrossMark）
+hermes config set plugins.entries.feishu-card2.settings.processing_reactions false  # 处理状态表情回复（默认开启，与内置 feishu 通道一致；设 false 关闭。处理中回复 Typing，失败时换为 CrossMark）
 hermes config set plugins.entries.feishu-card2.settings.language zh   # 可选："en"（默认）或 "zh"（简体中文）
 hermes config set plugins.entries.feishu-card2.settings.tool_preview_chars 80       # 每条工具预览最大字符数（0 = 不限）
 hermes config set plugins.entries.feishu-card2.settings.tool_preview_max_params 2   # 无主参数时最多展示几个参数（0 = 全部）
