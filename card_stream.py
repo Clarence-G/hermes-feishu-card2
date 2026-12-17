@@ -55,6 +55,7 @@ from .config import (
     normalize_panel_streaming_mode,
 )
 from .i18n import t
+from .transport import FeishuApiResult
 
 logger = logging.getLogger(__name__)
 
@@ -603,7 +604,7 @@ class CardStreamSession:
     def _render_tools_markdown(self) -> str:
         return self._render_tools_markdown_budgeted(None)
 
-    def _prepare_panel_sections(self) -> tuple[str, str]:
+    def _prepare_panel_sections(self, *, budget_override: Optional[int] = None) -> tuple[str, str]:
         """Apply char cap + combined UTF-8 byte budget across thinking & tool sections."""
         raw_thinking = self.thinking_text.strip() if self.show_thinking else ""
         thinking_capped = _apply_thinking_cap(raw_thinking, self.thinking_max_chars) if raw_thinking else ""
@@ -611,7 +612,7 @@ class CardStreamSession:
 
         t_bytes = _utf8_bytes(thinking_capped)
         w_bytes = _utf8_bytes(tools_unbounded)
-        budget = self.panel_max_bytes
+        budget = max(256, int(budget_override)) if budget_override is not None else self.panel_max_bytes
         if t_bytes + w_bytes <= budget:
             return thinking_capped, tools_unbounded
 
@@ -653,12 +654,44 @@ class CardStreamSession:
                 await self._flush_panel_locked()
 
     def _build_card_budget_probe(self, markdown_segment: str) -> dict[str, Any]:
-        return build_streaming_card(
+        card = build_streaming_card(
             title=t("stream_reply_cont_title", self.language, part=self._part_index) if self._part_index > 1 else None,
             body_text=markdown_segment,
             summary_text=markdown_segment[:60] if markdown_segment else t("stream_summary_generating", self.language),
             lang=self.language,
         )
+        if self._panel_inserted or self._has_live_panel_activity():
+            thinking_md, tools_md = self._prepare_panel_sections()
+            has_thinking = bool(self.show_thinking and thinking_md)
+            has_tools = bool(tools_md)
+            if has_thinking or has_tools:
+                panel = build_thinking_panel_element(
+                    thinking_text=thinking_md,
+                    tools_text=tools_md,
+                    expanded=False,
+                    include_thinking=has_thinking,
+                    include_tools=has_tools,
+                    lang=self.language,
+                )
+                elements = card.get("body", {}).get("elements")
+                if isinstance(elements, list):
+                    elements.insert(0, panel)
+        return card
+
+    def _archive_panel_content_for_rollover(self) -> None:
+        """Clear thinking/completed tools already archived on the previous card so continuation cards don't duplicate them."""
+        self.thinking_text = ""
+        self._status_notice = ""
+        self._approval_notice_active = False
+        running_entries: list[dict[str, str]] = []
+        new_active: dict[str, list[int]] = {}
+        for entry in self._tool_entries:
+            if entry.get("status") == "running":
+                idx = len(running_entries)
+                running_entries.append(entry)
+                new_active.setdefault(entry.get("tool", ""), []).append(idx)
+        self._tool_entries = running_entries
+        self._active_tools = new_active
 
     async def handle_frame(self, text: str, *, finalize: bool = False) -> bool:
         """Process one ``send_stream_frame`` invocation from GatewayStreamConsumer.
@@ -851,18 +884,23 @@ class CardStreamSession:
         self.state = StreamState.STREAMING
         return True
 
-    async def _send_card_reference(self, content: str) -> Any:
-        if self.reply_to and self.reply_to.startswith("om_"):
+    async def _send_card_reference(self, content: str, *, msg_type: str = "interactive") -> Any:
+        anchor = (
+            self.reply_to.strip()
+            if (self.reply_to and self.reply_to.strip().startswith("om_"))
+            else (self.thread_id.strip() if (self.thread_id and self.thread_id.strip().startswith("om_")) else None)
+        )
+        if anchor:
             return await self.transport.reply_message(
-                self.reply_to,
-                "interactive",
+                anchor,
+                msg_type,
                 content,
                 reply_in_thread=bool(self.thread_id),
             )
         receive_id_type = "open_id" if self.chat_id.startswith("ou_") else "chat_id"
         return await self.transport.send_message(
             self.chat_id,
-            "interactive",
+            msg_type,
             content,
             receive_id_type=receive_id_type,
         )
@@ -936,6 +974,7 @@ class CardStreamSession:
         )
         if self._panel_inserted or self._has_live_panel_activity():
             await self._finalize_panel_after_close_locked(had_status=bool(self._status_notice))
+        self._archive_panel_content_for_rollover()
 
         consumed_from_full = max(1, cut - len(self._carry_prefix))
         self.segment_start_offset = min(len(self.full_text), self.segment_start_offset + consumed_from_full)
@@ -1031,10 +1070,9 @@ class CardStreamSession:
                 res = await self._send_card_reference(card_json)
                 sent_ok = res.ok
                 if not sent_ok:
-                    text_res = await self.transport.send_message(
-                        self.chat_id,
-                        "text",
+                    text_res = await self._send_card_reference(
                         json.dumps({"text": chunk}, ensure_ascii=False),
+                        msg_type="text",
                     )
                     sent_ok = text_res.ok
             if not sent_ok:
@@ -1433,11 +1471,16 @@ class CardStreamSession:
             )
         return actions
 
-    async def _finalize_panel_after_close_locked(self, *, had_status: bool = False) -> None:
+    async def _finalize_panel_after_close_locked(
+        self,
+        *,
+        had_status: bool = False,
+        budget_override: Optional[int] = None,
+    ) -> None:
         """Replace live preview/status bar with the complete collapsed panel AFTER ``streaming_mode=False``."""
         if not self.card_id:
             return
-        thinking_md, tools_md = self._prepare_panel_sections()
+        thinking_md, tools_md = self._prepare_panel_sections(budget_override=budget_override)
         has_thinking = bool(self.show_thinking and thinking_md)
         has_tools = bool(tools_md)
 
@@ -1483,6 +1526,14 @@ class CardStreamSession:
                 self._last_sent_thinking = thinking_md if has_thinking else ""
                 self._last_sent_tools = tools_md if has_tools else ""
                 return
+            if getattr(res, "code", None) == ERR_BODY_TOO_LARGE and budget_override is None:
+                smaller = min(self.panel_max_bytes // 2, 4096)
+                logger.warning(
+                    "[feishu_card2] CardKit compact finalize hit 200860; retrying with panel budget=%d",
+                    smaller,
+                )
+                await self._finalize_panel_after_close_locked(had_status=had_status, budget_override=smaller)
+                return
             logger.warning(
                 "[feishu_card2] CardKit compact finalize swap failed code=%s msg=%s; falling back to POST",
                 getattr(res, "code", None),
@@ -1503,11 +1554,26 @@ class CardStreamSession:
         else:
             res = await self._put_element_safe(EL_THINKING_PANEL, final_panel)
 
+        if not res.ok and getattr(res, "code", None) == ERR_BODY_TOO_LARGE and budget_override is None:
+            smaller = min(self.panel_max_bytes // 2, 4096)
+            logger.warning(
+                "[feishu_card2] CardKit panel finalize hit 200860; retrying with panel budget=%d",
+                smaller,
+            )
+            await self._finalize_panel_after_close_locked(had_status=had_status, budget_override=smaller)
+            return
+
         if res.ok:
             self._panel_has_thinking = has_thinking
             self._panel_has_tools = has_tools
             self._last_sent_thinking = thinking_md if has_thinking else ""
             self._last_sent_tools = tools_md if has_tools else ""
+        else:
+            logger.warning(
+                "[feishu_card2] CardKit panel finalize failed code=%s msg=%s",
+                getattr(res, "code", None),
+                getattr(res, "msg", ""),
+            )
 
         if self._panel_inserted and self.card_id:
             collapse_res = await self._patch_element_safe(EL_THINKING_PANEL, {"expanded": False})
@@ -1533,17 +1599,52 @@ class CardStreamSession:
         )
         return await self._put_content_simple(element_id, new_content)
 
+    async def _cardkit_request(
+        self,
+        method: str,
+        uri: str,
+        *,
+        body: Optional[dict[str, Any]] = None,
+        paths: Optional[dict[str, str]] = None,
+        queries: Optional[list[tuple[str, str]]] = None,
+        with_sequence: bool = True,
+        include_uuid: bool = True,
+    ) -> FeishuApiResult:
+        """Execute a CardKit REST write with exception guard and 300317 sequence retry."""
+        for attempt in range(2):
+            await self._bucket.acquire()
+            req_body = dict(body) if body is not None else {}
+            if with_sequence:
+                req_body["sequence"] = self._next_sequence()
+            if include_uuid:
+                req_body["uuid"] = str(uuid.uuid4())
+            try:
+                res = await self.transport.request_json(
+                    method,
+                    uri,
+                    paths=paths,
+                    queries=queries,
+                    body=req_body,
+                )
+            except Exception as exc:
+                logger.warning("[feishu_card2] CardKit %s %s exception: %s", method, uri, exc)
+                return FeishuApiResult(ok=False, code=-1, msg=str(exc))
+            if (
+                with_sequence
+                and attempt == 0
+                and not getattr(res, "ok", False)
+                and getattr(res, "code", None) == ERR_SEQUENCE_CONFLICT
+            ):
+                self._sequence += 10
+                continue
+            return res
+        return FeishuApiResult(ok=False, code=-1, msg="unexpected retry exhaustion")
+
     async def _patch_element_content_with_retry(self, element_id: str, content: str) -> str:
-        """Non-streaming in-place content PATCH with one sequence-conflict retry."""
+        """Non-streaming in-place content PATCH (sequence conflict retry handled in _cardkit_request)."""
         res = await self._patch_element_safe(element_id, {"content": content})
         if res.ok:
             return "ok"
-        if res.code == ERR_SEQUENCE_CONFLICT:
-            self._sequence += 10
-            retry = await self._patch_element_safe(element_id, {"content": content})
-            if retry.ok:
-                return "ok"
-            res = retry
         if res.code == ERR_BODY_TOO_LARGE:
             return "rollover"
         logger.warning(
@@ -1562,13 +1663,6 @@ class CardStreamSession:
         res = await self._put_content_simple(element_id, content)
         if res.ok:
             return "ok"
-
-        if res.code == ERR_SEQUENCE_CONFLICT:
-            self._sequence += 10
-            retry = await self._put_content_simple(element_id, content)
-            if retry.ok:
-                return "ok"
-            res = retry
 
         if _is_streaming_mode_closed_error(res):
             original_res = res
@@ -1616,58 +1710,38 @@ class CardStreamSession:
 
     async def _put_content_simple(self, element_id: str, content: str) -> Any:
         assert self.card_id is not None
-        await self._bucket.acquire()
-        seq = self._next_sequence()
-        return await self.transport.request_json(
+        return await self._cardkit_request(
             "PUT",
             "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content",
             paths={"card_id": self.card_id, "element_id": element_id},
-            body={"content": content, "sequence": seq, "uuid": str(uuid.uuid4())},
+            body={"content": content},
         )
 
     async def _put_element_safe(self, element_id: str, element: dict[str, Any]) -> Any:
         assert self.card_id is not None
-        await self._bucket.acquire()
-        seq = self._next_sequence()
-        return await self.transport.request_json(
+        return await self._cardkit_request(
             "PUT",
             "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id",
             paths={"card_id": self.card_id, "element_id": element_id},
-            body={
-                "element": json.dumps(element, ensure_ascii=False),
-                "sequence": seq,
-                "uuid": str(uuid.uuid4()),
-            },
+            body={"element": json.dumps(element, ensure_ascii=False)},
         )
 
     async def _patch_element_safe(self, element_id: str, partial_element: dict[str, Any]) -> Any:
         assert self.card_id is not None
-        await self._bucket.acquire()
-        seq = self._next_sequence()
-        return await self.transport.request_json(
+        return await self._cardkit_request(
             "PATCH",
             "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id",
             paths={"card_id": self.card_id, "element_id": element_id},
-            body={
-                "partial_element": json.dumps(partial_element, ensure_ascii=False),
-                "sequence": seq,
-                "uuid": str(uuid.uuid4()),
-            },
+            body={"partial_element": json.dumps(partial_element, ensure_ascii=False)},
         )
 
     async def _batch_update_safe(self, actions: list[dict[str, Any]]) -> Any:
         assert self.card_id is not None
-        await self._bucket.acquire()
-        seq = self._next_sequence()
-        return await self.transport.request_json(
+        return await self._cardkit_request(
             "POST",
             "/open-apis/cardkit/v1/cards/:card_id/batch_update",
             paths={"card_id": self.card_id},
-            body={
-                "actions": json.dumps(actions, ensure_ascii=False),
-                "sequence": seq,
-                "uuid": str(uuid.uuid4()),
-            },
+            body={"actions": json.dumps(actions, ensure_ascii=False)},
         )
 
     async def _post_elements_safe(
@@ -1678,9 +1752,7 @@ class CardStreamSession:
         insert_type: str = "insert_before",
     ) -> Any:
         assert self.card_id is not None
-        await self._bucket.acquire()
-        seq = self._next_sequence()
-        return await self.transport.request_json(
+        return await self._cardkit_request(
             "POST",
             "/open-apis/cardkit/v1/cards/:card_id/elements",
             paths={"card_id": self.card_id},
@@ -1688,22 +1760,19 @@ class CardStreamSession:
                 "type": insert_type,
                 "target_element_id": target_element_id,
                 "elements": json.dumps(elements, ensure_ascii=False),
-                "sequence": seq,
-                "uuid": str(uuid.uuid4()),
             },
         )
 
     async def _delete_element_safe(self, element_id: str) -> bool:
         if not self.card_id:
             return False
-        await self._bucket.acquire()
-        seq = self._next_sequence()
         # sequence MUST live in JSON body (putting in URL query fails with ErrCode 9499).
-        res = await self.transport.request_json(
+        res = await self._cardkit_request(
             "DELETE",
             "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id",
             paths={"card_id": self.card_id, "element_id": element_id},
-            body={"sequence": seq},
+            body={},
+            include_uuid=False,
         )
         if res.ok and element_id == EL_STATUS_PLACEHOLDER:
             self._status_deleted = True
@@ -1712,18 +1781,16 @@ class CardStreamSession:
     async def _patch_settings_safe(self, *, streaming_mode: bool, summary: str) -> bool:
         if not self.card_id:
             return False
-        await self._bucket.acquire()
-        seq = self._next_sequence()
         settings_str = build_settings_payload(
             streaming_mode=streaming_mode,
             summary=summary,
             lang=self.language,
         )
-        res = await self.transport.request_json(
+        res = await self._cardkit_request(
             "PATCH",
             "/open-apis/cardkit/v1/cards/:card_id/settings",
             paths={"card_id": self.card_id},
-            body={"settings": settings_str, "sequence": seq, "uuid": str(uuid.uuid4())},
+            body={"settings": settings_str},
         )
         if not res.ok:
             logger.warning(
@@ -1742,8 +1809,13 @@ class CardStreamSession:
             return
 
         async def _delayed() -> None:
-            await asyncio.sleep(max(0.01, delay_s))
-            await self._flush_body_once()
+            try:
+                await asyncio.sleep(max(0.01, delay_s))
+                await self._flush_body_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("[feishu_card2] Delayed body flush error: %s", exc)
 
         self._pending_flush_task = loop.create_task(_delayed())
 
@@ -1756,9 +1828,14 @@ class CardStreamSession:
             return
 
         async def _delayed() -> None:
-            await asyncio.sleep(max(0.01, delay_s))
-            async with self._card_lock:
-                await self._flush_panel_locked()
+            try:
+                await asyncio.sleep(max(0.01, delay_s))
+                async with self._card_lock:
+                    await self._flush_panel_locked()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("[feishu_card2] Delayed panel flush error: %s", exc)
 
         self._pending_panel_task = loop.create_task(_delayed())
 
@@ -1829,7 +1906,12 @@ class CardStreamManager:
                 self._pending_final_cards.pop(key, None)
                 self._pending_final_timers.pop(key, None)
                 if session.state == StreamState.STREAMING:
-                    await session.handle_frame("✅", finalize=True)
+                    try:
+                        await session.handle_frame("✅", finalize=True)
+                    except Exception as exc:
+                        session._cancel_timers()
+                        session.state = StreamState.CLOSED
+                        logger.warning("[feishu_card2] Pending-final fallback close failed: %s", exc)
 
         self._pending_final_timers[key] = loop.create_task(_timeout_close())
 
@@ -1936,10 +2018,17 @@ class CardStreamManager:
                     )
                     return True
 
-        ok = await session.handle_frame(text, finalize=finalize)
-        if finalize or session.state == StreamState.CLOSED:
-            self._sessions.pop(key, None)
-            self._registry.unregister_stream(session)
+        try:
+            ok = await session.handle_frame(text, finalize=finalize)
+        except Exception:
+            if finalize:
+                session._cancel_timers()
+                session.state = StreamState.CLOSED
+            raise
+        finally:
+            if finalize or session.state == StreamState.CLOSED:
+                self._sessions.pop(key, None)
+                self._registry.unregister_stream(session)
         return ok
 
     async def interrupt_for_chat(
@@ -2015,7 +2104,13 @@ class CardStreamManager:
             return None
         session.awaiting_approval_resume = False
         session._clear_approval_notice_if_active()
-        ok = await session.handle_frame(content, finalize=True)
+        try:
+            ok = await session.handle_frame(content, finalize=True)
+        except Exception as exc:
+            session._cancel_timers()
+            session.state = StreamState.CLOSED
+            logger.warning("[feishu_card2] adopt_final_send failed for card (%s): %s", session.card_id, exc)
+            return None
         if ok:
             logger.info(
                 "[feishu_card2] Adopted final send into card (%s) (chat=%s, thread=%s)",

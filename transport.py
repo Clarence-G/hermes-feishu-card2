@@ -20,6 +20,62 @@ from .i18n import t
 
 logger = logging.getLogger(__name__)
 
+_WS_SHIM_LOCK = threading.Lock()
+_WS_THREAD_LOCAL = threading.local()
+_WS_SHIMS_INSTALLED_MODS: set[int] = set()
+
+
+class _ThreadLocalLoopProxy:
+    """Route ``lark_oapi.ws.client.loop`` to the active WS thread's own event loop."""
+
+    def __init__(self, fallback_loop: Any) -> None:
+        object.__setattr__(self, "_fallback_loop", fallback_loop)
+
+    def _current_loop(self) -> Any:
+        loop = getattr(_WS_THREAD_LOCAL, "loop", None)
+        if loop is not None:
+            return loop
+        return object.__getattribute__(self, "_fallback_loop")
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._current_loop(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._current_loop(), name, value)
+
+    def __repr__(self) -> str:
+        return f"<_ThreadLocalLoopProxy target={self._current_loop()!r}>"
+
+
+class _RequestsWithEndpointTimeout:
+    """Wrap ``lark_oapi.ws.client.requests`` so WS endpoint POST calls always have a timeout."""
+
+    def __init__(self, wrapped: Any, *, default_timeout: tuple[float, float] = (10.0, 30.0)) -> None:
+        self._wrapped = wrapped
+        self._default_timeout = default_timeout
+
+    def post(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("timeout", self._default_timeout)
+        return self._wrapped.post(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+
+def _install_ws_shims(ws_client_mod: Any) -> None:
+    """Idempotently install multi-profile WS isolation and endpoint timeout shims."""
+    with _WS_SHIM_LOCK:
+        mod_id = id(ws_client_mod)
+        if mod_id in _WS_SHIMS_INSTALLED_MODS:
+            return
+        current_loop = getattr(ws_client_mod, "loop", None)
+        if not isinstance(current_loop, _ThreadLocalLoopProxy):
+            ws_client_mod.loop = _ThreadLocalLoopProxy(current_loop)
+        orig_requests = getattr(ws_client_mod, "requests", None)
+        if orig_requests is not None and not isinstance(orig_requests, _RequestsWithEndpointTimeout):
+            ws_client_mod.requests = _RequestsWithEndpointTimeout(orig_requests)
+        _WS_SHIMS_INSTALLED_MODS.add(mod_id)
+
 
 @dataclass(frozen=True)
 class FeishuApiResult:
@@ -435,6 +491,8 @@ class FeishuTransport:
         main_loop: asyncio.AbstractEventLoop,
         on_message: Callable[[Any], Any],
         on_card_action: Optional[Callable[[Any], Any]] = None,
+        *,
+        on_ws_exit: Optional[Callable[[Optional[BaseException]], Any]] = None,
     ) -> None:
         """Start lark_oapi WebSocket client in a dedicated background daemon thread."""
         with self._lock:
@@ -496,22 +554,41 @@ class FeishuTransport:
         def _run_ws() -> None:
             ws_loop = asyncio.new_event_loop()
             asyncio.set_event_loop(ws_loop)
+            _WS_THREAD_LOCAL.loop = ws_loop
             self._ws_loop = ws_loop
+            exit_exc: Optional[BaseException] = None
             try:
                 import lark_oapi.ws.client as ws_client_mod
-                ws_client_mod.loop = ws_loop
+                _install_ws_shims(ws_client_mod)
             except Exception:
                 pass
             try:
                 ws_client.start()
             except Exception as exc:
+                exit_exc = exc
                 if not self._ws_stop_event.is_set():
                     logger.warning("Feishu WS client stopped with error: %s", exc)
             finally:
                 try:
+                    _WS_THREAD_LOCAL.loop = None
+                except Exception:
+                    pass
+                try:
                     ws_loop.close()
                 except Exception:
                     pass
+                if not self._ws_stop_event.is_set() and on_ws_exit is not None and not main_loop.is_closed():
+                    try:
+                        if asyncio.iscoroutinefunction(on_ws_exit):
+                            asyncio.run_coroutine_threadsafe(on_ws_exit(exit_exc), main_loop)
+                        else:
+                            def _dispatch_exit() -> None:
+                                res = on_ws_exit(exit_exc)
+                                if asyncio.iscoroutine(res):
+                                    main_loop.create_task(res)
+                            main_loop.call_soon_threadsafe(_dispatch_exit)
+                    except Exception as cb_exc:
+                        logger.debug("Failed dispatching on_ws_exit callback: %s", cb_exc)
 
         thread = threading.Thread(target=_run_ws, name=f"feishu-card2-ws-{self.app_id[:8]}", daemon=True)
         self._ws_thread = thread
@@ -530,7 +607,8 @@ class FeishuTransport:
             disconnect_fn = getattr(ws_client, "_disconnect", None)
             if callable(disconnect_fn) and ws_loop is not None and not ws_loop.is_closed():
                 try:
-                    asyncio.run_coroutine_threadsafe(disconnect_fn(), ws_loop)
+                    fut = asyncio.run_coroutine_threadsafe(disconnect_fn(), ws_loop)
+                    fut.result(timeout=2.0)
                 except Exception:
                     pass
         if ws_loop is not None and not ws_loop.is_closed():

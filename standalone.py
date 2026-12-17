@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -51,6 +52,7 @@ async def standalone_send(
 
         lang = normalize_language(_pkg_get_config("language", DEFAULT_LANGUAGE))
 
+    owns_transport = transport is None
     tr = transport or FeishuTransport(creds.app_id, creds.app_secret, creds.domain)
     tr.ensure_client()
     outcome = DeliveryOutcome()
@@ -60,101 +62,98 @@ async def standalone_send(
     receive_id_type = "open_id" if str(chat_id).startswith("ou_") else "chat_id"
     anchor_reply_id = str(thread_id) if (thread_id and str(thread_id).startswith("om_")) else None
 
-    if message and message.strip():
-        chunks = split_markdown_for_cards(message)
-        for idx, chunk in enumerate(chunks):
-            chunk_title = (
-                title
-                if idx == 0
-                else t("standalone_cont_title", lang, title=title, idx=idx + 1, total=len(chunks))
+    async def _deliver_one(msg_type: str, content: str) -> Any:
+        if anchor_reply_id:
+            return await tr.reply_message(
+                anchor_reply_id,
+                msg_type,
+                content,
+                reply_in_thread=True,
             )
-            card = build_cron_card(chunk_title, chunk, status=status, lang=lang)
-            card_json = json.dumps(card, ensure_ascii=False)
-            try:
-                if anchor_reply_id and idx == 0:
-                    res = await tr.reply_message(
-                        anchor_reply_id,
-                        "interactive",
-                        card_json,
-                        reply_in_thread=True,
-                    )
-                else:
-                    res = await tr.send_message(
-                        chat_id,
-                        "interactive",
-                        card_json,
-                        receive_id_type=receive_id_type,
-                    )
-                if not res.ok:
-                    # Plain-text fallback
-                    fallback = json.dumps({"text": chunk}, ensure_ascii=False)
-                    res = await tr.send_message(
-                        chat_id,
-                        "text",
-                        fallback,
-                        receive_id_type=receive_id_type,
-                    )
-                if not res.ok:
+        return await tr.send_message(
+            chat_id,
+            msg_type,
+            content,
+            receive_id_type=receive_id_type,
+        )
+
+    try:
+        if message and message.strip():
+            chunks = split_markdown_for_cards(message)
+            for idx, chunk in enumerate(chunks):
+                chunk_title = (
+                    title
+                    if idx == 0
+                    else t("standalone_cont_title", lang, title=title, idx=idx + 1, total=len(chunks))
+                )
+                card = build_cron_card(chunk_title, chunk, status=status, lang=lang)
+                card_json = json.dumps(card, ensure_ascii=False)
+                try:
+                    res = await _deliver_one("interactive", card_json)
+                    if not res.ok:
+                        # Plain-text fallback
+                        fallback = json.dumps({"text": chunk}, ensure_ascii=False)
+                        res = await _deliver_one("text", fallback)
+                    if not res.ok:
+                        return outcome.failure(
+                            send_error(f"Feishu error {res.code}: {res.msg}", nothing_sent=False)
+                        )
+                    outcome.landed(res.data.get("message_id"))
+                except Exception as exc:
                     return outcome.failure(
-                        send_error(f"Feishu error {res.code}: {res.msg}", nothing_sent=False)
+                        send_error(exc, nothing_sent=request_never_left(exc)),
+                        never_sent=request_never_left(exc),
                     )
-                outcome.landed(res.data.get("message_id"))
+
+        for raw_path in media_files or ():
+            path = Path(raw_path)
+            if not path.is_file():
+                continue
+            try:
+                data = await asyncio.to_thread(path.read_bytes)
+                if not force_document and path.suffix.lower() in _IMAGE_EXTS:
+                    image_key = await upload_image_bytes(tr, data)
+                    if image_key:
+                        res = await _deliver_one(
+                            "image",
+                            json.dumps({"image_key": image_key}, ensure_ascii=False),
+                        )
+                        if res.ok:
+                            outcome.landed(res.data.get("message_id"))
+                            continue
+                file_type = map_feishu_file_type(path)
+                file_key = await upload_file_bytes(tr, data, file_name=path.name, file_type=file_type)
+                if file_key:
+                    res = await _deliver_one(
+                        "file",
+                        json.dumps({"file_key": file_key}, ensure_ascii=False),
+                    )
+                    if res.ok:
+                        outcome.landed(res.data.get("message_id"))
             except Exception as exc:
                 return outcome.failure(
                     send_error(exc, nothing_sent=request_never_left(exc)),
                     never_sent=request_never_left(exc),
                 )
 
-    for raw_path in media_files or ():
-        path = Path(raw_path)
-        if not path.is_file():
-            continue
-        try:
-            data = path.read_bytes()
-            if not force_document and path.suffix.lower() in _IMAGE_EXTS:
-                image_key = await upload_image_bytes(tr, data)
-                if image_key:
-                    res = await tr.send_message(
-                        chat_id,
-                        "image",
-                        json.dumps({"image_key": image_key}, ensure_ascii=False),
-                        receive_id_type=receive_id_type,
-                    )
-                    if res.ok:
-                        outcome.landed(res.data.get("message_id"))
-                        continue
-            file_type = map_feishu_file_type(path)
-            file_key = await upload_file_bytes(tr, data, file_name=path.name, file_type=file_type)
-            if file_key:
-                res = await tr.send_message(
-                    chat_id,
-                    "file",
-                    json.dumps({"file_key": file_key}, ensure_ascii=False),
-                    receive_id_type=receive_id_type,
-                )
-                if res.ok:
-                    outcome.landed(res.data.get("message_id"))
-        except Exception as exc:
-            return outcome.failure(
-                send_error(exc, nothing_sent=request_never_left(exc)),
-                never_sent=request_never_left(exc),
+        if not outcome.has_landed:
+            # Handle empty text + no media gracefully
+            card = build_cron_card(title, t("standalone_empty_message", lang), status=status, lang=lang)
+            res = await _deliver_one(
+                "interactive",
+                json.dumps(card, ensure_ascii=False),
             )
+            if not res.ok:
+                return outcome.failure(send_error(f"Feishu error {res.code}: {res.msg}"))
+            outcome.landed(res.data.get("message_id"))
 
-    if not outcome.has_landed:
-        # Handle empty text + no media gracefully
-        card = build_cron_card(title, t("standalone_empty_message", lang), status=status, lang=lang)
-        res = await tr.send_message(
-            chat_id,
-            "interactive",
-            json.dumps(card, ensure_ascii=False),
-            receive_id_type=receive_id_type,
-        )
-        if not res.ok:
-            return outcome.failure(send_error(f"Feishu error {res.code}: {res.msg}"))
-        outcome.landed(res.data.get("message_id"))
-
-    return {
-        "message_id": outcome.message_ids[-1] if outcome.message_ids else "",
-        "chat_id": chat_id,
-        **outcome.split_fields(),
-    }
+        return {
+            "message_id": outcome.message_ids[-1] if outcome.message_ids else "",
+            "chat_id": chat_id,
+            **outcome.split_fields(),
+        }
+    finally:
+        if owns_transport:
+            aclose_fn = getattr(tr, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()

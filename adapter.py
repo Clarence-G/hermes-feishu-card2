@@ -332,11 +332,19 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if bot_info:
                 self._bot_open_id = bot_info.get("open_id", "")
                 self._bot_name = bot_info.get("app_name", "")
-            self.transport.start_ws(
-                self._main_loop,
-                self._on_ws_message,
-                self._on_card_action,
-            )
+            try:
+                self.transport.start_ws(
+                    self._main_loop,
+                    self._on_ws_message,
+                    self._on_card_action,
+                    on_ws_exit=self._on_ws_unexpected_exit,
+                )
+            except TypeError:
+                self.transport.start_ws(
+                    self._main_loop,
+                    self._on_ws_message,
+                    self._on_card_action,
+                )
             # Use the base helper so the runtime status (keyed by
             # ``<profile>:feishu_card2`` under multiplexing) is published too.
             self._mark_connected()
@@ -350,6 +358,22 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             logger.error("[feishu_card2] Failed to connect: %s", exc, exc_info=True)
             await self.disconnect()
             return False
+
+    async def _on_ws_unexpected_exit(self, exc: Optional[BaseException] = None) -> None:
+        """Report unexpected WebSocket thread termination so GatewayRunner can reconnect."""
+        reason = f"Feishu WebSocket stopped unexpectedly: {exc}" if exc else "Feishu WebSocket stopped unexpectedly"
+        logger.warning("[feishu_card2] %s", reason)
+        set_fatal = getattr(self, "_set_fatal_error", None)
+        notify_fatal = getattr(self, "_notify_fatal_error", None)
+        if callable(set_fatal):
+            set_fatal("feishu_ws_exit", reason, retryable=True)
+            if callable(notify_fatal):
+                try:
+                    await notify_fatal()
+                except Exception as notify_exc:
+                    logger.debug("[feishu_card2] _notify_fatal_error failed: %s", notify_exc)
+        else:
+            self._mark_disconnected()
 
     async def disconnect(self) -> None:
         self._mark_disconnected()
@@ -480,6 +504,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 plain_fallback=content or "",
                 reply_to=reply_to,
                 reply_in_thread=bool(thread_id),
+                thread_id=thread_id,
             )
 
         chunks = split_markdown_for_cards(content or "")
@@ -506,6 +531,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 plain_fallback=chunk,
                 reply_to=reply_to if idx == 0 else None,
                 reply_in_thread=bool(thread_id),
+                thread_id=thread_id,
             )
             if not res.success:
                 return res
@@ -574,6 +600,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         plain_fallback: str,
         reply_to: Optional[str],
         reply_in_thread: bool,
+        thread_id: Optional[str] = None,
     ) -> SendResult:
         res = await self._dispatch_outbound(
             chat_id=chat_id,
@@ -581,6 +608,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             content=card_json,
             reply_to=reply_to,
             reply_in_thread=reply_in_thread,
+            thread_id=thread_id,
         )
         if not res.ok:
             logger.warning(
@@ -595,6 +623,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 content=text_payload,
                 reply_to=reply_to,
                 reply_in_thread=reply_in_thread,
+                thread_id=thread_id,
             )
         if not res.ok:
             return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
@@ -612,15 +641,20 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         content: str,
         reply_to: Optional[str],
         reply_in_thread: bool,
+        thread_id: Optional[str] = None,
     ) -> FeishuApiResult:
         assert self.transport is not None
-        if _is_valid_message_id(reply_to):
-            assert reply_to is not None
+        anchor = (
+            reply_to.strip()
+            if _is_valid_message_id(reply_to)
+            else (thread_id.strip() if _is_valid_message_id(thread_id) else None)
+        )
+        if anchor is not None:
             return await self.transport.reply_message(
-                reply_to.strip(),
+                anchor,
                 msg_type,
                 content,
-                reply_in_thread=reply_in_thread,
+                reply_in_thread=bool(reply_in_thread or _is_valid_message_id(thread_id)),
             )
         receive_id_type = "open_id" if chat_id.startswith("ou_") else "chat_id"
         return await self.transport.send_message(
@@ -1227,6 +1261,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 content=json.dumps(card, ensure_ascii=False),
                 reply_to=reply_to,
                 reply_in_thread=bool(thread_id),
+                thread_id=thread_id,
             )
             if res.ok:
                 return SendResult(success=True, message_id=str(res.data.get("message_id") or ""), raw_response=res.data)
@@ -1237,6 +1272,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             content=json.dumps({"image_key": image_key}, ensure_ascii=False),
             reply_to=reply_to,
             reply_in_thread=bool(thread_id),
+            thread_id=thread_id,
         )
         if not res.ok:
             return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
@@ -1278,6 +1314,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 content=json.dumps({"file_key": file_key}, ensure_ascii=False),
                 reply_to=reply_to,
                 reply_in_thread=bool(thread_id),
+                thread_id=thread_id,
             )
             if not res.ok:
                 return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
@@ -1317,6 +1354,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 content=json.dumps({"file_key": file_key}, ensure_ascii=False),
                 reply_to=reply_to,
                 reply_in_thread=bool(thread_id),
+                thread_id=thread_id,
             )
             if not res.ok:
                 return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
