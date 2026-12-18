@@ -72,6 +72,9 @@ ERR_CARD_SCHEMA_OR_CONTENT = ERR_CARD_STREAMING_CLOSED  # backward-compatible al
 ERR_SEQUENCE_CONFLICT = 300317
 VIRTUAL_STATUS_MSG_PREFIX = "__feishu_card2_stream_status__:"
 VIRTUAL_PROGRESS_MSG_PREFIX = "__feishu_card2_stream_progress__:"
+# How long after a stream card finalizes an unflagged Hermes runtime footer send
+# (pre-flag cores) may still be captured into that card's ``footer_note`` slot.
+RECENT_FOOTER_WINDOW_S = 15.0
 
 _PRIMARY_ARG_KEYS = (
     "command",
@@ -422,6 +425,9 @@ class CardStreamSession:
         self._stats_elapsed: str = ""
         self._stats_tools: str = ""
         self._gateway_footer: str = ""
+        # Set when an unflagged runtime footer send has been captured into this card,
+        # so a repeat send inside the capture window falls through to a normal send.
+        self._unflagged_footer_captured: bool = False
 
         self._status_deleted: bool = False
         self._panel_inserted: bool = False
@@ -2003,6 +2009,9 @@ class CardStreamManager:
         self._sessions: dict[tuple[str, str], CardStreamSession] = {}
         self._pending_final_cards: dict[tuple[str, str], CardStreamSession] = {}
         self._pending_final_timers: dict[tuple[str, str], asyncio.Task[Any]] = {}
+        # Recently finalized stream cards (unflagged Hermes runtime footer capture):
+        # ``(chat_id, thread_id) -> (session, monotonic finalize time)``.
+        self._recent_final_cards: dict[tuple[str, str], tuple[CardStreamSession, float]] = {}
 
     def _key(self, chat_id: str, thread_id: Optional[str]) -> tuple[str, str]:
         return (chat_id, thread_id or "")
@@ -2013,6 +2022,53 @@ class CardStreamManager:
         touch = getattr(self._registry, "touch_stream", None)
         if callable(touch):
             touch(session)
+
+    def _record_recent_final_card(self, session: CardStreamSession) -> None:
+        """Remember a finalized stream card so a trailing unflagged footer send can find it."""
+        if not getattr(session, "card_id", None):
+            return
+        chat_id = getattr(session, "chat_id", "")
+        thread_id = getattr(session, "thread_id", None)
+        now = time.monotonic()
+        for key, (_sess, ts) in list(self._recent_final_cards.items()):
+            if now - ts > RECENT_FOOTER_WINDOW_S:
+                self._recent_final_cards.pop(key, None)
+        self._recent_final_cards[self._key(chat_id, thread_id)] = (session, now)
+
+    async def capture_unflagged_footer(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        thread_id: str | None = None,
+    ) -> str | None:
+        """Attach an unflagged Hermes runtime footer send to the just-finalized card.
+
+        Pre-flag cores deliver the footer as a plain ``adapter.send()`` right after the
+        reply card finalizes. Returns the captured card's ``message_id`` (``""`` when the
+        card carries none) on success, or ``None`` when no eligible card exists in the
+        window, the card already captured a footer, or the ``footer_note`` write failed —
+        the caller then falls back to a normal send so the footer is never lost.
+        """
+        key = self._key(chat_id, thread_id)
+        entry = self._recent_final_cards.get(key)
+        if entry is None:
+            return None
+        session, finalized_at = entry
+        if time.monotonic() - finalized_at > RECENT_FOOTER_WINDOW_S:
+            self._recent_final_cards.pop(key, None)
+            return None
+        if getattr(session, "_unflagged_footer_captured", False):
+            return None
+        try:
+            ok = await session.set_footer_note(text)
+        except Exception as exc:  # noqa: BLE001 - a failed capture must fall back, not raise
+            logger.warning("[feishu_card2] Unflagged footer capture failed (chat=%s): %s", chat_id, exc)
+            return None
+        if not ok:
+            return None
+        session._unflagged_footer_captured = True
+        return session.card_message_id or ""
 
     def _cancel_pending_final_timer(self, key: tuple[str, str]) -> None:
         task = self._pending_final_timers.pop(key, None)
@@ -2170,6 +2226,7 @@ class CardStreamManager:
             if finalize or session.state == StreamState.CLOSED:
                 self._sessions.pop(key, None)
                 self._registry.unregister_stream(session)
+                self._record_recent_final_card(session)
         return ok
 
     async def interrupt_for_chat(
@@ -2269,6 +2326,7 @@ class CardStreamManager:
                 chat_id,
                 thread_id or "",
             )
+            self._record_recent_final_card(session)
             return session.card_message_id or "__adopted__"
         return None
 

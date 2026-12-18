@@ -113,6 +113,44 @@ def _is_working_heartbeat_text(content: str) -> bool:
     return any(marker in lowered for marker in ("—", "——", "iteration", " min", *HEARTBEAT_EXTRA_MARKERS))
 
 
+# Hermes runtime footer line grammar (``format_runtime_footer``): segments joined by
+# ``" · "`` on a single line. Used only for the *unflagged* footer capture heuristic —
+# pre-flag Hermes cores (<= v1.0.6) send the footer as a plain trailing message.
+_RUNTIME_FOOTER_MAX_LEN = 120
+_MODEL_TOKEN = r"[A-Za-z0-9][A-Za-z0-9_.:+/-]*"
+_RUNTIME_FOOTER_MODEL_RE = re.compile(_MODEL_TOKEN)
+_RUNTIME_FOOTER_SERVED_RE = re.compile(rf"{_MODEL_TOKEN} → {_MODEL_TOKEN}")
+_RUNTIME_FOOTER_TAIL_RES = (
+    re.compile(r"\d{1,3}%"),  # context_pct
+    re.compile(r"(?:<1s|\d+s|\d+m\d{2}s)"),  # latency
+    _RUNTIME_FOOTER_SERVED_RE,  # served_model (X → Y)
+    re.compile(r"[~/][^\s·]+"),  # cwd (~/... or /...)
+    re.compile(r"↑[\d.]+[kKmM]? ↓[\d.]+[kKmM]?(?: 💭[\d.]+[kKmM]?)?"),  # tokens
+    re.compile(r"\$[\d.]+"),  # cost
+    re.compile(r"\d+ (?:calls|次调用)"),  # api_calls
+)
+
+
+def _looks_like_runtime_footer(text: Any) -> bool:
+    """Conservatively decide whether a bare send matches the Hermes runtime footer line.
+
+    Requires a single line of 2-6 `` · ``-joined segments: a model short name (or an
+    ``X → Y`` served-model pair) first, then only recognized footer segments (context
+    %, latency, served-model, cwd, tokens, cost, api calls). Anything else — prose,
+    one-word lines, long or multi-line text — must fall through to the normal send path.
+    """
+    line = str(text or "").strip()
+    if not line or "\n" in line or len(line) > _RUNTIME_FOOTER_MAX_LEN:
+        return False
+    segments = line.split(" · ")
+    if not 2 <= len(segments) <= 6:
+        return False
+    head_ok = _RUNTIME_FOOTER_MODEL_RE.fullmatch(segments[0]) or _RUNTIME_FOOTER_SERVED_RE.fullmatch(segments[0])
+    if not head_ok:
+        return False
+    return all(any(rx.fullmatch(seg) for rx in _RUNTIME_FOOTER_TAIL_RES) for seg in segments[1:])
+
+
 def build_static_card_envelope(markdown_text: str, *, title: Optional[str] = None, template: str = "blue") -> str:
     """Build a minimal Schema 2.0 static interactive card JSON string."""
     card: dict[str, Any] = {
@@ -504,6 +542,23 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 reply_to=reply_to,
                 reply_in_thread=bool(thread_id),
             )
+
+        # Pre-flag Hermes cores send the runtime footer as a plain trailing message.
+        # Capture it into the card that was just finalized for this chat instead of
+        # letting it become its own card; on any miss, fall through to a normal send.
+        if (
+            self.behavior_settings.footer_capture_unflagged
+            and not meta.get("_interim_send")
+            and not isinstance(meta.get("card_json"), str)
+            and _looks_like_runtime_footer(content)
+        ):
+            captured_id = await self._stream_manager.capture_unflagged_footer(
+                chat_id,
+                str(content).strip(),
+                thread_id=thread_id,
+            )
+            if captured_id is not None:
+                return SendResult(success=True, message_id=captured_id)
 
         explicit_card = meta.get("card_json")
         if (
