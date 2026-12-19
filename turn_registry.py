@@ -140,6 +140,10 @@ class TurnContextRegistry:
         # ``.value`` in case a caller or test passes a ``gateway.config.Platform`` enum directly
         # (on Python 3.11+ str(Platform.FEISHU_CARD2) is "Platform.FEISHU_CARD2", not "feishu_card2").
         surface = _normalize_platform_value(kwargs.get("surface"))
+        explicit_platform = _normalize_platform_value(kwargs.get("platform"))
+
+        if explicit_platform and explicit_platform != PLATFORM_NAME:
+            return None
 
         if is_stream_hook:
             if surface and surface != PLATFORM_NAME:
@@ -153,13 +157,16 @@ class TurnContextRegistry:
                 return None
 
         session_id = str(
-            kwargs.get("session_id")
+            kwargs.get("parent_session_id")
+            or kwargs.get("session_id")
             or get_session_env("HERMES_SESSION_ID", "")
             or ""
         ).strip()
-        turn_id = str(kwargs.get("turn_id") or "").strip()
+        old_session_id = str(kwargs.get("old_session_id") or "").strip()
+        turn_id = str(kwargs.get("parent_turn_id") or kwargs.get("turn_id") or "").strip()
         task_id = str(kwargs.get("task_id") or "").strip()
-        session_key = str(get_session_env("HERMES_SESSION_KEY", "") or "").strip()
+        explicit_session_key = str(kwargs.get("session_key") or "").strip()
+        session_key = explicit_session_key or str(get_session_env("HERMES_SESSION_KEY", "") or "").strip()
         chat_id = str(get_session_env("HERMES_SESSION_CHAT_ID", "") or "").strip()
         thread_id = str(get_session_env("HERMES_SESSION_THREAD_ID", "") or "").strip()
         msg_id = str(get_session_env("HERMES_SESSION_MESSAGE_ID", "") or "").strip()
@@ -176,10 +183,23 @@ class TurnContextRegistry:
                 matched = self._by_session_id[session_id]
                 self._created_at[id(matched)] = time.monotonic()
                 return matched
+            if old_session_id and old_session_id in self._by_session_id:
+                matched = self._by_session_id[old_session_id]
+                if session_id:
+                    self._by_session_id[session_id] = matched
+                self._created_at[id(matched)] = time.monotonic()
+                return matched
             if task_id and task_id in self._by_session_id:
                 matched = self._by_session_id[task_id]
                 self._created_at[id(matched)] = time.monotonic()
                 return matched
+            if explicit_session_key and explicit_session_key in self._by_session_key:
+                if not explicit_platform or explicit_platform == PLATFORM_NAME:
+                    matched = self._by_session_key[explicit_session_key]
+                    if session_id:
+                        self._by_session_id[session_id] = matched
+                    self._created_at[id(matched)] = time.monotonic()
+                    return matched
 
             # Fall back to route/reply binding ONLY when Hermes SessionContext confirms feishu_card2.
             if env_platform != PLATFORM_NAME:
@@ -240,6 +260,58 @@ class TurnContextRegistry:
                 or (status if status in {"error", "failed", "failure"} else None)
             )
             _schedule_on_session_loop(session, session.record_tool_end(tool_name, result=result, error=error))
+            return None
+
+        if hook_name == "subagent_start":
+            fn = getattr(session, "record_subagent_start", None)
+            if callable(fn):
+                _schedule_on_session_loop(
+                    session,
+                    fn(
+                        role=str(kwargs.get("child_role") or "subagent"),
+                        goal=str(kwargs.get("child_goal") or ""),
+                        child_id=str(kwargs.get("child_session_id") or kwargs.get("child_subagent_id") or ""),
+                    ),
+                )
+            return None
+
+        if hook_name == "subagent_stop":
+            fn = getattr(session, "record_subagent_stop", None)
+            if callable(fn):
+                _schedule_on_session_loop(
+                    session,
+                    fn(
+                        role=str(kwargs.get("child_role") or "subagent"),
+                        child_id=str(kwargs.get("child_session_id") or kwargs.get("child_subagent_id") or ""),
+                        status=str(kwargs.get("child_status") or "completed"),
+                        duration_ms=kwargs.get("duration_ms"),
+                    ),
+                )
+            return None
+
+        if hook_name == "post_compaction":
+            fn = getattr(session, "record_compaction_notice", None)
+            if callable(fn):
+                _schedule_on_session_loop(session, fn())
+            return None
+
+        if hook_name == "pre_approval_request":
+            fn = getattr(session, "mark_approval_waiting", None)
+            if callable(fn):
+                _schedule_on_session_loop(session, fn())
+            return None
+
+        if hook_name == "post_approval_response":
+            fn = getattr(session, "clear_approval_waiting", None)
+            if callable(fn):
+                _schedule_on_session_loop(session, fn())
+            return None
+
+        if hook_name == "agent_loop_stopped":
+            self.unregister_stream(session)
+            fn = getattr(session, "interrupt", None)
+            if callable(fn):
+                _schedule_on_session_loop(session, fn())
             return None
 
         if hook_name == "on_stream_end":

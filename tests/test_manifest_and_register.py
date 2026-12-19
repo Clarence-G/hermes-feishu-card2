@@ -109,10 +109,23 @@ class TestManifestAndRegister(unittest.TestCase):
         self.assertEqual(entry["allowed_users_env"], "FEISHU_CARD2_ALLOWED_USERS")
         self.assertEqual(entry["allow_all_env"], "FEISHU_CARD2_ALLOW_ALL_USERS")
         self.assertEqual(entry["group_allowed_chats_env"], "FEISHU_CARD2_GROUP_ALLOWED_CHATS")
-        self.assertEqual(len(registered_hooks), 6)
+        self.assertEqual(len(registered_hooks), 12)
         self.assertEqual(
             [h[0] for h in registered_hooks],
-            ["pre_llm_call", "on_tool_start", "post_tool_call", "on_stream_start", "on_stream_delta", "on_stream_end"],
+            [
+                "pre_llm_call",
+                "on_tool_start",
+                "post_tool_call",
+                "on_stream_start",
+                "on_stream_delta",
+                "on_stream_end",
+                "subagent_start",
+                "subagent_stop",
+                "post_compaction",
+                "pre_approval_request",
+                "post_approval_response",
+                "agent_loop_stopped",
+            ],
         )
 
 

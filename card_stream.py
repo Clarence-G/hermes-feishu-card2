@@ -420,6 +420,7 @@ class CardStreamSession:
         self.thinking_text: str = ""
         self._tool_entries: list[dict[str, str]] = []
         self._active_tools: dict[str, list[int]] = {}
+        self._active_subagents: dict[str, int] = {}
         self._status_notice: str = ""
         self._footer_note: str = ""
         # Footer stats (grey one-line turn summary, HFC/HLS style): computed at finalize
@@ -815,6 +816,7 @@ class CardStreamSession:
                 new_active.setdefault(entry.get("tool", ""), []).append(idx)
         self._tool_entries = running_entries
         self._active_tools = new_active
+        self._active_subagents = {}
 
     async def handle_frame(self, text: str, *, finalize: bool = False) -> bool:
         """Process one ``send_stream_frame`` invocation from GatewayStreamConsumer.
@@ -934,6 +936,95 @@ class CardStreamSession:
         else:
             self._tool_entries.append({"tool": tool_name, "preview": "", "status": new_status})
         await self._maybe_flush_panel()
+
+    async def record_subagent_start(
+        self,
+        *,
+        role: str = "subagent",
+        goal: str = "",
+        child_id: str = "",
+    ) -> None:
+        if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+            return
+        self._clear_approval_notice_if_active()
+        clean_role = " ".join((role or "subagent").split())[:32] or "subagent"
+        label = f"🤖 {clean_role}"
+        preview = _format_tool_preview(
+            goal,
+            max_len=self.tool_preview_chars,
+            max_params=self.tool_preview_max_params,
+        )
+        idx = len(self._tool_entries)
+        self._tool_entries.append({"tool": label, "preview": preview, "status": "running"})
+        key = (child_id or "").strip() or f"{clean_role}:{idx}"
+        self._active_subagents[key] = idx
+        self._active_tools.setdefault(label, []).append(idx)
+        await self._maybe_flush_panel()
+
+    async def record_subagent_stop(
+        self,
+        *,
+        role: str = "subagent",
+        child_id: str = "",
+        status: str = "completed",
+        duration_ms: Any = None,
+    ) -> None:
+        if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+            return
+        self._clear_approval_notice_if_active()
+        norm_status = str(status or "completed").strip().lower()
+        new_status = "error" if norm_status in {"failed", "error", "interrupted"} else "done"
+        clean_role = " ".join((role or "subagent").split())[:32] or "subagent"
+        label = f"🤖 {clean_role}"
+
+        idx: Optional[int] = None
+        cid = (child_id or "").strip()
+        if cid and cid in self._active_subagents:
+            idx = self._active_subagents.pop(cid, None)
+        if idx is None:
+            queue = self._active_tools.get(label)
+            if queue:
+                idx = queue.pop(0)
+        else:
+            queue = self._active_tools.get(label)
+            if queue and idx in queue:
+                queue.remove(idx)
+
+        dur_suffix = ""
+        try:
+            ms = int(duration_ms) if duration_ms is not None else 0
+            if ms >= 1000:
+                dur_suffix = _format_stats_duration(ms / 1000.0)
+        except (TypeError, ValueError):
+            dur_suffix = ""
+
+        if idx is not None and 0 <= idx < len(self._tool_entries):
+            self._tool_entries[idx]["status"] = new_status
+            if dur_suffix:
+                existing = self._tool_entries[idx].get("preview", "")
+                self._tool_entries[idx]["preview"] = f"{existing} ({dur_suffix})" if existing else dur_suffix
+        else:
+            self._tool_entries.append({"tool": label, "preview": dur_suffix, "status": new_status})
+        await self._maybe_flush_panel()
+
+    async def record_compaction_notice(self) -> None:
+        if not self.can_accept_status_notice():
+            return
+        await self.set_status_notice(t("hook_compaction_notice", self.language))
+
+    async def mark_approval_waiting(self) -> None:
+        if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+            return
+        self.awaiting_approval_resume = True
+        self._approval_notice_active = True
+        if self.can_accept_status_notice():
+            await self.set_status_notice(t("hook_approval_waiting", self.language))
+
+    async def clear_approval_waiting(self) -> None:
+        self.awaiting_approval_resume = False
+        if self._approval_notice_active:
+            self._approval_notice_active = False
+            await self.clear_status_notice()
 
     async def interrupt(self, reason: Optional[str] = None) -> None:
         """Stop timers and finalize card cleanly on /stop or message preemption."""

@@ -16,6 +16,12 @@ provides_hooks:
   - on_stream_start
   - on_stream_delta
   - on_stream_end
+  - subagent_start
+  - subagent_stop
+  - post_compaction
+  - pre_approval_request
+  - post_approval_response
+  - agent_loop_stopped
 
 requires_env:
   - name: FEISHU_CARD2_APP_ID

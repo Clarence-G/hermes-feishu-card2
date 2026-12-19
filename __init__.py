@@ -52,6 +52,12 @@ _HOOK_NAMES = (
     "on_stream_start",
     "on_stream_delta",
     "on_stream_end",
+    "subagent_start",
+    "subagent_stop",
+    "post_compaction",
+    "pre_approval_request",
+    "post_approval_response",
+    "agent_loop_stopped",
 )
 
 _TARGET_CHAT_RE = re.compile(r"^(?:oc|ou)_[a-zA-Z0-9_-]{4,120}$")
@@ -177,4 +183,8 @@ def register(ctx: Any) -> None:
     register_hook = getattr(ctx, "register_hook", None)
     if callable(register_hook):
         for hook_name in _HOOK_NAMES:
-            register_hook(hook_name, _make_hook_handler(hook_name))
+            try:
+                register_hook(hook_name, _make_hook_handler(hook_name))
+            except ValueError:
+                # Older Hermes cores may not recognize newer observer hooks; skip gracefully.
+                continue
