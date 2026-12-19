@@ -61,9 +61,15 @@ from .config import (
 )
 from .i18n import HEARTBEAT_EXTRA_MARKERS, t
 from .media import (
+    MAX_FEISHU_FILE_BYTES,
+    MAX_FEISHU_IMAGE_BYTES,
     cache_inbound_resource,
+    check_outbound_file_size,
     download_remote_bytes,
+    extract_video_thumbnail_bytes,
     map_feishu_file_type,
+    prepare_opus_voice_file,
+    probe_media_duration_ms,
     upload_file_bytes,
     upload_image_bytes,
 )
@@ -1734,6 +1740,13 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return SendResult(success=False, error="Feishu transport is not connected")
         try:
             data, _mime = await download_remote_bytes(image_url)
+            if len(data) > MAX_FEISHU_IMAGE_BYTES:
+                return _make_send_result(
+                    success=False,
+                    error=f"Remote image exceeds Feishu 10 MB limit ({len(data) / (1024 * 1024):.1f} MB)",
+                    error_kind="too_long",
+                    retryable=False,
+                )
             image_key = await upload_image_bytes(self.transport, data)
             if not image_key:
                 return SendResult(success=False, error="Failed to upload remote image to Feishu")
@@ -1758,6 +1771,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         path = Path(image_path)
         if not path.is_file():
             return SendResult(success=False, error=f"Image file not found: {image_path}")
+        size_err = check_outbound_file_size(path, max_bytes=MAX_FEISHU_IMAGE_BYTES, label="image")
+        if size_err:
+            return _make_send_result(success=False, error=size_err, error_kind="too_long", retryable=False)
         try:
             data = await asyncio.to_thread(path.read_bytes)
             image_key = await upload_image_bytes(self.transport, data)
@@ -1829,6 +1845,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         path = Path(file_path)
         if not path.is_file():
             return SendResult(success=False, error=f"Document not found: {file_path}")
+        size_err = check_outbound_file_size(path, max_bytes=MAX_FEISHU_FILE_BYTES, label="file")
+        if size_err:
+            return _make_send_result(success=False, error=size_err, error_kind="too_long", retryable=False)
         try:
             data = await asyncio.to_thread(path.read_bytes)
             effective_name = file_name or path.name
@@ -1873,10 +1892,27 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         path = Path(audio_path)
         if not path.is_file():
             return SendResult(success=False, error=f"Audio file not found: {audio_path}")
+        size_err = check_outbound_file_size(path, max_bytes=MAX_FEISHU_FILE_BYTES, label="audio")
+        if size_err:
+            return _make_send_result(success=False, error=size_err, error_kind="too_long", retryable=False)
+        send_path = path
+        cleanup_temp = False
         try:
-            data = await asyncio.to_thread(path.read_bytes)
-            file_type = map_feishu_file_type(path)
-            file_key = await upload_file_bytes(self.transport, data, file_name=path.name, file_type=file_type)
+            send_path, cleanup_temp = await asyncio.to_thread(prepare_opus_voice_file, path)
+            out_size_err = check_outbound_file_size(send_path, max_bytes=MAX_FEISHU_FILE_BYTES, label="audio")
+            if out_size_err:
+                return _make_send_result(success=False, error=out_size_err, error_kind="too_long", retryable=False)
+            duration_ms = await asyncio.to_thread(probe_media_duration_ms, send_path)
+            data = await asyncio.to_thread(send_path.read_bytes)
+            file_type = map_feishu_file_type(send_path)
+            upload_name = f"{path.stem}.opus" if file_type == "opus" else send_path.name
+            file_key = await upload_file_bytes(
+                self.transport,
+                data,
+                file_name=upload_name,
+                file_type=file_type,
+                duration_ms=duration_ms,
+            )
             if not file_key:
                 return SendResult(success=False, error="Failed to upload audio to Feishu")
             meta = metadata or {}
@@ -1890,12 +1926,40 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 reply_in_thread=bool(thread_id),
                 thread_id=thread_id,
             )
+            if not res.ok and msg_type == "audio":
+                logger.warning(
+                    "[feishu_card2] Native audio send failed (code=%s msg=%s), falling back to file",
+                    res.code,
+                    res.msg,
+                )
+                res = await self._dispatch_outbound(
+                    chat_id=chat_id,
+                    msg_type="file",
+                    content=json.dumps({"file_key": file_key}, ensure_ascii=False),
+                    reply_to=reply_to,
+                    reply_in_thread=bool(thread_id),
+                    thread_id=thread_id,
+                )
             if not res.ok:
-                return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
+                err_kind, retryable = _classify_feishu_send_error(res.code, res.msg)
+                return _make_send_result(
+                    success=False,
+                    error=f"Feishu error {res.code}: {res.msg}",
+                    error_kind=err_kind,
+                    retryable=retryable,
+                )
+            if caption and caption.strip():
+                await self.send(chat_id, caption.strip(), reply_to=reply_to, metadata=meta)
             return SendResult(success=True, message_id=str(res.data.get("message_id") or ""), raw_response=res.data)
         except Exception as exc:
             logger.warning("[feishu_card2] send_voice failed: %s", exc)
             return SendResult(success=False, error=str(exc))
+        finally:
+            if cleanup_temp and send_path != path:
+                try:
+                    send_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     async def send_video(
         self,
@@ -1906,14 +1970,85 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None,
         **kwargs: Any,
     ) -> SendResult:
-        return await self.send_document(
-            chat_id,
-            video_path,
-            caption=caption,
-            reply_to=reply_to,
-            metadata=metadata,
-            **kwargs,
-        )
+        if not chat_id:
+            return SendResult(success=False, error="chat_id is required")
+        if self.transport is None:
+            return SendResult(success=False, error="Feishu transport is not connected")
+        path = Path(video_path)
+        if not path.is_file():
+            return SendResult(success=False, error=f"Video file not found: {video_path}")
+        size_err = check_outbound_file_size(path, max_bytes=MAX_FEISHU_FILE_BYTES, label="video")
+        if size_err:
+            return _make_send_result(success=False, error=size_err, error_kind="too_long", retryable=False)
+        file_type = map_feishu_file_type(path)
+        if file_type != "mp4":
+            return await self.send_document(
+                chat_id,
+                video_path,
+                caption=caption,
+                reply_to=reply_to,
+                metadata=metadata,
+                **kwargs,
+            )
+        try:
+            duration_ms = await asyncio.to_thread(probe_media_duration_ms, path)
+            data = await asyncio.to_thread(path.read_bytes)
+            file_key = await upload_file_bytes(
+                self.transport,
+                data,
+                file_name=path.name,
+                file_type="mp4",
+                duration_ms=duration_ms,
+            )
+            if not file_key:
+                return SendResult(success=False, error="Failed to upload video to Feishu")
+
+            image_key: Optional[str] = None
+            thumb_bytes = await asyncio.to_thread(extract_video_thumbnail_bytes, path)
+            if thumb_bytes:
+                image_key = await upload_image_bytes(self.transport, thumb_bytes)
+
+            meta = metadata or {}
+            thread_id = self.lookup_thread_for_reply(reply_to, meta.get("thread_id"))
+            media_payload: dict[str, Any] = {"file_key": file_key}
+            if image_key:
+                media_payload["image_key"] = image_key
+            res = await self._dispatch_outbound(
+                chat_id=chat_id,
+                msg_type="media",
+                content=json.dumps(media_payload, ensure_ascii=False),
+                reply_to=reply_to,
+                reply_in_thread=bool(thread_id),
+                thread_id=thread_id,
+            )
+            if not res.ok:
+                logger.warning(
+                    "[feishu_card2] Native video send failed (code=%s msg=%s), falling back to file",
+                    res.code,
+                    res.msg,
+                )
+                res = await self._dispatch_outbound(
+                    chat_id=chat_id,
+                    msg_type="file",
+                    content=json.dumps({"file_key": file_key}, ensure_ascii=False),
+                    reply_to=reply_to,
+                    reply_in_thread=bool(thread_id),
+                    thread_id=thread_id,
+                )
+            if not res.ok:
+                err_kind, retryable = _classify_feishu_send_error(res.code, res.msg)
+                return _make_send_result(
+                    success=False,
+                    error=f"Feishu error {res.code}: {res.msg}",
+                    error_kind=err_kind,
+                    retryable=retryable,
+                )
+            if caption and caption.strip():
+                await self.send(chat_id, caption.strip(), reply_to=reply_to, metadata=meta)
+            return SendResult(success=True, message_id=str(res.data.get("message_id") or ""), raw_response=res.data)
+        except Exception as exc:
+            logger.warning("[feishu_card2] send_video failed: %s", exc)
+            return SendResult(success=False, error=str(exc))
 
     def _on_card_action(self, data: Any) -> Any:
         resp = self._action_router.handle_action_sync(data)

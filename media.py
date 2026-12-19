@@ -6,6 +6,8 @@ import asyncio
 import io
 import logging
 import mimetypes
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
@@ -15,6 +17,10 @@ from gateway.platforms.base import (
     cache_image_from_bytes_async,
     validate_inbound_media_size,
 )
+try:
+    from gateway.platforms.base import transcode_to_ogg_opus
+except ImportError:  # pragma: no cover - backward compatibility with older Hermes builds
+    transcode_to_ogg_opus = None
 from gateway.platforms.helpers import platform_http_client
 
 try:
@@ -23,6 +29,11 @@ except ImportError:  # pragma: no cover - older Hermes builds
     cache_video_from_bytes_async = None
 
 logger = logging.getLogger(__name__)
+
+# Feishu OpenAPI hard outbound upload size limits
+MAX_FEISHU_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_FEISHU_FILE_BYTES = 30 * 1024 * 1024  # 30 MB
+_OPUS_NATIVE_EXTS = frozenset({".opus", ".ogg", ".amr"})
 
 _FEISHU_FILE_TYPE_MAP = {
     ".opus": "opus",
@@ -111,6 +122,113 @@ def map_feishu_file_type(file_path: Path, explicit: Optional[str] = None) -> str
     if explicit:
         return explicit
     return _FEISHU_FILE_TYPE_MAP.get(file_path.suffix.lower(), "stream")
+
+
+def check_outbound_file_size(
+    path: Path,
+    *,
+    max_bytes: int,
+    label: str = "file",
+) -> Optional[str]:
+    """Validate local file size before reading bytes into memory; returns error message or None."""
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return f"Unable to inspect {label} size: {exc}"
+    if size > max_bytes:
+        limit_mb = max_bytes / (1024 * 1024)
+        actual_mb = size / (1024 * 1024)
+        return f"Feishu {label} upload exceeds {limit_mb:.0f} MB limit ({actual_mb:.1f} MB): {path.name}"
+    return None
+
+
+def prepare_opus_voice_file(path: Path) -> tuple[Path, bool]:
+    """Best-effort transcode non-Opus audio to Ogg/Opus for Feishu native voice bubbles.
+
+    Returns ``(effective_path, should_cleanup)``. Falls back to the original path when
+    already Opus-compatible or when ``ffmpeg``/``transcode_to_ogg_opus`` is unavailable.
+    """
+    if path.suffix.lower() in _OPUS_NATIVE_EXTS:
+        return path, False
+    if not callable(transcode_to_ogg_opus):
+        return path, False
+    try:
+        converted = transcode_to_ogg_opus(str(path))
+    except Exception as exc:
+        logger.debug("[feishu_card2] Opus transcode failed for %s: %s", path.name, exc)
+        return path, False
+    if converted and Path(converted).is_file():
+        return Path(converted), True
+    return path, False
+
+
+def probe_media_duration_ms(path: Path) -> Optional[int]:
+    """Best-effort ffprobe media duration lookup in milliseconds (returns None if unavailable)."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return None
+        seconds = float(raw)
+        if seconds > 0:
+            return max(100, int(round(seconds * 1000)))
+    except Exception:
+        return None
+    return None
+
+
+def extract_video_thumbnail_bytes(path: Path) -> Optional[bytes]:
+    """Best-effort extract a JPEG cover frame from a local video via ffmpeg."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-ss",
+                "0.5",
+                "-i",
+                str(path),
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout and len(proc.stdout) <= MAX_FEISHU_IMAGE_BYTES:
+            return proc.stdout
+    except Exception:
+        return None
+    return None
 
 
 async def download_remote_bytes(url: str) -> tuple[bytes, str]:

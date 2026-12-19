@@ -152,6 +152,7 @@ def register(ctx: Any) -> None:
         "standalone_sender_fn": _standalone_sender,
         "setup_fn": _interactive_setup,
         "thread_reply_anchor": True,
+        "opus_voice": True,
         "parse_target_ref_fn": _parse_target_ref,
         "validate_target_ref_fn": _validate_target_ref,
         "docs_url": "https://github.com/HateYouLittle/hermes-feishu-card2",
