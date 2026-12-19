@@ -128,6 +128,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "{base} · Thinking ({chars} chars)",
         "zh": "{base} · 思考中（{chars} 字）",
     },
+    "footer_stats_tools": {
+        "en": "Tools #{count}",
+        "zh": "工具 #{count}",
+    },
     "heartbeat_min_markers": {
         "en": " min",
         "zh": "分钟|分鐘",

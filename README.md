@@ -128,6 +128,27 @@ The bot reacts to your inbound message while it is being processed — on by def
 hermes config set plugins.entries.feishu-card2.settings.processing_reactions false
 ```
 
+## Runtime footer (`/footer`)
+
+When the Hermes gateway runtime footer is enabled (`display.runtime_footer` / `/footer on`), this plugin renders it in the card's grey `footer_note` slot instead of appending it as body text:
+
+- **Non-streamed replies**: the footer travels inside the reply (`FooteredReply`) and is rendered as the grey footer note of the last card — never as trailing body text.
+- **Streamed replies**: the gateway sends the footer as a separate trailing message. Once Hermes passes the `_runtime_footer` metadata flag on that send, it is attached to the streaming card's footer note (no extra message). Hermes cores without the flag send the footer as a plain message; card2 then recognizes the footer line by its shape (`glm-5.4 · 23% · 1m11s` — a model name plus 1–5 known segments joined by ` · `, single line, ≤ 120 chars) and captures it into the footer note of the card that just finalized — within 15 s, at most once per card. Any other text is untouched, and a failed capture falls back to a normal send.
+
+No plugin setting is required — with the gateway footer off, behaviour is byte-for-byte unchanged. To disable only the unflagged-footer capture:
+
+```bash
+hermes config set plugins.entries.feishu-card2.settings.footer_capture_unflagged false
+```
+
+### Footer stats (default on)
+
+Independent of the gateway footer, every finished reply card gets a grey one-line stats note in the same `footer_note` slot: elapsed time (`2m43s`) and tool count (`Tools #2`), HFC-style. When the gateway runtime footer is also present the two merge into a single line (`{gateway line} · Tools #N`) — the gateway `latency` field already covers elapsed time, so no second duration is added. Sub-second replies with no tool calls render no stats line at all. Set `footer_stats: false` to opt out:
+
+```bash
+hermes config set plugins.entries.feishu-card2.settings.footer_stats false
+```
+
 ## Security & Behavior Disclosure
 
 - **External network connections**: Establishes a background WebSocket long connection (`lark-oapi`) and persistent HTTPS REST connections (`httpx.AsyncClient`) to `open.feishu.cn` (or `open.larksuite.com`, or a user-configured HTTPS domain) for bot probing, CardKit v1 streaming, IM messaging, interactive callbacks, and inbound/outbound media transfers.
@@ -230,6 +251,8 @@ hermes config set plugins.entries.feishu-card2.settings.thinking_max_chars 0    
 hermes config set plugins.entries.feishu-card2.settings.panel_streaming_mode fixed-window # 流式面板防跳动模式："fixed-window"（默认，定高预览窗）或 "compact"（单行状态条，完成后展开面板）
 hermes config set plugins.entries.feishu-card2.settings.panel_throttle_ms 500       # 流式思考/工具面板或状态条更新最小节流间隔（毫秒，100–5000）
 hermes config set plugins.entries.feishu-card2.settings.thinking_preview_lines 2    # fixed-window 模式下思考预览最大锁死行数（1–6）
+hermes config set plugins.entries.feishu-card2.settings.footer_stats true           # 回复卡片底部灰色一行统计（耗时 · 工具数，默认开启；与 Hermes runtime footer 同行合并展示，false 关闭）
+hermes config set plugins.entries.feishu-card2.settings.footer_capture_unflagged true # 捕获未打标的 runtime footer（旧版 Hermes 核心会把 footer 作为单独消息发送，card2 将其并入刚定稿卡片的灰色页脚，默认开启；false 关闭）
 ```
 
 > 说明：

@@ -17,6 +17,7 @@ from .card_budget import (
     split_markdown_for_cards,
 )
 from .card_builder import (
+    EL_FOOTER_NOTE,
     EL_MD_BODY,
     EL_PANEL_DIVIDER,
     EL_PANEL_NOTICE,
@@ -71,6 +72,9 @@ ERR_CARD_SCHEMA_OR_CONTENT = ERR_CARD_STREAMING_CLOSED  # backward-compatible al
 ERR_SEQUENCE_CONFLICT = 300317
 VIRTUAL_STATUS_MSG_PREFIX = "__feishu_card2_stream_status__:"
 VIRTUAL_PROGRESS_MSG_PREFIX = "__feishu_card2_stream_progress__:"
+# How long after a stream card finalizes an unflagged Hermes runtime footer send
+# (pre-flag cores) may still be captured into that card's ``footer_note`` slot.
+RECENT_FOOTER_WINDOW_S = 15.0
 
 _PRIMARY_ARG_KEYS = (
     "command",
@@ -281,6 +285,18 @@ def _strip_stream_cursor(text: str) -> str:
     return stripped
 
 
+def _format_stats_duration(seconds: float) -> str:
+    """Compact elapsed duration for the footer stats line: ``2m43s`` / ``1h2m3s`` / ``59s``."""
+    total_seconds = max(0, round(seconds))
+    minutes, remaining_seconds = divmod(total_seconds, 60)
+    hours, remaining_minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h{remaining_minutes}m{remaining_seconds}s"
+    if minutes:
+        return f"{minutes}m{remaining_seconds}s"
+    return f"{remaining_seconds}s"
+
+
 def _is_progress_overlay_block(block: str) -> bool:
     lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
     if not lines:
@@ -347,6 +363,7 @@ class CardStreamSession:
         thread_id: Optional[str] = None,
         show_thinking: bool = True,
         show_tool_timeline: bool = True,
+        footer_stats: bool = True,
         throttle_ms: int = DEFAULT_THROTTLE_MS,
         thinking_throttle_ms: int = DEFAULT_THINKING_THROTTLE_MS,
         qps_limit: float = 10.0,
@@ -368,6 +385,7 @@ class CardStreamSession:
         self.thread_id = thread_id
         self.show_thinking = show_thinking
         self.show_tool_timeline = show_tool_timeline
+        self.footer_stats = bool(footer_stats)
         self.throttle_ms = max(0, int(throttle_ms))
         self.thinking_throttle_ms = max(0, int(thinking_throttle_ms))
         self.max_card_bytes = max_card_bytes
@@ -399,6 +417,17 @@ class CardStreamSession:
         self._tool_entries: list[dict[str, str]] = []
         self._active_tools: dict[str, list[int]] = {}
         self._status_notice: str = ""
+        self._footer_note: str = ""
+        # Footer stats (grey one-line turn summary, HFC/HLS style): computed at finalize
+        # from the session's own clock and tool timeline; ``_gateway_footer`` holds the
+        # Hermes runtime footer line whenever one is routed into the slot.
+        self._created_at: float = time.monotonic()
+        self._stats_elapsed: str = ""
+        self._stats_tools: str = ""
+        self._gateway_footer: str = ""
+        # Set when an unflagged runtime footer send has been captured into this card,
+        # so a repeat send inside the capture window falls through to a normal send.
+        self._unflagged_footer_captured: bool = False
 
         self._status_deleted: bool = False
         self._panel_inserted: bool = False
@@ -657,6 +686,81 @@ class CardStreamSession:
             async with self._card_lock:
                 await self._flush_panel_locked()
 
+    def _format_footer_stats(self) -> tuple[str, str]:
+        """Local turn stats for the grey footer line: ``(elapsed, tools)`` segments.
+
+        Mirrors the HFC footer design: elapsed since the session started (``2m43s``)
+        and the tool count (``Tools #2``). Sub-second turns show no elapsed segment —
+        a "0s" line is noise, not information — and the whole footer collapses when
+        there is nothing to show.
+        """
+        elapsed = max(0.0, time.monotonic() - self._created_at)
+        elapsed_text = _format_stats_duration(elapsed) if elapsed >= 1.0 else ""
+        tools = len(self._tool_entries)
+        tools_text = t("footer_stats_tools", self.language, count=tools) if tools else ""
+        return elapsed_text, tools_text
+
+    def _combined_footer_note(self) -> str:
+        """Merge the gateway runtime footer line with the local stats into one grey line.
+
+        The gateway line's ``latency`` field already covers elapsed time, so when a
+        gateway footer is present only its line plus the tools segment survive; without
+        one, the local elapsed and tools segments stand alone. Empty parts never join.
+        """
+        if self._gateway_footer:
+            parts = [self._gateway_footer, self._stats_tools]
+        else:
+            parts = [self._stats_elapsed, self._stats_tools]
+        return " · ".join(part for part in parts if part)
+
+    async def _write_footer_note_locked(self) -> bool:
+        """Insert or patch the grey ``footer_note`` element with the combined text.
+
+        Caller must hold ``self._card_lock``.
+        """
+        combined = self._combined_footer_note()
+        if not combined or not self.card_id:
+            return False
+        if combined == self._footer_note:
+            return True
+        content = f"<font color='grey'>{combined}</font>"
+        if self._footer_note:
+            res = await self._patch_element_safe(EL_FOOTER_NOTE, {"content": content})
+        else:
+            res = await self._post_elements_safe(
+                target_element_id=EL_MD_BODY,
+                elements=[{"tag": "markdown", "element_id": EL_FOOTER_NOTE, "content": content}],
+                insert_type="insert_after",
+            )
+        if not res.ok:
+            logger.warning(
+                "[feishu_card2] CardKit footer_note write failed card=%s code=%s msg=%s",
+                self.card_id,
+                res.code,
+                res.msg,
+            )
+            return False
+        self._footer_note = combined
+        return True
+
+    async def set_footer_note(self, text: str) -> bool:
+        """Attach/replace the grey ``footer_note`` markdown element on the current card.
+
+        Per the CardKit protocol the slot is inserted on demand via ``POST /elements``
+        and updated in place afterwards; the write stays valid after ``streaming_mode``
+        is closed (e.g. attaching the Hermes runtime footer right after adoption).
+        The incoming text is treated as the gateway runtime footer line and merged
+        with the local stats segments when those were computed at finalize.
+        """
+        normalized = (text or "").strip()
+        if not normalized or not self.card_id:
+            return False
+        self._gateway_footer = normalized
+        if self._combined_footer_note() == self._footer_note:
+            return True
+        async with self._card_lock:
+            return await self._write_footer_note_locked()
+
     def _build_card_budget_probe(self, markdown_segment: str) -> dict[str, Any]:
         card = build_streaming_card(
             title=t("stream_reply_cont_title", self.language, part=self._part_index) if self._part_index > 1 else None,
@@ -852,6 +956,7 @@ class CardStreamSession:
         self._sequence = 0
         self._status_deleted = False
         self._panel_inserted = False
+        self._footer_note = ""
         self._last_sent_body = ""
         self._reset_live_panel_state()
         card_dict = build_streaming_card(title=title, lang=self.language)
@@ -1063,6 +1168,16 @@ class CardStreamSession:
             summary = " ".join(seg.split()).strip()[:60] or t("stream_summary_completed", self.language)
             await self._patch_settings_safe(streaming_mode=False, summary=summary)
             await self._finalize_panel_after_close_locked(had_status=had_status)
+            if self.footer_stats:
+                try:
+                    self._stats_elapsed, self._stats_tools = self._format_footer_stats()
+                    await self._write_footer_note_locked()
+                except Exception as exc:  # noqa: BLE001 - footer stats must never break the stream
+                    logger.debug(
+                        "[feishu_card2] footer stats attach skipped (card=%s): %s",
+                        self.card_id,
+                        exc,
+                    )
             self.state = StreamState.CLOSED
             return True
 
@@ -1894,6 +2009,9 @@ class CardStreamManager:
         self._sessions: dict[tuple[str, str], CardStreamSession] = {}
         self._pending_final_cards: dict[tuple[str, str], CardStreamSession] = {}
         self._pending_final_timers: dict[tuple[str, str], asyncio.Task[Any]] = {}
+        # Recently finalized stream cards (unflagged Hermes runtime footer capture):
+        # ``(chat_id, thread_id) -> (session, monotonic finalize time)``.
+        self._recent_final_cards: dict[tuple[str, str], tuple[CardStreamSession, float]] = {}
 
     def _key(self, chat_id: str, thread_id: Optional[str]) -> tuple[str, str]:
         return (chat_id, thread_id or "")
@@ -1904,6 +2022,53 @@ class CardStreamManager:
         touch = getattr(self._registry, "touch_stream", None)
         if callable(touch):
             touch(session)
+
+    def _record_recent_final_card(self, session: CardStreamSession) -> None:
+        """Remember a finalized stream card so a trailing unflagged footer send can find it."""
+        if not getattr(session, "card_id", None):
+            return
+        chat_id = getattr(session, "chat_id", "")
+        thread_id = getattr(session, "thread_id", None)
+        now = time.monotonic()
+        for key, (_sess, ts) in list(self._recent_final_cards.items()):
+            if now - ts > RECENT_FOOTER_WINDOW_S:
+                self._recent_final_cards.pop(key, None)
+        self._recent_final_cards[self._key(chat_id, thread_id)] = (session, now)
+
+    async def capture_unflagged_footer(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        thread_id: str | None = None,
+    ) -> str | None:
+        """Attach an unflagged Hermes runtime footer send to the just-finalized card.
+
+        Pre-flag cores deliver the footer as a plain ``adapter.send()`` right after the
+        reply card finalizes. Returns the captured card's ``message_id`` (``""`` when the
+        card carries none) on success, or ``None`` when no eligible card exists in the
+        window, the card already captured a footer, or the ``footer_note`` write failed —
+        the caller then falls back to a normal send so the footer is never lost.
+        """
+        key = self._key(chat_id, thread_id)
+        entry = self._recent_final_cards.get(key)
+        if entry is None:
+            return None
+        session, finalized_at = entry
+        if time.monotonic() - finalized_at > RECENT_FOOTER_WINDOW_S:
+            self._recent_final_cards.pop(key, None)
+            return None
+        if getattr(session, "_unflagged_footer_captured", False):
+            return None
+        try:
+            ok = await session.set_footer_note(text)
+        except Exception as exc:  # noqa: BLE001 - a failed capture must fall back, not raise
+            logger.warning("[feishu_card2] Unflagged footer capture failed (chat=%s): %s", chat_id, exc)
+            return None
+        if not ok:
+            return None
+        session._unflagged_footer_captured = True
+        return session.card_message_id or ""
 
     def _cancel_pending_final_timer(self, key: tuple[str, str]) -> None:
         task = self._pending_final_timers.pop(key, None)
@@ -1985,6 +2150,7 @@ class CardStreamManager:
                 thread_id=thread_id,
                 show_thinking=settings.show_thinking,
                 show_tool_timeline=settings.show_tool_timeline,
+                footer_stats=settings.footer_stats,
                 throttle_ms=settings.throttle_ms,
                 thinking_throttle_ms=settings.panel_throttle_ms,
                 language=settings.language,
@@ -2060,6 +2226,7 @@ class CardStreamManager:
             if finalize or session.state == StreamState.CLOSED:
                 self._sessions.pop(key, None)
                 self._registry.unregister_stream(session)
+                self._record_recent_final_card(session)
         return ok
 
     async def interrupt_for_chat(
@@ -2115,6 +2282,7 @@ class CardStreamManager:
         content: str,
         *,
         thread_id: Optional[str] = None,
+        footer_note: str | None = None,
     ) -> Optional[str]:
         """Deliver a final ``adapter.send()`` into a parked or approval-suspended Card 1."""
         key = self._key(chat_id, thread_id)
@@ -2143,12 +2311,22 @@ class CardStreamManager:
             logger.warning("[feishu_card2] adopt_final_send failed for card (%s): %s", session.card_id, exc)
             return None
         if ok:
+            if footer_note:
+                try:
+                    await session.set_footer_note(footer_note)
+                except Exception as exc:  # noqa: BLE001 - best-effort attach must never fail the send
+                    logger.warning(
+                        "[feishu_card2] Footer note attach failed for adopted card (%s): %s",
+                        session.card_id,
+                        exc,
+                    )
             logger.info(
                 "[feishu_card2] Adopted final send into card (%s) (chat=%s, thread=%s)",
                 session.card_id,
                 chat_id,
                 thread_id or "",
             )
+            self._record_recent_final_card(session)
             return session.card_message_id or "__adopted__"
         return None
 
@@ -2178,6 +2356,23 @@ class CardStreamManager:
         if await session.set_status_notice(text):
             return f"{VIRTUAL_STATUS_MSG_PREFIX}{session.chat_id}|{session.thread_id or ''}"
         return None
+
+    async def set_footer_note(self, chat_id: str, text: str, *, thread_id: str | None = None) -> bool:
+        """Attach the Hermes runtime footer to the active stream card's ``footer_note`` slot."""
+        session = self._find_active_session(chat_id, thread_id)
+        if session is None:
+            return False
+        self._touch_registry_session(session)
+        try:
+            return await session.set_footer_note(text)
+        except Exception as exc:  # noqa: BLE001 - best-effort attach must never fail the send
+            logger.warning(
+                "[feishu_card2] Footer note attach failed (chat=%s, thread=%s): %s",
+                chat_id,
+                thread_id or "",
+                exc,
+            )
+            return False
 
     async def update_status_notice_by_virtual_id(self, virtual_id: str, text: str) -> bool:
         if not virtual_id.startswith(VIRTUAL_STATUS_MSG_PREFIX):
