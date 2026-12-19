@@ -25,13 +25,14 @@ This plugin uses only the public Hermes plugin APIs (`register_platform`, public
 
 ## Why `feishu-card2` vs. the bundled `feishu-platform`
 
-- **CardKit v1 native typewriter streaming**: Uses `POST /open-apis/cardkit/v1/cards`, `PUT .../content`, and `PATCH .../settings` over a persistent keep-alive `httpx.AsyncClient` to stream Markdown segments smoothly and write a non-empty `config.summary.content` on close.
-- **On-demand collapsible thinking & tool timeline**: Creates the collapsible thinking/tool panel dynamically only when reasoning deltas (`on_stream_delta`, accepting `kind="reasoning"` and `delta_type="reasoning"`) or tool calls (`pre_tool_call` / `post_tool_call`) actually occur, isolated per turn via `gateway.session_context.get_session_env` and `surface`. Separates thinking & tools with `<hr>`, uses silent `PATCH` element updates on non-prefix rewrites to eliminate typewriter replay jitter, supports configurable truncation/rolling counts, merges thinking-only turns into one card, preserves single-card continuity across command approvals, and auto-collapses the panel cleanly once streaming finishes.
+- **CardKit v1 native typewriter streaming + 1-click Stop**: Uses `POST /open-apis/cardkit/v1/cards`, `PUT .../content`, and `PATCH .../settings` over a persistent keep-alive `httpx.AsyncClient` to stream Markdown segments smoothly, embeds a compact `⏹ Stop` button during generation (automatically removed on finish, opt-out via `show_stop_button: false`), and writes a non-empty `config.summary.content` on close.
+- **On-demand collapsible thinking, tool & subagent timeline**: Creates the collapsible panel dynamically when reasoning deltas (`on_stream_delta`), tool calls (`on_tool_start` / `post_tool_call`), subagent tasks (`subagent_start` / `subagent_stop`), compaction (`post_compaction`), or approval wait hooks fire, isolated per turn via `gateway.session_context.get_session_env` and `surface`. Separates thinking & tools with `<hr>`, uses height-locked `fixed-window` / `compact` live updates to eliminate jitter, merges thinking-only turns into one card, preserves single-card continuity across command approvals, and auto-collapses once streaming finishes.
 - **Card JSON 2.0 budget guard & Markdown-aware rollover**:
   - Enforces `config.width_mode: "fill"` (prevents `230099` caused by legacy `wide_screen_mode`).
-  - Converts table #6+ to aligned code blocks to respect Feishu's 5-table card limit (`11310`).
+  - Converts table #6+ to CJK-aligned code blocks to respect Feishu's 5-table card limit (`11310`).
   - Splits cards cleanly at Markdown boundaries (closing/reopening code fences) before exceeding 28 KB or 180 elements, with fallback to static Card 2.0 or plain text.
-- **Rich interactive card callbacks (`card.action.trigger`)**: Synchronous (<3 s) card updates for approval prompts, Clarify single/multi-select and free-text forms, paginated model pickers, and custom button/form forwarding with `gateway.approval_actor` authorization checks.
+- **Full interactive Card 2.0 callbacks (`card.action.trigger`)**: Synchronous (<3 s) card updates for command approvals, sensitive slash-command confirmations (`/reload mcp`), author-only 2FA/OTP vault code forms (value hidden & never logged), gateway `/update` Yes/No prompts, Clarify single/multi-select and free-text forms, paginated multi-row model pickers, and custom button/form forwarding with `gateway.approval_actor` authorization checks.
+- **Rich inbound & native outbound media**: Supports quote-reply context extraction, `merge_forward` expansion with attachments, standalone Card 2.0 backfill, native Opus voice bubbles (auto-transcoded via `ffmpeg` when available), native MP4 video bubbles with cover frames, and pre-upload Feishu size guards (10 MB image / 30 MB file).
 
 ## Quick Install & Setup
 
@@ -67,6 +68,7 @@ hermes gateway setup
 | Setting | Default | Description |
 | --- | --- | --- |
 | `streaming_enabled` | `true` | Enable CardKit v1 typewriter streaming (when `false`, sends static Card 2.0 cards) |
+| `show_stop_button` | `true` | Embed a compact `⏹ Stop` button on active streaming cards (automatically removed on finish) |
 | `show_thinking` | `true` | Show collapsible reasoning panel when reasoning deltas arrive |
 | `show_tool_timeline` | `true` | Show tool execution progress inside the collapsible panel |
 | `throttle_ms` | `200` | Minimum interval in ms between streaming body flushes (`50`–`2000`) |
@@ -172,18 +174,20 @@ hermes config set plugins.entries.feishu-card2.settings.footer_stats false
 
 ## 核心特性
 
-- **CardKit v1 原生流式打字机卡片**：基于 `POST /open-apis/cardkit/v1/cards` + `PUT .../content` + `PATCH .../settings`，按节流窗口刷新全量分段正文，自动删除占位节点，关闭流式时保证写入 `summary.content`（防 `99992402`）。
-- **按需思考与工具折叠面板**：默认不渲染空 `thinking_panel`，仅当实际收到 `on_stream_delta(kind="reasoning")` 或 `pre_tool_call` / `post_tool_call` 时动态 `POST .../elements` 插入折叠面板，并通过 `gateway.session_context.get_session_env` + `surface` 严格隔离跨平台串台。思考与工具区块自动以 `<hr>` 分割；非前缀改写走静默 `PATCH` 避免卡片重绘跳动；支持可配置长度/条数与 12 KB 组合字节预算保护；纯思考短回复合并单卡、命令审批前后不断卡，关流后自动收起折叠面板。
+- **CardKit v1 原生流式打字机卡片 + 一键停止**：基于 `POST /open-apis/cardkit/v1/cards` + `PUT .../content` + `PATCH .../settings`，流式期间在底部内嵌轻量 `⏹ 停止生成` 按钮（定稿自动移除，可配 `show_stop_button: false` 关闭），关闭流式时保证写入 `summary.content`（防 `99992402`）。
+- **按需思考、工具与子 Agent 折叠面板**：仅当实际收到 `on_stream_delta(kind="reasoning")`、`on_tool_start` / `post_tool_call`、`subagent_start` / `subagent_stop`、`post_compaction` 或审批等待 Hook 时动态展示进度，并通过 `gateway.session_context.get_session_env` + `surface` 严格隔离跨平台串台。支持定高 `fixed-window` / 单行 `compact` 双模式防抖、纯思考合并单卡、命令审批不断卡与定稿自动折叠。
 - **Card JSON 2.0 预算保护与自动拆卡**：
   - 统一使用 `config.width_mode: "fill"`（杜绝 `wide_screen_mode` 引发 `230099`）。
-  - 表格数超过 5 张自动降级第 6 张及以后为对齐代码块（防 `11310`）。
+  - 表格数超过 5 张自动降级第 6 张及以后为支持中文显示宽度对齐的代码块（防 `11310`）。
   - 单卡超 **28 KB** 或 **180 元素** 时按 Markdown 边界拆卡（自动闭合/重开代码块 fence 并更新 `segment_start_offset`），不可恢复时三级降级到静态 Card 2.0 或纯文本。
-- **完整交互卡片（3 秒内同步替换）**：
+- **全套交互卡片（3 秒内同步替换）**：
   - 高危命令审批（`允许一次` / `本会话允许` / `始终允许` / `拒绝`）。
-  - Clarify 单选、自定义文本追问与多选表单（顶层 `form`）。
-  - 分页模型选择器与通用选项选择器。
-  - 自定义 Card 2.0 按钮与 `form_value` 表单转发（去前导 `/` 防命令注入，合法使用 `open_message_id` 锚点）。
-- **多模态与 Cron 独立投递**：支持入站图片/富文本/文件/语音下载缓存、SSRF 安全外链图片拉取（`platform_http_client`）、以及 `standalone_send` Cron Card 2.0 卡片投递。
+  - 敏感斜杠命令确认（如 `/reload mcp`：`允许一次` / `始终允许` / `取消`）。
+  - 浏览器 2FA/OTP 验证码安全输入表单（仅发起本人可填，密码掩码提交，绝不回显或写日志）。
+  - 网关 `/update` 是/否交互确认卡片。
+  - Clarify 单选、自定义文本追问与多选表单（顶层 `form`），以及支持多行 Provider 的分页模型/选项选择器。
+  - 自定义 Card 2.0 按钮与 `form_value` 表单转发（去前导 `/` 防命令注入，保留话题锚点）。
+- **多模态与 Cron 独立投递**：支持引用回复上下文自动提取、`merge_forward` 展开与独立 Card 2.0 回填、自动 Opus 转码原生语音气泡与带封面 MP4 原生视频消息、发件前大小防呆（图片 10 MB / 文件 30 MB）、以及 `standalone_send` Cron Card 2.0 卡片投递。
 
 ---
 
@@ -240,6 +244,7 @@ hermes gateway setup
 
 ```bash
 hermes config set plugins.entries.feishu-card2.settings.streaming_enabled true
+hermes config set plugins.entries.feishu-card2.settings.show_stop_button true       # 流式生成卡片底部显示「⏹ 停止生成」按钮（默认开启，定稿自动移除，false 关闭）
 hermes config set plugins.entries.feishu-card2.settings.show_thinking true
 hermes config set plugins.entries.feishu-card2.settings.show_tool_timeline true
 hermes config set plugins.entries.feishu-card2.settings.throttle_ms 200
