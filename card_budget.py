@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import unicodedata
 from typing import Any, Callable, Optional
 
 from .config import MAX_CARD_BYTES, MAX_CARD_ELEMENTS, MAX_CARD_TABLES
@@ -66,6 +67,21 @@ def sanitize_code_fences(markdown_text: str) -> str:
     return "\n".join(out)
 
 
+def _display_width(text: str) -> int:
+    """Compute monospace display width accounting for East Asian wide/fullwidth characters."""
+    width = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1
+    return width
+
+
+def _pad_display_width(text: str, target_width: int) -> str:
+    pad = max(0, target_width - _display_width(text))
+    return f"{text}{' ' * pad}"
+
+
 def _format_table_as_code_block(table_lines: list[str]) -> list[str]:
     """Convert raw Markdown pipe-table lines into an aligned ``text`` fenced code block."""
     rows: list[list[str]] = []
@@ -87,12 +103,12 @@ def _format_table_as_code_block(table_lines: list[str]) -> list[str]:
     widths = [0] * col_count
     for row in rows:
         for col_idx, cell in enumerate(row):
-            widths[col_idx] = max(widths[col_idx], len(cell))
+            widths[col_idx] = max(widths[col_idx], _display_width(cell))
 
     formatted: list[str] = ["```text"]
     for r_idx, row in enumerate(rows):
         padded = [
-            (row[c] if c < len(row) else "").ljust(widths[c])
+            _pad_display_width(row[c] if c < len(row) else "", widths[c])
             for c in range(col_count)
         ]
         formatted.append(" | ".join(padded).rstrip())

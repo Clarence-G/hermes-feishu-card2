@@ -291,11 +291,19 @@ def validate_config(config: Any) -> bool:
     return resolve_credentials(config).is_configured
 
 
-def apply_yaml_config(cfg: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Bridge ``gateway.platforms.feishu_card2`` YAML block into profile env and extra."""
-    if not isinstance(cfg, dict):
+def apply_yaml_config(
+    yaml_cfg: dict[str, Any],
+    platform_cfg: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Bridge ``gateway.platforms.feishu_card2`` YAML block into profile env and extra.
+
+    Accepts Hermes' two-argument ``(yaml_cfg, platform_cfg)`` contract while remaining
+    compatible with single-argument callers passing the platform section directly.
+    """
+    target = platform_cfg if platform_cfg is not None else yaml_cfg
+    if not isinstance(target, dict):
         return None
-    return apply_yaml_bridge(cfg, YAML_BRIDGE_SPEC)
+    return apply_yaml_bridge(target, YAML_BRIDGE_SPEC)
 
 
 def env_enablement() -> dict[str, Any]:

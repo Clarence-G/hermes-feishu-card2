@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import re
@@ -79,6 +80,50 @@ logger = logging.getLogger(__name__)
 _FEISHU_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,128}$")
 _VALID_REPLY_MSG_RE = re.compile(r"^om_[a-zA-Z0-9_]+$")
 _MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+\s*")
+_QUOTED_TEXT_MAX_CHARS = 2000
+_SEND_RESULT_FIELDS = {f.name for f in dataclasses.fields(SendResult)} if dataclasses.is_dataclass(SendResult) else set()
+
+
+def _make_send_result(**kwargs: Any) -> SendResult:
+    """Construct ``SendResult`` filtering optional fields unsupported by older Hermes cores."""
+    if _SEND_RESULT_FIELDS:
+        filtered = {k: v for k, v in kwargs.items() if k in _SEND_RESULT_FIELDS}
+    else:
+        filtered = kwargs
+    return SendResult(**filtered)
+
+
+def _classify_feishu_send_error(
+    code: int = 0,
+    msg: str = "",
+    *,
+    exc: Optional[BaseException] = None,
+) -> tuple[str, bool]:
+    """Map Feishu OpenAPI errors or transport exceptions to ``(error_kind, retryable)``."""
+    lowered = f"{msg or ''} {exc or ''}".lower()
+    if exc is not None:
+        if isinstance(exc, (TimeoutError, ConnectionError, OSError)) or any(
+            tok in lowered for tok in ("timeout", "timed out", "connection", "reset", "temporarily", "502", "503", "504")
+        ):
+            return "transient", True
+        return "unknown", False
+    if code in {99991400, 429} or "rate limit" in lowered or "frequency" in lowered:
+        return "rate_limited", True
+    if code in {200860, 230025} or "too large" in lowered or "too long" in lowered:
+        return "too_long", False
+    if code in {99991672, 230002, 230013, 230027, 403} or any(
+        tok in lowered for tok in ("permission", "forbidden", "not in chat", "no access")
+    ):
+        return "forbidden", False
+    if code in {230001, 230011, 230006, 404} or any(
+        tok in lowered for tok in ("not found", "message_id_invalid", "chat not found")
+    ):
+        return "not_found", False
+    if code in {230099, 11310, 230004, 99992402, 300309}:
+        return "bad_format", False
+    if code == -1 or code >= 500 or any(tok in lowered for tok in ("timeout", "server error", "internal error")):
+        return "transient", True
+    return "unknown", False
 
 # Processing-status reactions (on by default; opt out via ``processing_reactions: false``). Feishu reactions render
 # as prominent badges, so only the start (Typing) and failure (CrossMark) are marked; the
@@ -100,6 +145,54 @@ def _resolve_platform_enum() -> Platform:
     # Unit tests may instantiate the adapter without calling register(ctx).
     # Platform.FEISHU was removed in Hermes v0.23.6+ when Feishu moved to a plugin.
     return getattr(Platform, "FEISHU", Platform.LOCAL)
+
+
+def _resolve_inbound_thread_id(message: Any, *, is_group: bool) -> Optional[str]:
+    """Distinguish true Feishu topic/thread replies from plain quote-replies.
+
+    Real Feishu ``EventMessage`` payloads include ``thread_id`` (``omt_...``) ONLY when
+    the message belongs to an actual thread/topic. Plain quote-replies in DMs or normal
+    groups set ``parent_id`` (and often ``root_id == parent_id``) with an empty
+    ``thread_id`` — treating those as threads splits the user's conversation into a new
+    session and forces ``reply_in_thread=True`` on outbound replies.
+    """
+    native_thread_id = str(getattr(message, "thread_id", "") or "").strip() or None
+    root_id = str(getattr(message, "root_id", "") or "").strip() or None
+    parent_id = str(getattr(message, "parent_id", "") or "").strip() or None
+    has_thread_attr = hasattr(message, "thread_id")
+
+    if native_thread_id:
+        return root_id or native_thread_id
+    if has_thread_attr:
+        return None
+    if not is_group and parent_id:
+        return None
+    if root_id and (not parent_id or root_id != parent_id):
+        return root_id
+    return None
+
+
+def _normalize_rest_mentions(raw_mentions: Any) -> list[Any]:
+    """Convert REST ``im/v1/messages`` mention dicts into objects compatible with ``_extract_inbound_text``."""
+    out: list[Any] = []
+    for item in raw_mentions or ():
+        if isinstance(item, dict):
+            raw_id = item.get("id")
+            open_id = str(raw_id.get("open_id") or "") if isinstance(raw_id, dict) else str(raw_id or "")
+            out.append(
+                type(
+                    "_RestMention",
+                    (),
+                    {
+                        "key": str(item.get("key") or ""),
+                        "name": str(item.get("name") or ""),
+                        "id": type("_RestMentionId", (), {"open_id": open_id})(),
+                    },
+                )()
+            )
+        else:
+            out.append(item)
+    return out
 
 
 def _is_valid_message_id(message_id: Optional[str]) -> bool:
@@ -266,6 +359,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
     """Feishu / Lark gateway adapter built for Card JSON 2.0 and CardKit v1."""
 
     SUPPORTS_NATIVE_STREAMING = True
+    supports_code_blocks = True
+    splits_long_messages = True
 
     def __init__(
         self,
@@ -411,6 +506,12 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     self._on_ws_message,
                     self._on_card_action,
                 )
+            wire_handlers = getattr(self, "_wire_plugin_handlers", None)
+            if callable(wire_handlers):
+                try:
+                    wire_handlers()
+                except Exception as wire_exc:
+                    logger.debug("[feishu_card2] _wire_plugin_handlers skipped: %s", wire_exc)
             # Use the base helper so the runtime status (keyed by
             # ``<profile>:feishu_card2`` under multiplexing) is published too.
             self._mark_connected()
@@ -490,6 +591,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         finalize: bool = False,
         chat_id: Optional[str] = None,
         reply_to: Optional[str] = None,
+        turn_id: Optional[str] = None,
         **kwargs: Any,
     ) -> bool:
         return await self._stream_manager.handle_stream_frame(
@@ -497,6 +599,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             finalize=finalize,
             chat_id=chat_id,
             reply_to=reply_to,
+            turn_id=turn_id,
         )
 
     async def interrupt_session_activity(
@@ -631,7 +734,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             )
 
         chunks = split_markdown_for_cards(content or "")
-        last_msg_id = ""
+        sent_msg_ids: list[str] = []
         last_raw: Any = None
         lang = self.behavior_settings.language
         for idx, chunk in enumerate(chunks):
@@ -659,10 +762,18 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             )
             if not res.success:
                 return res
-            last_msg_id = res.message_id or last_msg_id
+            if res.message_id:
+                sent_msg_ids.append(res.message_id)
             last_raw = res.raw_response
 
-        return SendResult(success=True, message_id=last_msg_id, raw_response=last_raw)
+        last_msg_id = sent_msg_ids[-1] if sent_msg_ids else ""
+        cont_ids = tuple(sent_msg_ids[:-1]) if len(sent_msg_ids) > 1 else ()
+        return _make_send_result(
+            success=True,
+            message_id=last_msg_id,
+            raw_response=last_raw,
+            continuation_message_ids=cont_ids,
+        )
 
     async def edit_message(
         self,
@@ -842,9 +953,16 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 )
         except Exception as exc:
             logger.warning("[feishu_card2] Outbound message send error (chat=%s): %s", chat_id, exc)
-            return SendResult(success=False, error=str(exc))
+            err_kind, retryable = _classify_feishu_send_error(exc=exc)
+            return _make_send_result(success=False, error=str(exc), error_kind=err_kind, retryable=retryable)
         if not res.ok:
-            return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
+            err_kind, retryable = _classify_feishu_send_error(res.code, res.msg)
+            return _make_send_result(
+                success=False,
+                error=f"Feishu error {res.code}: {res.msg}",
+                error_kind=err_kind,
+                retryable=retryable,
+            )
         return SendResult(
             success=True,
             message_id=str(res.data.get("message_id") or ""),
@@ -868,19 +986,25 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             else (thread_id.strip() if _is_valid_message_id(thread_id) else None)
         )
         if anchor is not None:
-            return await self.transport.reply_message(
+            res = await self.transport.reply_message(
                 anchor,
                 msg_type,
                 content,
                 reply_in_thread=bool(reply_in_thread or _is_valid_message_id(thread_id)),
             )
-        receive_id_type = "open_id" if chat_id.startswith("ou_") else "chat_id"
-        return await self.transport.send_message(
-            chat_id,
-            msg_type,
-            content,
-            receive_id_type=receive_id_type,
-        )
+        else:
+            receive_id_type = "open_id" if chat_id.startswith("ou_") else "chat_id"
+            res = await self.transport.send_message(
+                chat_id,
+                msg_type,
+                content,
+                receive_id_type=receive_id_type,
+            )
+        if res.ok and thread_id:
+            out_msg_id = str(res.data.get("message_id") or "").strip()
+            if out_msg_id:
+                self.remember_message_thread(out_msg_id, thread_id)
+        return res
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         if not chat_id:
@@ -979,9 +1103,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         is_group = raw_chat_type == "group"
         chat_type = "group" if is_group else "dm"
 
-        root_id = str(getattr(message, "root_id", "") or "").strip() or None
         parent_id = str(getattr(message, "parent_id", "") or "").strip() or None
-        thread_id = root_id or parent_id
+        thread_id = _resolve_inbound_thread_id(message, is_group=is_group)
+        reply_to_message_id = parent_id if _is_valid_message_id(parent_id) else None
 
         mentions = getattr(message, "mentions", None) or []
         settings = self.behavior_settings
@@ -1058,24 +1182,97 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, chat_type)
             self.remember_message_thread(message_id, thread_id)
 
-        source = SessionSource(
-            platform=self.platform,
+        reply_to_text: Optional[str] = None
+        reply_to_author_id: Optional[str] = None
+        reply_to_is_own_message = False
+        if reply_to_message_id and fetch_allowed and self.transport is not None:
+            reply_to_text, reply_to_author_id, reply_to_is_own_message = await self._fetch_quoted_message_context(
+                reply_to_message_id
+            )
+
+        source = self.build_source(
             chat_id=chat_id,
             chat_type=chat_type,
             user_id=sender_open_id or None,
             thread_id=thread_id,
+            message_id=message_id or None,
         )
         evt = MessageEvent(
             text=text,
             source=source,
+            user_id=sender_open_id or None,
             message_id=message_id or None,
             message_type=msg_kind,
             raw_message=data,
             media_urls=media_urls,
             media_types=media_types,
             media_filenames=media_filenames,
+            reply_to_message_id=reply_to_message_id,
+            reply_to_text=reply_to_text,
+            reply_to_author_id=reply_to_author_id,
+            reply_to_is_own_message=reply_to_is_own_message,
         )
         await self.handle_message(evt)
+
+    async def _fetch_quoted_message_context(
+        self,
+        parent_id: str,
+    ) -> tuple[Optional[str], Optional[str], bool]:
+        """Fetch quoted parent message text and author metadata for authorized inbound replies."""
+        if not parent_id or self.transport is None:
+            return None, None, False
+        try:
+            res = await self.transport.get_message(parent_id)
+        except Exception as exc:
+            logger.debug("[feishu_card2] Quoted message fetch failed (%s): %s", parent_id, exc)
+            return None, None, False
+        if not getattr(res, "ok", False) or not isinstance(getattr(res, "data", None), dict):
+            return None, None, False
+
+        items = res.data.get("items")
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            item = items[0]
+        elif isinstance(res.data.get("body"), dict) or "msg_type" in res.data:
+            item = res.data
+        else:
+            return None, None, False
+
+        sender = item.get("sender") if isinstance(item.get("sender"), dict) else {}
+        sender_type = str(sender.get("sender_type") or "").lower()
+        raw_sid = sender.get("id")
+        if isinstance(raw_sid, dict):
+            author_id = str(raw_sid.get("open_id") or raw_sid.get("user_id") or "").strip() or None
+        else:
+            author_id = str(raw_sid or "").strip() or None
+        if not author_id and isinstance(sender.get("sender_id"), dict):
+            author_id = str(sender["sender_id"].get("open_id") or "").strip() or None
+        is_own = bool(
+            sender_type == "app"
+            or (self._bot_open_id and author_id and author_id == self._bot_open_id)
+        )
+
+        if item.get("deleted"):
+            return "[recalled message]", author_id, is_own
+
+        q_type = str(item.get("msg_type") or item.get("message_type") or "text").lower()
+        body = item.get("body")
+        if isinstance(body, dict):
+            raw_q_content = body.get("content")
+        else:
+            raw_q_content = item.get("content")
+        if isinstance(raw_q_content, dict):
+            q_content = json.dumps(raw_q_content, ensure_ascii=False)
+        else:
+            q_content = str(raw_q_content or "")
+
+        q_mentions = _normalize_rest_mentions(item.get("mentions"))
+        q_text, _kind, _imgs = self._extract_inbound_text(q_type, q_content, q_mentions)
+        q_text = (q_text or "").strip()
+        if not q_text:
+            return None, author_id, is_own
+        if len(q_text) > _QUOTED_TEXT_MAX_CHARS:
+            q_text = q_text[: _QUOTED_TEXT_MAX_CHARS - 1].rstrip() + "…"
+        return q_text, author_id, is_own
 
     async def _collect_inbound_media(
         self,

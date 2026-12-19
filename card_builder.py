@@ -759,39 +759,46 @@ def build_model_picker_card(
     ]
 
     if len(provider_objs) > 1:
-        p_cols: list[dict[str, Any]] = []
-        for idx, p in enumerate(provider_objs[:6]):
-            slug = str(_provider_attr(p, "slug", "") or _provider_attr(p, "id", "") or _provider_attr(p, "name", ""))
-            label = str(_provider_attr(p, "label", "") or _provider_attr(p, "name", "") or slug)
-            p_cols.append(
+        max_providers = 30
+        per_row = 5
+        visible_providers = provider_objs[:max_providers]
+        for row_idx in range(0, len(visible_providers), per_row):
+            chunk = visible_providers[row_idx : row_idx + per_row]
+            p_cols: list[dict[str, Any]] = []
+            for offset, p in enumerate(chunk):
+                idx = row_idx + offset
+                slug = str(_provider_attr(p, "slug", "") or _provider_attr(p, "id", "") or _provider_attr(p, "name", ""))
+                label = str(_provider_attr(p, "label", "") or _provider_attr(p, "name", "") or slug)
+                p_cols.append(
+                    {
+                        "tag": "column",
+                        "width": "auto",
+                        "elements": [
+                            {
+                                "tag": "button",
+                                "element_id": validate_element_id(f"mp_prov_{idx}"),
+                                "text": {"tag": "plain_text", "content": label[:24]},
+                                "type": "primary" if slug == active_provider else "default",
+                                "value": {
+                                    "hermes_route": "picker",
+                                    "picker_id": picker_id,
+                                    "action_kind": "provider",
+                                    "provider": slug,
+                                    "page": 0,
+                                },
+                            }
+                        ],
+                    }
+                )
+            row_el_id = "mp_prov_row" if row_idx == 0 else f"mp_prov_row_{row_idx // per_row}"
+            elements.append(
                 {
-                    "tag": "column",
-                    "width": "auto",
-                    "elements": [
-                        {
-                            "tag": "button",
-                            "element_id": validate_element_id(f"mp_prov_{idx}"),
-                            "text": {"tag": "plain_text", "content": label[:24]},
-                            "type": "primary" if slug == active_provider else "default",
-                            "value": {
-                                "hermes_route": "picker",
-                                "picker_id": picker_id,
-                                "action_kind": "provider",
-                                "provider": slug,
-                                "page": 0,
-                            },
-                        }
-                    ],
+                    "tag": "column_set",
+                    "element_id": validate_element_id(row_el_id),
+                    "horizontal_spacing": "6px",
+                    "columns": p_cols,
                 }
             )
-        elements.append(
-            {
-                "tag": "column_set",
-                "element_id": validate_element_id("mp_prov_row"),
-                "horizontal_spacing": "6px",
-                "columns": p_cols,
-            }
-        )
 
     for idx, m in enumerate(page_models):
         m_id = str(_provider_attr(m, "id", "") or _provider_attr(m, "model", "") or m)

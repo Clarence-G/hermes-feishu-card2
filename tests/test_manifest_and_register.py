@@ -112,7 +112,7 @@ class TestManifestAndRegister(unittest.TestCase):
         self.assertEqual(len(registered_hooks), 6)
         self.assertEqual(
             [h[0] for h in registered_hooks],
-            ["pre_llm_call", "pre_tool_call", "post_tool_call", "on_stream_start", "on_stream_delta", "on_stream_end"],
+            ["pre_llm_call", "on_tool_start", "post_tool_call", "on_stream_start", "on_stream_delta", "on_stream_end"],
         )
 
 

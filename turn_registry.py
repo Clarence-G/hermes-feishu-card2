@@ -52,6 +52,7 @@ class TurnContextRegistry:
         self._by_reply_to: dict[tuple[str, str], Any] = _state.setdefault("by_reply_to", {})
         self._by_session_id: dict[str, Any] = _state.setdefault("by_session_id", {})
         self._by_session_key: dict[str, Any] = _state.setdefault("by_session_key", {})
+        self._by_turn_id: dict[str, Any] = _state.setdefault("by_turn_id", {})
         self._created_at: dict[int, float] = _state.setdefault("created_at", {})
 
     def register_stream(
@@ -62,8 +63,9 @@ class TurnContextRegistry:
         thread_id: Optional[str] = None,
         reply_to: Optional[str] = None,
         session_key: Optional[str] = None,
+        turn_id: Optional[str] = None,
     ) -> None:
-        """Index an active CardStreamSession by route/reply/session keys."""
+        """Index an active CardStreamSession by route/reply/session/turn keys."""
         with self._lock:
             self._evict_expired_locked()
             sid = id(session)
@@ -74,6 +76,8 @@ class TurnContextRegistry:
                     self._by_reply_to[(chat_id, reply_to.strip())] = session
             if session_key:
                 self._by_session_key[session_key] = session
+            if turn_id:
+                self._by_turn_id[str(turn_id).strip()] = session
 
             # Also bind immediately if currently inside a matching Hermes session context.
             env_platform = _normalize_platform_value(get_session_env("HERMES_SESSION_PLATFORM", ""))
@@ -97,6 +101,7 @@ class TurnContextRegistry:
                 or any(v is session for v in self._by_reply_to.values())
                 or any(v is session for v in self._by_session_id.values())
                 or any(v is session for v in self._by_session_key.values())
+                or any(v is session for v in self._by_turn_id.values())
             )
             if indexed:
                 self._created_at[sid] = time.monotonic()
@@ -120,6 +125,8 @@ class TurnContextRegistry:
                 self._by_session_id.pop(key, None)
             for key in [k for k, v in self._by_session_key.items() if v is session]:
                 self._by_session_key.pop(key, None)
+            for key in [k for k, v in self._by_turn_id.items() if v is session]:
+                self._by_turn_id.pop(key, None)
 
     def get_by_route(self, chat_id: str, thread_id: Optional[str] = None) -> Optional[Any]:
         with self._lock:
@@ -150,6 +157,7 @@ class TurnContextRegistry:
             or get_session_env("HERMES_SESSION_ID", "")
             or ""
         ).strip()
+        turn_id = str(kwargs.get("turn_id") or "").strip()
         task_id = str(kwargs.get("task_id") or "").strip()
         session_key = str(get_session_env("HERMES_SESSION_KEY", "") or "").strip()
         chat_id = str(get_session_env("HERMES_SESSION_CHAT_ID", "") or "").strip()
@@ -158,6 +166,12 @@ class TurnContextRegistry:
 
         with self._lock:
             self._evict_expired_locked()
+            if turn_id and turn_id in self._by_turn_id:
+                matched = self._by_turn_id[turn_id]
+                if session_id:
+                    self._by_session_id[session_id] = matched
+                self._created_at[id(matched)] = time.monotonic()
+                return matched
             if session_id and session_id in self._by_session_id:
                 matched = self._by_session_id[session_id]
                 self._created_at[id(matched)] = time.monotonic()
@@ -210,7 +224,7 @@ class TurnContextRegistry:
                 _schedule_on_session_loop(session, session.append_thinking_delta(delta))
             return None
 
-        if hook_name == "pre_tool_call":
+        if hook_name in {"on_tool_start", "pre_tool_call"}:
             tool_name = str(kwargs.get("tool_name") or "tool")
             args = kwargs.get("args")
             _schedule_on_session_loop(session, session.record_tool_start(tool_name, args))
@@ -219,7 +233,12 @@ class TurnContextRegistry:
         if hook_name == "post_tool_call":
             tool_name = str(kwargs.get("tool_name") or "tool")
             result = kwargs.get("result")
-            error = kwargs.get("error")
+            status = str(kwargs.get("status") or "").strip().lower()
+            error = (
+                kwargs.get("error")
+                or kwargs.get("error_message")
+                or (status if status in {"error", "failed", "failure"} else None)
+            )
             _schedule_on_session_loop(session, session.record_tool_end(tool_name, result=result, error=error))
             return None
 
@@ -248,6 +267,8 @@ class TurnContextRegistry:
             self._by_session_id.pop(key, None)
         for key in [k for k, v in self._by_session_key.items() if id(v) in expired_set]:
             self._by_session_key.pop(key, None)
+        for key in [k for k, v in self._by_turn_id.items() if id(v) in expired_set]:
+            self._by_turn_id.pop(key, None)
 
 
 def _schedule_on_session_loop(session: Any, coro: Any) -> None:

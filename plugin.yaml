@@ -11,7 +11,7 @@ tags: [gateway, feishu, lark, card2]
 
 provides_hooks:
   - pre_llm_call
-  - pre_tool_call
+  - on_tool_start
   - post_tool_call
   - on_stream_start
   - on_stream_delta

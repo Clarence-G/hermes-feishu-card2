@@ -8,6 +8,7 @@ is actually invoked.
 from __future__ import annotations
 
 import dataclasses
+import re
 import sys
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -46,12 +47,42 @@ def _get_config_getter_slot() -> dict[tuple[str, str], Optional[Callable[[str, A
 
 _HOOK_NAMES = (
     "pre_llm_call",
-    "pre_tool_call",
+    "on_tool_start",
     "post_tool_call",
     "on_stream_start",
     "on_stream_delta",
     "on_stream_end",
 )
+
+_TARGET_CHAT_RE = re.compile(r"^(?:oc|ou)_[a-zA-Z0-9_-]{4,120}$")
+_TARGET_THREAD_RE = re.compile(r"^(?:om|omt)_[a-zA-Z0-9_-]{4,120}$")
+
+
+def _parse_target_ref(ref: str) -> Optional[tuple[str, Optional[str]]]:
+    """Parse native Feishu target syntax: ``oc_xxx``, ``ou_xxx``, or ``oc_xxx:om_yyy``."""
+    raw = str(ref or "").strip()
+    if not raw:
+        return None
+    if ":" in raw:
+        chat_part, _, thread_part = raw.partition(":")
+        chat_part = chat_part.strip()
+        thread_part = thread_part.strip()
+        if _TARGET_CHAT_RE.match(chat_part) and _TARGET_THREAD_RE.match(thread_part):
+            return (chat_part, thread_part)
+        return None
+    if _TARGET_CHAT_RE.match(raw):
+        return (raw, None)
+    return None
+
+
+def _validate_target_ref(ref: str) -> bool | str:
+    """Validate resolved Feishu chat/user ID targets."""
+    raw = str(ref or "").strip()
+    if _TARGET_CHAT_RE.match(raw):
+        return True
+    if _parse_target_ref(raw) is not None:
+        return True
+    return f"Invalid Feishu target {ref!r}; expected chat_id (oc_...) or user open_id (ou_...)"
 
 
 def get_plugin_config(key: str, default: Any = None) -> Any:
@@ -120,6 +151,10 @@ def register(ctx: Any) -> None:
         "platform_hint": PLATFORM_HINT,
         "standalone_sender_fn": _standalone_sender,
         "setup_fn": _interactive_setup,
+        "thread_reply_anchor": True,
+        "parse_target_ref_fn": _parse_target_ref,
+        "validate_target_ref_fn": _validate_target_ref,
+        "docs_url": "https://github.com/HateYouLittle/hermes-feishu-card2",
         "dashboard_label": "Feishu Card 2.0",
         "dashboard_description": "Full Feishu/Lark Card JSON 2.0 & CardKit v1 streaming adapter.",
         "dashboard_env_vars": (ENV_APP_ID, ENV_APP_SECRET, ENV_DOMAIN, ENV_HOME_CHANNEL),

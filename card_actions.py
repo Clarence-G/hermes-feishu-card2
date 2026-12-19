@@ -559,16 +559,27 @@ class CardActionRouter:
         message_id = f"card_cb_{uuid.uuid4().hex[:12]}"
 
         def _build_event(resolved_chat_type: str) -> MessageEvent:
-            source = SessionSource(
-                platform=self._adapter.platform,
-                chat_id=chat_id,
-                chat_type=resolved_chat_type,
-                user_id=ctx.clicker_id or None,
-                thread_id=thread_id,
-            )
+            build_source_fn = getattr(self._adapter, "build_source", None)
+            if callable(build_source_fn):
+                source = build_source_fn(
+                    chat_id=chat_id,
+                    chat_type=resolved_chat_type,
+                    user_id=ctx.clicker_id or None,
+                    thread_id=thread_id,
+                    message_id=message_id,
+                )
+            else:
+                source = SessionSource(
+                    platform=self._adapter.platform,
+                    chat_id=chat_id,
+                    chat_type=resolved_chat_type,
+                    user_id=ctx.clicker_id or None,
+                    thread_id=thread_id,
+                )
             return MessageEvent(
                 text=text,
                 source=source,
+                user_id=ctx.clicker_id or None,
                 message_id=message_id,
                 message_type=MessageType.TEXT,
                 reply_to_message_id=reply_anchor,

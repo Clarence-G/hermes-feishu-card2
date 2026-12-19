@@ -379,6 +379,7 @@ class CardStreamSession:
         panel_streaming_mode: str = DEFAULT_PANEL_STREAMING_MODE,
         thinking_preview_lines: int = DEFAULT_THINKING_PREVIEW_LINES,
         fallback_send_fn: Optional[Callable[[str, str, Optional[str], Optional[str]], Awaitable[bool]]] = None,
+        on_card_created: Optional[Callable[[str, Optional[str]], None]] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> None:
         self.transport = transport
@@ -400,6 +401,7 @@ class CardStreamSession:
         self.panel_streaming_mode = normalize_panel_streaming_mode(panel_streaming_mode)
         self.thinking_preview_lines = max(1, min(6, int(thinking_preview_lines)))
         self._fallback_send_fn = fallback_send_fn
+        self._on_card_created = on_card_created
         self.loop = loop
 
         self.state: StreamState = StreamState.IDLE
@@ -1010,6 +1012,11 @@ class CardStreamSession:
             self.card_id = None
             return False
         self.card_message_id = str(msg_res.data.get("message_id") or "")
+        if self.card_message_id and self.thread_id and callable(self._on_card_created):
+            try:
+                self._on_card_created(self.card_message_id, self.thread_id)
+            except Exception:
+                pass
         self._streaming_closed_by_server = False
         self.state = StreamState.STREAMING
         return True
@@ -2135,6 +2142,7 @@ class CardStreamManager:
         finalize: bool = False,
         chat_id: Optional[str] = None,
         reply_to: Optional[str] = None,
+        turn_id: Optional[str] = None,
     ) -> bool:
         if not chat_id or self._adapter.transport is None:
             return False
@@ -2178,15 +2186,25 @@ class CardStreamManager:
                 panel_streaming_mode=settings.panel_streaming_mode,
                 thinking_preview_lines=settings.thinking_preview_lines,
                 fallback_send_fn=_fallback_send,
+                on_card_created=getattr(self._adapter, "remember_message_thread", None),
                 loop=loop,
             )
             self._sessions[key] = session
-            self._registry.register_stream(
-                session,
-                chat_id=chat_id,
-                thread_id=thread_id,
-                reply_to=reply_to,
-            )
+            try:
+                self._registry.register_stream(
+                    session,
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    reply_to=reply_to,
+                    turn_id=turn_id,
+                )
+            except TypeError:
+                self._registry.register_stream(
+                    session,
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    reply_to=reply_to,
+                )
 
         self._touch_registry_session(session)
 
