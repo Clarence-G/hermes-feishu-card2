@@ -540,7 +540,12 @@ class CardActionRouter:
             return build_callback_response(card_dict=card)
 
         if action_kind == "provider":
-            state.selected_provider = str(ctx.action_value.get("provider") or "")
+            chosen_prov = (
+                ctx.option
+                if isinstance(ctx.option, str) and ctx.option.strip()
+                else ctx.action_value.get("provider")
+            )
+            state.selected_provider = str(chosen_prov or "")
             state.page = 0
             card = self._render_picker_card(state)
             return build_callback_response(card_dict=card)

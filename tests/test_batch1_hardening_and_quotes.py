@@ -274,31 +274,42 @@ class TestPr6FlaggedFooterAfterFinalize(unittest.IsolatedAsyncioTestCase):
 
 
 class TestP1UiHooksAndContracts(unittest.TestCase):
-    def test_model_picker_renders_more_than_six_providers_in_multiple_rows(self) -> None:
+    def test_model_picker_uses_select_static_for_many_providers_and_two_col_grid(self) -> None:
         providers = [
-            {"slug": f"prov_{i}", "label": f"Provider {i}", "models": [{"id": f"m_{i}", "label": f"Model {i}"}]}
+            {
+                "slug": f"prov_{i}",
+                "label": f"Provider {i}",
+                "models": [{"id": f"m_{i}_{j}", "label": f"Model {i}-{j}"} for j in range(6)],
+            }
             for i in range(12)
         ]
         card = build_model_picker_card(
             picker_id="mp_many",
             providers=providers,
-            current_model="m_0",
+            current_model="m_0_0",
             current_provider="prov_0",
             selected_provider="prov_9",
         )
-        rows = [
+        selects = [el for el in card["body"]["elements"] if el.get("tag") == "select_static"]
+        self.assertEqual(len(selects), 1)
+        sel = selects[0]
+        self.assertEqual(sel["width"], "fill")
+        self.assertEqual(sel["initial_option"], "prov_9")
+        option_vals = [opt["value"] for opt in sel["options"]]
+        self.assertEqual(len(option_vals), 12)
+        self.assertIn("prov_11", option_vals)
+
+        grid_rows = [
             el
             for el in card["body"]["elements"]
-            if el.get("tag") == "column_set" and str(el.get("element_id", "")).startswith("mp_prov_row")
+            if el.get("tag") == "column_set" and str(el.get("element_id", "")).startswith("mp_row_")
         ]
-        self.assertEqual(len(rows), 3)  # 5 + 5 + 2
-        rendered_slugs = [
-            col["elements"][0]["value"]["provider"]
-            for row in rows
-            for col in row["columns"]
-        ]
-        self.assertEqual(len(rendered_slugs), 12)
-        self.assertIn("prov_11", rendered_slugs)
+        self.assertEqual(len(grid_rows), 3)  # 6 models -> 3 rows of 2
+        for row in grid_rows:
+            self.assertEqual(row["flex_mode"], "stretch")
+            self.assertEqual(len(row["columns"]), 2)
+            for col in row["columns"]:
+                self.assertEqual(col["elements"][0]["width"], "fill")
 
     def test_cjk_excess_table_alignment_uses_display_width(self) -> None:
         tables = "\n\n".join(

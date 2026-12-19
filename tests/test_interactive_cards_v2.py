@@ -198,6 +198,56 @@ class TestInteractiveCardsV2(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ok_resp.toast.type, "success")
                 self.assertIsNotNone(ok_resp.card)
 
+    async def test_model_picker_select_static_provider_switch_and_responsive_approval(self) -> None:
+        adapter, tr = _make_adapter()
+        providers = [
+            {"slug": "openkodo", "label": "openkodo", "models": [{"id": "m1", "label": "m1"}, {"id": "m2", "label": "m2"}]},
+            {"slug": "deepseek", "label": "DeepSeek", "models": [{"id": "ds-v4", "label": "ds-v4"}]},
+        ]
+        res = await adapter.send_model_picker(
+            chat_id="oc_dm",
+            providers=providers,
+            current_model="m1",
+            current_provider="openkodo",
+            session_key="sk_mp",
+            on_model_selected=AsyncMock(),
+        )
+        self.assertTrue(res.success)
+        sent_card = json.loads(tr.send_message.await_args.args[2])
+        sel = next(el for el in sent_card["body"]["elements"] if el.get("tag") == "select_static")
+        self.assertEqual(sel["initial_option"], "openkodo")
+
+        # Simulate Feishu select_static callback carrying chosen provider in action.option
+        cb = types.SimpleNamespace(
+            event=types.SimpleNamespace(
+                operator=types.SimpleNamespace(open_id="ou_owner"),
+                context=types.SimpleNamespace(open_chat_id="oc_dm", open_message_id="om_card_v2"),
+                action=types.SimpleNamespace(
+                    tag="select_static",
+                    name="mp_prov_sel",
+                    value=sel["value"],
+                    option="deepseek",
+                    form_value=None,
+                ),
+            )
+        )
+        with patch("hermes_feishu_card2.card_actions.picker_refusal", return_value=None):
+            resp = adapter._action_router.handle_action_sync(cb)
+        self.assertIsNotNone(resp.card)
+        updated_card = resp.card.data
+        updated_sel = next(el for el in updated_card["body"]["elements"] if el.get("tag") == "select_static")
+        self.assertEqual(updated_sel["initial_option"], "deepseek")
+        self.assertIn("ds-v4", json.dumps(updated_card))
+
+        # Verify approval card uses bisect flex_mode + fill width buttons
+        from hermes_feishu_card2.card_builder import build_approval_card
+
+        apr = build_approval_card("ls -la", "List dir", session_key="sk_apr")
+        actions_row = apr["body"]["elements"][1]
+        self.assertEqual(actions_row["flex_mode"], "bisect")
+        for col in actions_row["columns"]:
+            self.assertEqual(col["elements"][0]["width"], "fill")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -524,11 +524,13 @@ def build_approval_card(
         columns.append(
             {
                 "tag": "column",
-                "width": "auto",
+                "width": "weighted",
+                "weight": 1,
                 "elements": [
                     {
                         "tag": "button",
                         "element_id": validate_element_id(f"apr_btn_{idx}"),
+                        "width": "fill",
                         "text": {"tag": "plain_text", "content": label[:24]},
                         "type": btn_type,
                         "value": {
@@ -560,6 +562,7 @@ def build_approval_card(
                 {
                     "tag": "column_set",
                     "element_id": validate_element_id("apr_actions"),
+                    "flex_mode": "bisect",
                     "horizontal_spacing": "8px",
                     "columns": columns,
                 },
@@ -646,6 +649,7 @@ def build_clarify_card(
                         "tag": "multi_select_static",
                         "element_id": validate_element_id("clr_multi"),
                         "name": "clarify_choices",
+                        "width": "fill",
                         "placeholder": {"tag": "plain_text", "content": t("clarify_multi_placeholder", lang)},
                         "options": options,
                     },
@@ -653,12 +657,14 @@ def build_clarify_card(
                         "tag": "input",
                         "element_id": validate_element_id("clr_custom_in"),
                         "name": "clarify_custom_text",
+                        "width": "fill",
                         "placeholder": {"tag": "plain_text", "content": t("clarify_custom_input_placeholder", lang)},
                     },
                     {
                         "tag": "button",
                         "element_id": validate_element_id("clr_submit"),
                         "name": "clarify_submit",
+                        "width": "fill",
                         "form_action_type": "submit",
                         "action_type": "form_submit",
                         "text": {"tag": "plain_text", "content": t("clarify_submit_button", lang)},
@@ -673,11 +679,13 @@ def build_clarify_card(
             }
         )
     else:
+        opt_buttons: list[dict[str, Any]] = []
         for idx, (label, val) in enumerate(normalized_choices[:12]):
-            elements.append(
+            opt_buttons.append(
                 {
                     "tag": "button",
                     "element_id": validate_element_id(f"clr_opt_{idx}"),
+                    "width": "fill",
                     "text": {"tag": "plain_text", "content": label[:40]},
                     "type": "primary" if idx == 0 else "default",
                     "value": {
@@ -690,10 +698,12 @@ def build_clarify_card(
                     },
                 }
             )
+        elements.extend(_build_two_col_button_grid(opt_buttons, row_prefix="clr_row"))
         elements.append(
             {
                 "tag": "button",
                 "element_id": validate_element_id("clr_custom_btn"),
+                "width": "fill",
                 "text": {"tag": "plain_text", "content": t("clarify_custom_button", lang)},
                 "type": "default",
                 "value": {
@@ -745,6 +755,36 @@ def build_clarify_retired_card(notice: str, *, lang: Optional[str] = None) -> di
         summary=(notice or t("clarify_retired_summary", lang))[:60],
         prepare_markdown=False,
     )
+
+
+def _build_two_col_button_grid(
+    buttons: list[dict[str, Any]],
+    *,
+    row_prefix: str,
+) -> list[dict[str, Any]]:
+    """Arrange buttons in responsive 2-column rows (desktop: 2 cols; mobile: stacked full-width)."""
+    rows: list[dict[str, Any]] = []
+    for row_idx in range(0, len(buttons), 2):
+        pair = buttons[row_idx : row_idx + 2]
+        cols = [
+            {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [btn],
+            }
+            for btn in pair
+        ]
+        rows.append(
+            {
+                "tag": "column_set",
+                "element_id": validate_element_id(f"{row_prefix}_{row_idx // 2}"),
+                "flex_mode": "stretch",
+                "horizontal_spacing": "8px",
+                "columns": cols,
+            }
+        )
+    return rows
 
 
 def _provider_attr(provider: Any, name: str, default: Any = "") -> Any:
@@ -803,55 +843,52 @@ def build_model_picker_card(
     ]
 
     if len(provider_objs) > 1:
-        max_providers = 30
-        per_row = 5
-        visible_providers = provider_objs[:max_providers]
-        for row_idx in range(0, len(visible_providers), per_row):
-            chunk = visible_providers[row_idx : row_idx + per_row]
-            p_cols: list[dict[str, Any]] = []
-            for offset, p in enumerate(chunk):
-                idx = row_idx + offset
-                slug = str(_provider_attr(p, "slug", "") or _provider_attr(p, "id", "") or _provider_attr(p, "name", ""))
-                label = str(_provider_attr(p, "label", "") or _provider_attr(p, "name", "") or slug)
-                p_cols.append(
-                    {
-                        "tag": "column",
-                        "width": "auto",
-                        "elements": [
-                            {
-                                "tag": "button",
-                                "element_id": validate_element_id(f"mp_prov_{idx}"),
-                                "text": {"tag": "plain_text", "content": label[:24]},
-                                "type": "primary" if slug == active_provider else "default",
-                                "value": {
-                                    "hermes_route": "picker",
-                                    "picker_id": picker_id,
-                                    "action_kind": "provider",
-                                    "provider": slug,
-                                    "page": 0,
-                                },
-                            }
-                        ],
-                    }
-                )
-            row_el_id = "mp_prov_row" if row_idx == 0 else f"mp_prov_row_{row_idx // per_row}"
-            elements.append(
+        options: list[dict[str, Any]] = []
+        seen_slugs: set[str] = set()
+        for p in provider_objs[:50]:
+            slug = str(_provider_attr(p, "slug", "") or _provider_attr(p, "id", "") or _provider_attr(p, "name", "")).strip()
+            if not slug or slug in seen_slugs:
+                continue
+            seen_slugs.add(slug)
+            label = str(_provider_attr(p, "label", "") or _provider_attr(p, "name", "") or slug).strip()
+            options.append(
                 {
-                    "tag": "column_set",
-                    "element_id": validate_element_id(row_el_id),
-                    "horizontal_spacing": "6px",
-                    "columns": p_cols,
+                    "text": {"tag": "plain_text", "content": label[:60]},
+                    "value": slug[:120],
                 }
             )
+        if options:
+            initial_opt = active_provider if active_provider in seen_slugs else options[0]["value"]
+            elements.append(
+                {
+                    "tag": "select_static",
+                    "element_id": validate_element_id("mp_prov_sel"),
+                    "width": "fill",
+                    "initial_option": initial_opt,
+                    "placeholder": {
+                        "tag": "plain_text",
+                        "content": t("model_picker_provider_placeholder", lang),
+                    },
+                    "options": options,
+                    "value": {
+                        "hermes_route": "picker",
+                        "picker_id": picker_id,
+                        "action_kind": "provider",
+                    },
+                }
+            )
+            elements.append({"tag": "hr", "element_id": validate_element_id("mp_div")})
 
+    model_buttons: list[dict[str, Any]] = []
     for idx, m in enumerate(page_models):
         m_id = str(_provider_attr(m, "id", "") or _provider_attr(m, "model", "") or m)
         m_label = str(_provider_attr(m, "label", "") or m_id)
         is_current = m_id == current_model and active_provider == current_provider
-        elements.append(
+        model_buttons.append(
             {
                 "tag": "button",
                 "element_id": validate_element_id(f"mp_mod_{idx}"),
+                "width": "fill",
                 "text": {"tag": "plain_text", "content": f"{'✓ ' if is_current else ''}{m_label}"[:48]},
                 "type": "primary" if is_current else "default",
                 "value": {
@@ -865,6 +902,7 @@ def build_model_picker_card(
                 },
             }
         )
+    elements.extend(_build_two_col_button_grid(model_buttons, row_prefix="mp_row"))
 
     if total_pages > 1:
         nav_cols: list[dict[str, Any]] = []
@@ -872,11 +910,13 @@ def build_model_picker_card(
             nav_cols.append(
                 {
                     "tag": "column",
-                    "width": "auto",
+                    "width": "weighted",
+                    "weight": 1,
                     "elements": [
                         {
                             "tag": "button",
                             "element_id": validate_element_id("mp_prev"),
+                            "width": "fill",
                             "text": {"tag": "plain_text", "content": t("picker_prev_page", lang)},
                             "type": "default",
                             "value": {
@@ -894,11 +934,13 @@ def build_model_picker_card(
             nav_cols.append(
                 {
                     "tag": "column",
-                    "width": "auto",
+                    "width": "weighted",
+                    "weight": 1,
                     "elements": [
                         {
                             "tag": "button",
                             "element_id": validate_element_id("mp_next"),
+                            "width": "fill",
                             "text": {"tag": "plain_text", "content": t("picker_next_page", lang)},
                             "type": "default",
                             "value": {
@@ -917,6 +959,8 @@ def build_model_picker_card(
                 {
                     "tag": "column_set",
                     "element_id": validate_element_id("mp_nav"),
+                    "flex_mode": "bisect",
+                    "horizontal_spacing": "8px",
                     "columns": nav_cols,
                 }
             )
@@ -956,14 +1000,16 @@ def build_choice_picker_card(
             else title,
         }
     ]
+    choice_buttons: list[dict[str, Any]] = []
     for idx, item in enumerate(page_items):
         val = str(item.get("value") or "")
         label = str(item.get("label") or val)
         is_current = bool(item.get("is_current"))
-        elements.append(
+        choice_buttons.append(
             {
                 "tag": "button",
                 "element_id": validate_element_id(f"cp_opt_{idx}"),
+                "width": "fill",
                 "text": {"tag": "plain_text", "content": f"{'✓ ' if is_current else ''}{label}"[:48]},
                 "type": "primary" if is_current else "default",
                 "value": {
@@ -975,6 +1021,7 @@ def build_choice_picker_card(
                 },
             }
         )
+    elements.extend(_build_two_col_button_grid(choice_buttons, row_prefix="cp_row"))
 
     if total_pages > 1:
         nav_cols: list[dict[str, Any]] = []
@@ -982,11 +1029,13 @@ def build_choice_picker_card(
             nav_cols.append(
                 {
                     "tag": "column",
-                    "width": "auto",
+                    "width": "weighted",
+                    "weight": 1,
                     "elements": [
                         {
                             "tag": "button",
                             "element_id": validate_element_id("cp_prev"),
+                            "width": "fill",
                             "text": {"tag": "plain_text", "content": t("picker_prev_page", lang)},
                             "type": "default",
                             "value": {
@@ -1003,11 +1052,13 @@ def build_choice_picker_card(
             nav_cols.append(
                 {
                     "tag": "column",
-                    "width": "auto",
+                    "width": "weighted",
+                    "weight": 1,
                     "elements": [
                         {
                             "tag": "button",
                             "element_id": validate_element_id("cp_next"),
+                            "width": "fill",
                             "text": {"tag": "plain_text", "content": t("picker_next_page", lang)},
                             "type": "default",
                             "value": {
@@ -1025,6 +1076,8 @@ def build_choice_picker_card(
                 {
                     "tag": "column_set",
                     "element_id": validate_element_id("cp_nav"),
+                    "flex_mode": "bisect",
+                    "horizontal_spacing": "8px",
                     "columns": nav_cols,
                 }
             )
@@ -1077,11 +1130,13 @@ def build_slash_confirm_card(
         columns.append(
             {
                 "tag": "column",
-                "width": "auto",
+                "width": "weighted",
+                "weight": 1,
                 "elements": [
                     {
                         "tag": "button",
                         "element_id": validate_element_id(f"sc_btn_{idx}"),
+                        "width": "fill",
                         "text": {"tag": "plain_text", "content": label[:24]},
                         "type": btn_type,
                         "value": {
@@ -1112,6 +1167,7 @@ def build_slash_confirm_card(
                 {
                     "tag": "column_set",
                     "element_id": validate_element_id("sc_actions"),
+                    "flex_mode": "flow",
                     "horizontal_spacing": "8px",
                     "columns": columns,
                 },
@@ -1190,6 +1246,7 @@ def build_vault_code_card(
                             "tag": "input",
                             "element_id": validate_element_id("vc_input"),
                             "name": "vault_code_value",
+                            "width": "fill",
                             "input_type": "password",
                             "placeholder": {
                                 "tag": "plain_text",
@@ -1200,6 +1257,7 @@ def build_vault_code_card(
                             "tag": "button",
                             "element_id": validate_element_id("vc_submit"),
                             "name": "vault_code_submit",
+                            "width": "fill",
                             "form_action_type": "submit",
                             "action_type": "form_submit",
                             "text": {"tag": "plain_text", "content": t("vault_code_submit_button", lang)},
@@ -1248,11 +1306,13 @@ def build_update_prompt_card(
     columns = [
         {
             "tag": "column",
-            "width": "auto",
+            "width": "weighted",
+            "weight": 1,
             "elements": [
                 {
                     "tag": "button",
                     "element_id": validate_element_id("upd_btn_y"),
+                    "width": "fill",
                     "text": {"tag": "plain_text", "content": t("update_prompt_yes", lang)[:24]},
                     "type": "primary",
                     "value": {
@@ -1265,11 +1325,13 @@ def build_update_prompt_card(
         },
         {
             "tag": "column",
-            "width": "auto",
+            "width": "weighted",
+            "weight": 1,
             "elements": [
                 {
                     "tag": "button",
                     "element_id": validate_element_id("upd_btn_n"),
+                    "width": "fill",
                     "text": {"tag": "plain_text", "content": t("update_prompt_no", lang)[:24]},
                     "type": "default",
                     "value": {
@@ -1298,6 +1360,7 @@ def build_update_prompt_card(
                 {
                     "tag": "column_set",
                     "element_id": validate_element_id("upd_actions"),
+                    "flex_mode": "bisect",
                     "horizontal_spacing": "8px",
                     "columns": columns,
                 },

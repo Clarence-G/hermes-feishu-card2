@@ -45,6 +45,22 @@ def _make_card_trigger(
     return types.SimpleNamespace(event=types.SimpleNamespace(operator=operator, context=context, action=action))
 
 
+def _iter_card_buttons(node):
+    if isinstance(node, list):
+        for item in node:
+            yield from _iter_card_buttons(item)
+    elif isinstance(node, dict):
+        if node.get("tag") == "button":
+            yield node
+        for key in ("elements", "columns"):
+            val = node.get(key)
+            if isinstance(val, list):
+                yield from _iter_card_buttons(val)
+        body = node.get("body")
+        if isinstance(body, dict):
+            yield from _iter_card_buttons(body)
+
+
 class TestInteractiveCardsPhase3(unittest.IsolatedAsyncioTestCase):
     def _build_adapter(self) -> tuple[FeishuCard2Adapter, MagicMock]:
         tr = MagicMock()
@@ -192,12 +208,11 @@ class TestInteractiveCardsPhase3(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(res.success)
         sent_card = json.loads(tr.send_message.await_args.args[2])
-        # Extract picker_id from first model button
-        picker_id = None
-        for el in sent_card["body"]["elements"]:
-            if el.get("tag") == "button":
-                picker_id = el["value"]["picker_id"]
-                break
+        # Extract picker_id from first model button (may live inside 2-column grid rows)
+        picker_id = next(
+            (btn["value"]["picker_id"] for btn in _iter_card_buttons(sent_card) if "picker_id" in btn.get("value", {})),
+            None,
+        )
         self.assertIsNotNone(picker_id)
 
         with patch("hermes_feishu_card2.card_actions.picker_refusal", return_value="not owner"):
@@ -343,7 +358,7 @@ class TestInteractiveCardsPhase3(unittest.IsolatedAsyncioTestCase):
             on_selected,
         )
         sent_card = json.loads(tr.send_message.await_args.args[2])
-        picker_id = next(el["value"]["picker_id"] for el in sent_card["body"]["elements"] if el.get("tag") == "button")
+        picker_id = next(btn["value"]["picker_id"] for btn in _iter_card_buttons(sent_card) if "picker_id" in btn.get("value", {}))
 
         # 1. Unauthorized clicker blocked EVEN when picker_refusal returns None
         with patch("hermes_feishu_card2.card_actions.picker_refusal", return_value=None) as mock_pref:

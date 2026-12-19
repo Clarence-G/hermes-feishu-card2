@@ -316,6 +316,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "🎛️ Select Model",
         "zh": "🎛️ 选择模型",
     },
+    "model_picker_provider_placeholder": {
+        "en": "Select provider",
+        "zh": "切换模型提供商",
+    },
     "model_picker_info": {
         "en": "Current model: `{current_provider}/{current_model}`\nBrowsing provider: `{active_provider}` (Page {page}/{total_pages})",
         "zh": "当前模型：`{current_provider}/{current_model}`\n浏览 Provider：`{active_provider}`（第 {page}/{total_pages} 页）",
