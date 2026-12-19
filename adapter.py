@@ -14,7 +14,16 @@ from typing import Any, Callable, Optional
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, ExecApprovalPrompt, SendResult
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, SessionSource
+from gateway.platforms.event import MessageEvent, MessageType, SessionSource
+try:
+    from gateway.platforms.event import ProcessingOutcome
+except ImportError:  # pragma: no cover - backward compatibility with older Hermes versions
+    from enum import Enum
+
+    class ProcessingOutcome(Enum):  # type: ignore[no-redef]
+        SUCCESS = "success"
+        FAILURE = "failure"
+        CANCELLED = "cancelled"
 from gateway.platforms.helpers import MessageDeduplicator
 
 from .card_actions import ActivePickerState, CardActionRouter
@@ -552,6 +561,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 plain_fallback=footer_text,
                 reply_to=reply_to,
                 reply_in_thread=bool(thread_id),
+                thread_id=thread_id,
             )
 
         # Pre-flag Hermes cores send the runtime footer as a plain trailing message.
@@ -792,7 +802,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 # so the LRU eventually evicts it.
                 return
             self._pending_processing_reactions.pop(message_id, None)
-        if outcome is ProcessingOutcome.FAILURE:
+        is_failure = outcome is ProcessingOutcome.FAILURE or str(getattr(outcome, "value", outcome) or "").lower() == "failure"
+        if is_failure:
             await self._add_reaction(chat_id, message_id, _REACTION_FAILURE)
 
     async def _send_one_card_or_text(

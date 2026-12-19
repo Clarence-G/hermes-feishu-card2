@@ -53,6 +53,7 @@ hermes gateway setup
 1. Create a custom app in the [Feishu Open Platform](https://open.feishu.cn/) (or [Lark](https://open.larksuite.com/)) and enable the **Bot** capability.
 2. Enable the recommended app scopes:
    - `im:message`, `im:message:send_as_bot`, `im:message:readonly`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`
+   - `im:message.reactions:write_only` (optional; enables `Typing` / `CrossMark` processing-status reactions)
    - `im:resource` (inbound/outbound images, files, audio, and video)
    - `im:chat:readonly` (chat metadata & `chat_mode` resolution)
    - `cardkit:card:write`, `cardkit:card:read` (required for CardKit v1 streaming cards)
@@ -210,6 +211,7 @@ hermes config set plugins.entries.feishu-card2.settings.footer_stats false
 1. 在[飞书开放平台](https://open.feishu.cn/)（或 [Lark](https://open.larksuite.com/)）创建企业自建应用，启用**机器人**能力。
 2. 建议开通应用权限：
    - `im:message`、`im:message:send_as_bot`、`im:message:readonly`、`im:message.group_at_msg:readonly`、`im:message.p2p_msg:readonly`
+   - `im:message.reactions:write_only`（可选；用于处理中 `Typing` / 失败 `CrossMark` 状态表情回复）
    - `im:resource`（收发图片/文件/语音）
    - `im:chat:readonly`（查询群名称/类型）
    - `cardkit:card:write`、`cardkit:card:read`（CardKit v1 流式卡片必需）

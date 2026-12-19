@@ -8,6 +8,7 @@ import logging
 import re
 import time
 import uuid
+from collections import OrderedDict
 from enum import Enum
 from typing import Any, Awaitable, Callable, Optional
 
@@ -75,6 +76,7 @@ VIRTUAL_PROGRESS_MSG_PREFIX = "__feishu_card2_stream_progress__:"
 # How long after a stream card finalizes an unflagged Hermes runtime footer send
 # (pre-flag cores) may still be captured into that card's ``footer_note`` slot.
 RECENT_FOOTER_WINDOW_S = 15.0
+_MAX_RECENT_FINAL_CARDS = 256
 
 _PRIMARY_ARG_KEYS = (
     "command",
@@ -784,6 +786,17 @@ class CardStreamSession:
                 elements = card.get("body", {}).get("elements")
                 if isinstance(elements, list):
                     elements.insert(0, panel)
+        if self.footer_stats or self._gateway_footer or self._footer_note:
+            elements = card.get("body", {}).get("elements")
+            if isinstance(elements, list):
+                probe_footer = self._combined_footer_note() or self._footer_note or (" " * 80)
+                elements.append(
+                    {
+                        "tag": "markdown",
+                        "element_id": EL_FOOTER_NOTE,
+                        "content": f"<font color='grey'>{probe_footer}</font>",
+                    }
+                )
         return card
 
     def _archive_panel_content_for_rollover(self) -> None:
@@ -2009,9 +2022,9 @@ class CardStreamManager:
         self._sessions: dict[tuple[str, str], CardStreamSession] = {}
         self._pending_final_cards: dict[tuple[str, str], CardStreamSession] = {}
         self._pending_final_timers: dict[tuple[str, str], asyncio.Task[Any]] = {}
-        # Recently finalized stream cards (unflagged Hermes runtime footer capture):
+        # Recently finalized stream cards (runtime footer attachment after finalize):
         # ``(chat_id, thread_id) -> (session, monotonic finalize time)``.
-        self._recent_final_cards: dict[tuple[str, str], tuple[CardStreamSession, float]] = {}
+        self._recent_final_cards: OrderedDict[tuple[str, str], tuple[CardStreamSession, float]] = OrderedDict()
 
     def _key(self, chat_id: str, thread_id: Optional[str]) -> tuple[str, str]:
         return (chat_id, thread_id or "")
@@ -2033,7 +2046,11 @@ class CardStreamManager:
         for key, (_sess, ts) in list(self._recent_final_cards.items()):
             if now - ts > RECENT_FOOTER_WINDOW_S:
                 self._recent_final_cards.pop(key, None)
-        self._recent_final_cards[self._key(chat_id, thread_id)] = (session, now)
+        rkey = self._key(chat_id, thread_id)
+        self._recent_final_cards[rkey] = (session, now)
+        self._recent_final_cards.move_to_end(rkey)
+        while len(self._recent_final_cards) > _MAX_RECENT_FINAL_CARDS:
+            self._recent_final_cards.popitem(last=False)
 
     async def capture_unflagged_footer(
         self,
@@ -2236,6 +2253,7 @@ class CardStreamManager:
         reason: Optional[str] = None,
     ) -> None:
         key = self._key(chat_id, thread_id)
+        self._recent_final_cards.pop(key, None)
         self._cancel_pending_final_timer(key)
         pending = self._pending_final_cards.pop(key, None)
         if pending is None and thread_id:
@@ -2358,13 +2376,28 @@ class CardStreamManager:
         return None
 
     async def set_footer_note(self, chat_id: str, text: str, *, thread_id: str | None = None) -> bool:
-        """Attach the Hermes runtime footer to the active stream card's ``footer_note`` slot."""
+        """Attach the Hermes runtime footer to the active or just-finalized stream card's ``footer_note`` slot."""
         session = self._find_active_session(chat_id, thread_id)
+        from_recent = False
+        if session is None:
+            key = self._key(chat_id, thread_id)
+            entry = self._recent_final_cards.get(key)
+            if entry is not None:
+                cand, finalized_at = entry
+                if time.monotonic() - finalized_at <= RECENT_FOOTER_WINDOW_S:
+                    session = cand
+                    from_recent = True
+                else:
+                    self._recent_final_cards.pop(key, None)
         if session is None:
             return False
-        self._touch_registry_session(session)
+        if not from_recent:
+            self._touch_registry_session(session)
         try:
-            return await session.set_footer_note(text)
+            ok = await session.set_footer_note(text)
+            if ok and from_recent:
+                session._unflagged_footer_captured = True
+            return ok
         except Exception as exc:  # noqa: BLE001 - best-effort attach must never fail the send
             logger.warning(
                 "[feishu_card2] Footer note attach failed (chat=%s, thread=%s): %s",
