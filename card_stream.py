@@ -23,6 +23,7 @@ from .card_builder import (
     EL_PANEL_DIVIDER,
     EL_PANEL_NOTICE,
     EL_STATUS_PLACEHOLDER,
+    EL_STOP_BAR,
     EL_THINKING_DIV,
     EL_THINKING_MD,
     EL_THINKING_PANEL,
@@ -35,6 +36,7 @@ from .card_builder import (
     build_panel_header,
     build_settings_payload,
     build_static_card,
+    build_stop_button_bar,
     build_streaming_card,
     build_thinking_panel_element,
     tool_slot_id,
@@ -366,6 +368,7 @@ class CardStreamSession:
         show_thinking: bool = True,
         show_tool_timeline: bool = True,
         footer_stats: bool = True,
+        show_stop_button: bool = False,
         throttle_ms: int = DEFAULT_THROTTLE_MS,
         thinking_throttle_ms: int = DEFAULT_THINKING_THROTTLE_MS,
         qps_limit: float = 10.0,
@@ -389,6 +392,7 @@ class CardStreamSession:
         self.show_thinking = show_thinking
         self.show_tool_timeline = show_tool_timeline
         self.footer_stats = bool(footer_stats)
+        self.show_stop_button = bool(show_stop_button)
         self.throttle_ms = max(0, int(throttle_ms))
         self.thinking_throttle_ms = max(0, int(thinking_throttle_ms))
         self.max_card_bytes = max_card_bytes
@@ -436,6 +440,7 @@ class CardStreamSession:
 
         self._status_deleted: bool = False
         self._panel_inserted: bool = False
+        self._stop_bar_present: bool = False
         self._panel_has_thinking: bool = False
         self._panel_has_tools: bool = False
         self._last_sent_thinking: str = ""
@@ -771,6 +776,9 @@ class CardStreamSession:
             title=t("stream_reply_cont_title", self.language, part=self._part_index) if self._part_index > 1 else None,
             body_text=markdown_segment,
             summary_text=markdown_segment[:60] if markdown_segment else t("stream_summary_generating", self.language),
+            show_stop_button=bool(self.show_stop_button or self._stop_bar_present),
+            chat_id=self.chat_id,
+            thread_id=self.thread_id,
             lang=self.language,
         )
         if self._panel_inserted or self._has_live_panel_activity():
@@ -1051,21 +1059,35 @@ class CardStreamSession:
             final_body = f"{seg}\n\n> [{resolved_reason}]" if seg.strip() else f"> [{resolved_reason}]"
             await self._put_content_with_recovery(EL_MD_BODY, final_body)
             await self._patch_settings_safe(streaming_mode=False, summary=resolved_reason)
+            await self._remove_stop_bar_locked()
             try:
                 await self._finalize_panel_after_close_locked(had_status=had_status)
             except Exception as exc:
                 logger.warning("[feishu_card2] CardKit interrupt panel finalize failed: %s", exc)
             self.state = StreamState.CLOSED
 
+    async def _remove_stop_bar_locked(self) -> None:
+        if self._stop_bar_present and self.card_id:
+            await self._delete_element_safe(EL_STOP_BAR)
+            self._stop_bar_present = False
+
     async def _create_initial_card(self, *, title: Optional[str] = None) -> bool:
         self.state = StreamState.CREATING
         self._sequence = 0
         self._status_deleted = False
         self._panel_inserted = False
+        self._stop_bar_present = False
         self._footer_note = ""
         self._last_sent_body = ""
         self._reset_live_panel_state()
-        card_dict = build_streaming_card(title=title, lang=self.language)
+        include_stop = bool(self.show_stop_button and self.chat_id)
+        card_dict = build_streaming_card(
+            title=title,
+            show_stop_button=include_stop,
+            chat_id=self.chat_id,
+            thread_id=self.thread_id,
+            lang=self.language,
+        )
         card_json = json.dumps(card_dict, ensure_ascii=False)
         try:
             await self._bucket.acquire()
@@ -1103,6 +1125,7 @@ class CardStreamSession:
             self.card_id = None
             return False
         self.card_message_id = str(msg_res.data.get("message_id") or "")
+        self._stop_bar_present = include_stop
         if self.card_message_id and self.thread_id and callable(self._on_card_created):
             try:
                 self._on_card_created(self.card_message_id, self.thread_id)
@@ -1200,6 +1223,7 @@ class CardStreamSession:
             streaming_mode=False,
             summary=head_prepared[:60] if head_prepared else t("stream_part_summary", self.language, part=self._part_index),
         )
+        await self._remove_stop_bar_locked()
         had_status = bool(self._status_notice)
         self._status_notice = ""
         self._approval_notice_active = False
@@ -1278,6 +1302,7 @@ class CardStreamSession:
             seg = self._last_sent_body or prepare_card_markdown(self._current_raw_segment())
             summary = " ".join(seg.split()).strip()[:60] or t("stream_summary_completed", self.language)
             await self._patch_settings_safe(streaming_mode=False, summary=summary)
+            await self._remove_stop_bar_locked()
             await self._finalize_panel_after_close_locked(had_status=had_status)
             if self.footer_stats:
                 try:
@@ -2033,6 +2058,8 @@ class CardStreamSession:
         )
         if res.ok and element_id == EL_STATUS_PLACEHOLDER:
             self._status_deleted = True
+        if res.ok and element_id == EL_STOP_BAR:
+            self._stop_bar_present = False
         return res.ok
 
     async def _patch_settings_safe(self, *, streaming_mode: bool, summary: str) -> bool:
@@ -2267,6 +2294,7 @@ class CardStreamManager:
                 show_thinking=settings.show_thinking,
                 show_tool_timeline=settings.show_tool_timeline,
                 footer_stats=settings.footer_stats,
+                show_stop_button=getattr(settings, "show_stop_button", True),
                 throttle_ms=settings.throttle_ms,
                 thinking_throttle_ms=settings.panel_throttle_ms,
                 language=settings.language,

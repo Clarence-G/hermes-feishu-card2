@@ -23,6 +23,8 @@ EL_TOOLS_MD = validate_element_id("tools_md")
 EL_PANEL_NOTICE = validate_element_id("panel_notice")
 EL_MD_BODY = validate_element_id("md_body")
 EL_FOOTER_NOTE = validate_element_id("footer_note")
+EL_STOP_BAR = validate_element_id("stop_bar")
+EL_STOP_BTN = validate_element_id("stop_btn")
 
 
 def tool_slot_id(index: int) -> str:
@@ -109,6 +111,40 @@ def build_live_notice_div(content: str) -> dict[str, Any]:
     }
 
 
+def build_stop_button_bar(
+    *,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    lang: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a compact single-button row embedded on active streaming cards to abort generation."""
+    return {
+        "tag": "column_set",
+        "element_id": EL_STOP_BAR,
+        "horizontal_spacing": "8px",
+        "columns": [
+            {
+                "tag": "column",
+                "width": "auto",
+                "elements": [
+                    {
+                        "tag": "button",
+                        "element_id": EL_STOP_BTN,
+                        "text": {"tag": "plain_text", "content": t("stream_stop_button", lang)[:24]},
+                        "type": "danger_text",
+                        "size": "small",
+                        "value": {
+                            "hermes_route": "stream_stop",
+                            "chat_id": str(chat_id or ""),
+                            "thread_id": str(thread_id or ""),
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
 def build_streaming_card(
     *,
     title: Optional[str] = None,
@@ -118,6 +154,9 @@ def build_streaming_card(
     summary_text: Optional[str] = None,
     print_frequency_ms: int = 50,
     print_step: int = 2,
+    show_stop_button: bool = False,
+    chat_id: str = "",
+    thread_id: Optional[str] = None,
     lang: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build the initial CardKit v1 Schema 2.0 streaming card.
@@ -135,6 +174,8 @@ def build_streaming_card(
             "content": prepare_card_markdown(body_text) if body_text else " ",
         },
     ]
+    if show_stop_button and chat_id:
+        elements.append(build_stop_button_bar(chat_id=chat_id, thread_id=thread_id, lang=lang))
     card: dict[str, Any] = {
         "schema": "2.0",
         "config": {

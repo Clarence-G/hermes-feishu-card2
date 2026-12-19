@@ -189,6 +189,7 @@ class FeishuCard2BehaviorSettings:
     panel_throttle_ms: int = DEFAULT_PANEL_THROTTLE_MS
     thinking_preview_lines: int = DEFAULT_THINKING_PREVIEW_LINES
     processing_reactions: bool = True
+    show_stop_button: bool = True
 
 
 def _extract_extra(config: Any) -> dict[str, Any]:
@@ -278,6 +279,7 @@ def resolve_behavior_settings(
             max_value=6,
         ),
         processing_reactions=parse_bool(reader("processing_reactions", True), True),
+        show_stop_button=parse_bool(reader("show_stop_button", True), True),
     )
 
 

@@ -341,6 +341,8 @@ class CardActionRouter:
             return self._handle_vault_code(ctx)
         if route == "update_prompt":
             return self._handle_update_prompt(ctx)
+        if route == "stream_stop":
+            return self._handle_stream_stop(ctx)
         return self._handle_custom_or_form(ctx)
 
     def _handle_approval(self, ctx: CardCallbackContext) -> Any:
@@ -837,6 +839,104 @@ class CardActionRouter:
             card_dict=card,
             toast_text=t("update_prompt_sent_toast", lang, answer=answer),
             toast_type="success",
+        )
+
+    def _handle_stream_stop(self, ctx: CardCallbackContext) -> Any:
+        lang = self._language
+        expected_chat_id = str(ctx.action_value.get("chat_id") or "").strip()
+        chat_id = ctx.chat_id or expected_chat_id
+        if not chat_id or (expected_chat_id and ctx.chat_id and ctx.chat_id != expected_chat_id):
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        admitted = self._is_actor_admitted(ctx.clicker_id, chat_id)
+        if not admitted:
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        thread_id = (
+            str(ctx.action_value.get("thread_id") or "").strip()
+            or self._adapter.lookup_thread_for_reply(ctx.open_message_id)
+            or None
+        )
+        stream_mgr = getattr(self._adapter, "_stream_manager", None)
+        is_active = False
+        if stream_mgr is not None:
+            has_active = getattr(stream_mgr, "has_active_session", None)
+            if callable(has_active) and has_active(chat_id, thread_id=thread_id):
+                is_active = True
+            else:
+                key = (chat_id, thread_id or "")
+                pending_cards = getattr(stream_mgr, "_pending_final_cards", {})
+                active_sessions = getattr(stream_mgr, "_sessions", {})
+                is_active = key in pending_cards or key in active_sessions
+
+        if not is_active:
+            return build_callback_response(
+                toast_text=t("stream_stop_already_done_toast", lang),
+                toast_type="info",
+            )
+
+        resolved_chat_type = self._resolve_chat_type(chat_id)
+        stop_msg_id = f"card_stop_{uuid.uuid4().hex[:12]}"
+        build_source_fn = getattr(self._adapter, "build_source", None)
+        if callable(build_source_fn):
+            source = build_source_fn(
+                chat_id=chat_id,
+                chat_type=resolved_chat_type,
+                user_id=ctx.clicker_id or None,
+                thread_id=thread_id,
+                message_id=stop_msg_id,
+            )
+        else:
+            source = SessionSource(
+                platform=self._adapter.platform,
+                chat_id=chat_id,
+                chat_type=resolved_chat_type,
+                user_id=ctx.clicker_id or None,
+                thread_id=thread_id,
+            )
+        stop_evt = MessageEvent(
+            text="/stop",
+            source=source,
+            user_id=ctx.clicker_id or None,
+            message_id=stop_msg_id,
+            message_type=MessageType.COMMAND,
+            reply_to_message_id=ctx.open_message_id or None,
+            allow_gateway_control=True,
+        )
+
+        async def _trigger_stop() -> None:
+            try:
+                handle_fn = getattr(self._adapter, "handle_message", None)
+                if callable(handle_fn):
+                    await handle_fn(stop_evt)
+            except Exception as exc:
+                logger.warning("[feishu_card2] Stream stop /stop dispatch failed: %s", exc)
+            if stream_mgr is not None:
+                try:
+                    await stream_mgr.interrupt_for_chat(
+                        chat_id,
+                        thread_id=thread_id,
+                        reason=t("stream_interrupted", lang),
+                    )
+                except Exception as exc:
+                    logger.debug("[feishu_card2] Stream stop fallback interrupt failed: %s", exc)
+
+        loop: Optional[asyncio.AbstractEventLoop] = getattr(self._adapter, "_main_loop", None)
+        if loop is not None and not loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                loop.create_task(_trigger_stop())
+            else:
+                asyncio.run_coroutine_threadsafe(_trigger_stop(), loop)
+        else:
+            self._adapter._last_stop_event = stop_evt
+
+        return build_callback_response(
+            toast_text=t("stream_stop_triggered_toast", lang),
+            toast_type="info",
         )
 
     def _handle_custom_or_form(self, ctx: CardCallbackContext) -> Any:

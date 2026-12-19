@@ -132,3 +132,8 @@ config_schema:
     default: true
     label: "Processing status reactions (Typing/CrossMark)"
     description: "When enabled, reacts Typing to the inbound message while it is being processed and swaps to CrossMark on failure; success leaves the message unreacted"
+  show_stop_button:
+    type: bool
+    default: true
+    label: "Show Stop button on active streaming cards"
+    description: "Embeds a compact Stop button at the bottom of active CardKit streaming cards so users can abort generation in one click; automatically removed when the reply finishes"
