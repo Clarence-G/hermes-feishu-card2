@@ -1011,3 +1011,270 @@ def build_picker_resolved_card(
         summary=t("picker_selected_summary", lang, label=chosen_label[:40]),
         prepare_markdown=False,
     )
+
+
+def build_slash_confirm_card(
+    *,
+    confirm_id: str,
+    session_key: str,
+    title: str,
+    message: str,
+    lang: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a three-button Card JSON 2.0 slash-command confirmation card."""
+    resolved_title = (title or "").strip() or t("slash_confirm_default_title", lang)
+    btn_specs = (
+        ("once", t("slash_confirm_once", lang), "primary"),
+        ("always", t("slash_confirm_always", lang), "default"),
+        ("cancel", t("slash_confirm_cancel", lang), "danger"),
+    )
+    columns: list[dict[str, Any]] = []
+    for idx, (choice, label, btn_type) in enumerate(btn_specs):
+        columns.append(
+            {
+                "tag": "column",
+                "width": "auto",
+                "elements": [
+                    {
+                        "tag": "button",
+                        "element_id": validate_element_id(f"sc_btn_{idx}"),
+                        "text": {"tag": "plain_text", "content": label[:24]},
+                        "type": btn_type,
+                        "value": {
+                            "hermes_route": "slash_confirm",
+                            "confirm_id": confirm_id,
+                            "session_key": session_key,
+                            "choice": choice,
+                            "title": resolved_title[:60],
+                        },
+                    }
+                ],
+            }
+        )
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "config": {"width_mode": "fill", "update_multi": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": resolved_title[:100]},
+            "template": "orange",
+        },
+        "body": {
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "element_id": validate_element_id("sc_body"),
+                    "content": prepare_card_markdown(message or resolved_title),
+                },
+                {
+                    "tag": "column_set",
+                    "element_id": validate_element_id("sc_actions"),
+                    "horizontal_spacing": "8px",
+                    "columns": columns,
+                },
+            ]
+        },
+    }
+    return sanitize_card_schema2(card)
+
+
+def build_slash_confirm_resolved_card(
+    *,
+    title: str,
+    decision_label: str,
+    actor_id: str,
+    cancelled: bool = False,
+    result_text: str = "",
+    lang: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build buttonless terminal Card 2.0 for a settled slash confirmation."""
+    icon = "🚫" if cancelled else "✅"
+    template = "grey" if cancelled else "green"
+    lines = [
+        f"{t('approval_decision_label', lang)} {icon} {decision_label}",
+        f"{t('actor_label', lang)} `{actor_id or 'unknown'}`",
+    ]
+    if result_text and result_text.strip():
+        lines.append("")
+        lines.append(prepare_card_markdown(result_text.strip()))
+    resolved_title = t("slash_confirm_resolved_title", lang, icon=icon, decision=decision_label)
+    if title:
+        summary = f"{title[:30]}: {decision_label}"
+    else:
+        summary = decision_label
+    return build_static_card(
+        "\n".join(lines),
+        title=resolved_title,
+        template=template,
+        summary=summary[:60],
+        prepare_markdown=False,
+    )
+
+
+def build_vault_code_card(
+    *,
+    prompt_id: str,
+    site: str,
+    hint: str = "",
+    lang: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a top-level Card 2.0 form prompt for one-time 2FA/OTP entry."""
+    body_lines = [t("vault_code_site_label", lang, site=(site or "unknown")[:120])]
+    if hint and hint.strip():
+        body_lines.append(t("vault_code_hint_label", lang, hint=hint.strip()[:300]))
+    body_lines.append(f"<font color='grey'>{t('vault_code_security_note', lang)}</font>")
+
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "config": {"width_mode": "fill", "update_multi": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": t("vault_code_card_title", lang)},
+            "template": "indigo",
+        },
+        "body": {
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "element_id": validate_element_id("vc_info"),
+                    "content": "\n\n".join(body_lines),
+                },
+                {
+                    "tag": "form",
+                    "element_id": validate_element_id("vault_code_form"),
+                    "name": "vault_code_form",
+                    "elements": [
+                        {
+                            "tag": "input",
+                            "element_id": validate_element_id("vc_input"),
+                            "name": "vault_code_value",
+                            "input_type": "password",
+                            "placeholder": {
+                                "tag": "plain_text",
+                                "content": t("vault_code_input_placeholder", lang),
+                            },
+                        },
+                        {
+                            "tag": "button",
+                            "element_id": validate_element_id("vc_submit"),
+                            "name": "vault_code_submit",
+                            "form_action_type": "submit",
+                            "action_type": "form_submit",
+                            "text": {"tag": "plain_text", "content": t("vault_code_submit_button", lang)},
+                            "type": "primary",
+                            "value": {
+                                "hermes_route": "vault_code",
+                                "prompt_id": prompt_id,
+                            },
+                        },
+                    ],
+                },
+            ]
+        },
+    }
+    return sanitize_card_schema2(card)
+
+
+def build_vault_code_resolved_card(
+    *,
+    site: str,
+    accepted: bool,
+    lang: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build buttonless terminal Card 2.0 for a completed/expired vault code prompt (never echoes code)."""
+    if accepted:
+        return build_static_card(
+            t("vault_code_submitted_body", lang, site=(site or "unknown")[:120]),
+            title=t("vault_code_submitted_title", lang),
+            template="green",
+            summary=t("vault_code_submitted_title", lang)[:60],
+            prepare_markdown=False,
+        )
+    return build_clarify_retired_card(t("vault_code_expired_body", lang), lang=lang)
+
+
+def build_update_prompt_card(
+    *,
+    prompt_id: str,
+    prompt_text: str,
+    default: str = "",
+    lang: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a Yes/No Card 2.0 prompt for ``hermes update --gateway``."""
+    hint = t("update_prompt_default_hint", lang, default=default.strip()) if (default and default.strip()) else ""
+    body_md = f"{prepare_card_markdown(prompt_text or '')}{hint}".strip() or " "
+    columns = [
+        {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+                {
+                    "tag": "button",
+                    "element_id": validate_element_id("upd_btn_y"),
+                    "text": {"tag": "plain_text", "content": t("update_prompt_yes", lang)[:24]},
+                    "type": "primary",
+                    "value": {
+                        "hermes_route": "update_prompt",
+                        "prompt_id": prompt_id,
+                        "answer": "y",
+                    },
+                }
+            ],
+        },
+        {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+                {
+                    "tag": "button",
+                    "element_id": validate_element_id("upd_btn_n"),
+                    "text": {"tag": "plain_text", "content": t("update_prompt_no", lang)[:24]},
+                    "type": "default",
+                    "value": {
+                        "hermes_route": "update_prompt",
+                        "prompt_id": prompt_id,
+                        "answer": "n",
+                    },
+                }
+            ],
+        },
+    ]
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "config": {"width_mode": "fill", "update_multi": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": t("update_prompt_card_title", lang)},
+            "template": "blue",
+        },
+        "body": {
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "element_id": validate_element_id("upd_body"),
+                    "content": body_md,
+                },
+                {
+                    "tag": "column_set",
+                    "element_id": validate_element_id("upd_actions"),
+                    "horizontal_spacing": "8px",
+                    "columns": columns,
+                },
+            ]
+        },
+    }
+    return sanitize_card_schema2(card)
+
+
+def build_update_prompt_resolved_card(
+    *,
+    answer: str,
+    actor_id: str,
+    lang: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build buttonless terminal Card 2.0 for an answered gateway update prompt."""
+    label = t("update_prompt_yes", lang) if answer == "y" else t("update_prompt_no", lang)
+    return build_static_card(
+        t("update_prompt_answered_body", lang, answer=label, actor=actor_id or "unknown"),
+        title=t("update_prompt_answered_title", lang, answer=label),
+        template="green" if answer == "y" else "grey",
+        summary=t("update_prompt_answered_title", lang, answer=label)[:60],
+        prepare_markdown=False,
+    )

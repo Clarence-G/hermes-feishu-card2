@@ -413,6 +413,150 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "You are not authorized to perform this action.",
         "zh": "您无权执行此操作。",
     },
+    # Slash-command confirmation cards
+    "slash_confirm_default_title": {
+        "en": "⚠️ Confirm Command",
+        "zh": "⚠️ 命令执行确认",
+    },
+    "slash_confirm_once": {
+        "en": "Approve Once",
+        "zh": "允许一次",
+    },
+    "slash_confirm_always": {
+        "en": "Always Approve",
+        "zh": "始终允许",
+    },
+    "slash_confirm_cancel": {
+        "en": "Cancel",
+        "zh": "取消",
+    },
+    "slash_confirm_resolved_title": {
+        "en": "{icon} Confirmation: {decision}",
+        "zh": "{icon} 确认结果：{decision}",
+    },
+    "slash_confirm_expired_notice": {
+        "en": "This confirmation has expired or was already handled.",
+        "zh": "该确认请求已过期或已被处理。",
+    },
+    "slash_confirm_expired_toast": {
+        "en": "Confirmation already resolved or expired.",
+        "zh": "该确认已处理或已过期",
+    },
+    "slash_confirm_result_toast": {
+        "en": "Confirmed: {decision}",
+        "zh": "已处理：{decision}",
+    },
+    # Browser vault 2FA/OTP code prompt cards
+    "vault_code_card_title": {
+        "en": "🔐 Verification Code Required",
+        "zh": "🔐 需要输入验证码",
+    },
+    "vault_code_site_label": {
+        "en": "**Site:** `{site}`",
+        "zh": "**站点：** `{site}`",
+    },
+    "vault_code_hint_label": {
+        "en": "**Prompt:** {hint}",
+        "zh": "**提示：** {hint}",
+    },
+    "vault_code_security_note": {
+        "en": "Only the requesting user may submit this code. The value is never echoed back to chat or logged.",
+        "zh": "仅发起会话的本人可提交；验证码不会回显到聊天记录或写入日志。",
+    },
+    "vault_code_input_placeholder": {
+        "en": "Enter verification code",
+        "zh": "请输入验证码",
+    },
+    "vault_code_submit_button": {
+        "en": "Submit Code",
+        "zh": "提交验证码",
+    },
+    "vault_code_empty_toast": {
+        "en": "Please enter a verification code first.",
+        "zh": "请先输入验证码",
+    },
+    "vault_code_not_author_toast": {
+        "en": "Only the user who triggered this sign-in can enter the code.",
+        "zh": "仅发起本次登录的本人可以输入验证码",
+    },
+    "vault_code_submitted_title": {
+        "en": "✅ Verification Code Submitted",
+        "zh": "✅ 验证码已提交",
+    },
+    "vault_code_submitted_body": {
+        "en": "Verification code for `{site}` was securely delivered (value hidden).",
+        "zh": "`{site}` 的验证码已安全提交（内容已隐藏）。",
+    },
+    "vault_code_submitted_toast": {
+        "en": "Code submitted securely.",
+        "zh": "验证码已安全提交",
+    },
+    "vault_code_expired_body": {
+        "en": "This verification code prompt has expired or was already completed.",
+        "zh": "该验证码请求已过期或已完成。",
+    },
+    "vault_code_expired_toast": {
+        "en": "Verification prompt already ended.",
+        "zh": "验证码请求已结束",
+    },
+    # Gateway /update interactive prompt cards
+    "update_prompt_card_title": {
+        "en": "☤ Hermes Update Prompt",
+        "zh": "☤ Hermes 更新确认",
+    },
+    "update_prompt_default_hint": {
+        "en": "\n\n*Default:* `{default}`",
+        "zh": "\n\n*默认选项：* `{default}`",
+    },
+    "update_prompt_yes": {
+        "en": "Yes",
+        "zh": "是 (Yes)",
+    },
+    "update_prompt_no": {
+        "en": "No",
+        "zh": "否 (No)",
+    },
+    "update_prompt_answered_title": {
+        "en": "☤ Update Prompt Answered: {answer}",
+        "zh": "☤ 更新确认已回复：{answer}",
+    },
+    "update_prompt_answered_body": {
+        "en": "**Response:** {answer}\n**Operator:** `{actor}`",
+        "zh": "**回复：** {answer}\n**操作人：** `{actor}`",
+    },
+    "update_prompt_sent_toast": {
+        "en": "Sent '{answer}' to updater.",
+        "zh": "已向更新程序发送「{answer}」",
+    },
+    "update_prompt_stale_toast": {
+        "en": "This update prompt is no longer active.",
+        "zh": "该更新提示已失效或已被处理",
+    },
+    "update_prompt_write_error_toast": {
+        "en": "Failed to deliver response to updater.",
+        "zh": "写入更新响应失败，请稍后重试",
+    },
+    # Streaming stop button & live lifecycle hook notices
+    "stream_stop_button": {
+        "en": "⏹ Stop",
+        "zh": "⏹ 停止生成",
+    },
+    "stream_stop_triggered_toast": {
+        "en": "Stopping generation...",
+        "zh": "正在停止生成…",
+    },
+    "stream_stop_already_done_toast": {
+        "en": "This reply has already finished.",
+        "zh": "该回复已生成完毕",
+    },
+    "hook_compaction_notice": {
+        "en": "🗜️ Context compacted",
+        "zh": "🗜️ 上下文已自动压缩",
+    },
+    "hook_approval_waiting": {
+        "en": "⏸️ Waiting for command approval...",
+        "zh": "⏸️ 正在等待命令执行审批…",
+    },
     "callback_timeout_error": {
         "en": "Action timed out or failed. Please try again later.",
         "zh": "操作处理超时或异常，请稍后重试",

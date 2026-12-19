@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import sys
+import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -27,7 +28,12 @@ except ImportError:  # pragma: no cover - backward compatibility with older Herm
         CANCELLED = "cancelled"
 from gateway.platforms.helpers import MessageDeduplicator
 
-from .card_actions import ActivePickerState, CardActionRouter
+from .card_actions import (
+    ActivePickerState,
+    ActiveSlashConfirmState,
+    ActiveVaultCodeState,
+    CardActionRouter,
+)
 from .card_budget import split_markdown_for_cards
 from .card_builder import (
     build_approval_card,
@@ -35,7 +41,10 @@ from .card_builder import (
     build_clarify_card,
     build_clarify_retired_card,
     build_model_picker_card,
+    build_slash_confirm_card,
     build_static_card,
+    build_update_prompt_card,
+    build_vault_code_card,
 )
 from .card_stream import (
     CardStreamManager,
@@ -1611,6 +1620,105 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if res.success and res.message_id:
             state.message_id = res.message_id
         return res
+
+    async def send_slash_confirm(
+        self,
+        chat_id: str,
+        title: str,
+        message: str,
+        session_key: str,
+        confirm_id: str,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        """Send three-button Card 2.0 confirmation prompt for sensitive slash commands."""
+        lang = self.behavior_settings.language
+        resolved_title = (title or "").strip() or t("slash_confirm_default_title", lang)
+        state = ActiveSlashConfirmState(
+            confirm_id=confirm_id,
+            session_key=session_key,
+            chat_id=chat_id,
+            title=resolved_title,
+        )
+        self._action_router.register_slash_confirm(state)
+        card = build_slash_confirm_card(
+            confirm_id=confirm_id,
+            session_key=session_key,
+            title=resolved_title,
+            message=message,
+            lang=lang,
+        )
+        meta = dict(metadata or {})
+        if meta.get("chat_type"):
+            self.remember_chat_type(chat_id, meta.get("chat_type"))
+        meta["card_json"] = json.dumps(card, ensure_ascii=False)
+        res = await self.send(chat_id, message or resolved_title, metadata=meta)
+        if res.success and res.message_id:
+            state.message_id = res.message_id
+        return res
+
+    async def send_vault_code_prompt(
+        self,
+        chat_id: str,
+        site: str,
+        hint: str,
+        *,
+        user_id: str,
+        submit: Callable[[str], bool],
+        timeout_s: float = 300.0,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        """Send an author-only Card 2.0 form prompt for one-time 2FA/OTP entry."""
+        lang = self.behavior_settings.language
+        prompt_id = f"vc_{uuid.uuid4().hex[:12]}"
+        ttl = max(15.0, float(timeout_s or 300.0))
+        state = ActiveVaultCodeState(
+            prompt_id=prompt_id,
+            chat_id=chat_id,
+            user_id=str(user_id or "").strip(),
+            site=str(site or "").strip(),
+            submit=submit,
+            expires_at=time.monotonic() + ttl,
+        )
+        self._action_router.register_vault_code(state)
+        card = build_vault_code_card(
+            prompt_id=prompt_id,
+            site=state.site,
+            hint=hint or "",
+            lang=lang,
+        )
+        meta = dict(metadata or {})
+        if meta.get("chat_type"):
+            self.remember_chat_type(chat_id, meta.get("chat_type"))
+        meta["card_json"] = json.dumps(card, ensure_ascii=False)
+        res = await self.send(chat_id, t("vault_code_card_title", lang), metadata=meta)
+        if res.success and res.message_id:
+            state.message_id = res.message_id
+        return res
+
+    async def send_update_prompt(
+        self,
+        chat_id: str,
+        prompt: str,
+        default: str = "",
+        session_key: str = "",
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        """Send a Yes/No Card 2.0 prompt for ``hermes update --gateway``."""
+        del session_key  # tracked by single active prompt_id + chat_id
+        lang = self.behavior_settings.language
+        prompt_id = f"upd_{uuid.uuid4().hex[:12]}"
+        self._action_router.register_update_prompt(prompt_id, chat_id)
+        card = build_update_prompt_card(
+            prompt_id=prompt_id,
+            prompt_text=prompt,
+            default=default,
+            lang=lang,
+        )
+        meta = dict(metadata or {})
+        if meta.get("chat_type"):
+            self.remember_chat_type(chat_id, meta.get("chat_type"))
+        meta["card_json"] = json.dumps(card, ensure_ascii=False)
+        return await self.send(chat_id, prompt or t("update_prompt_card_title", lang), metadata=meta)
 
     async def send_image(
         self,

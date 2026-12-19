@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from gateway.approval_actor import (
@@ -22,6 +24,23 @@ except ImportError:  # pragma: no cover - backward compatibility with older Herm
     def approval_is_list_only(_session_key: str, _request_id: Optional[str]) -> bool:
         return False
 
+try:
+    from gateway.approval_actor import slash_confirm_refusal
+except ImportError:  # pragma: no cover - backward compatibility with older Hermes versions
+    def slash_confirm_refusal(*_args: Any, **_kwargs: Any) -> Optional[str]:
+        return None
+
+try:
+    from gateway.approval_actor import update_prompt_refusal
+except ImportError:  # pragma: no cover - backward compatibility with older Hermes versions
+    def update_prompt_refusal(*_args: Any, **_kwargs: Any) -> Optional[str]:
+        return None
+
+try:
+    from approval.slash_confirm import resolve as resolve_slash_confirm
+except ImportError:  # pragma: no cover - backward compatibility with older Hermes versions
+    resolve_slash_confirm = None
+
 from gateway.platforms.event import MessageEvent, MessageType, SessionSource
 from tools.approval import resolve_gateway_approval_card
 from tools.clarify_gateway import get_pending, mark_awaiting_text, resolve_gateway_clarify
@@ -33,6 +52,9 @@ from .card_builder import (
     build_clarify_retired_card,
     build_model_picker_card,
     build_picker_resolved_card,
+    build_slash_confirm_resolved_card,
+    build_update_prompt_resolved_card,
+    build_vault_code_resolved_card,
 )
 from .config import DEFAULT_LANGUAGE
 from .i18n import get_approval_choice_label, t
@@ -67,6 +89,26 @@ class ActivePickerState:
     current_provider: str = ""
     selected_provider: str = ""
     page: int = 0
+    message_id: str = ""
+
+
+@dataclass
+class ActiveSlashConfirmState:
+    confirm_id: str
+    session_key: str
+    chat_id: str
+    title: str
+    message_id: str = ""
+
+
+@dataclass
+class ActiveVaultCodeState:
+    prompt_id: str
+    chat_id: str
+    user_id: str
+    site: str
+    submit: Callable[[str], bool]
+    expires_at: float
     message_id: str = ""
 
 
@@ -164,12 +206,17 @@ class CardActionRouter:
 
     _MAX_APPROVAL_ENTRIES = 512
     _MAX_CLARIFY_ENTRIES = 512
+    _MAX_SLASH_CONFIRM_ENTRIES = 256
+    _MAX_VAULT_CODE_ENTRIES = 128
 
     def __init__(self, adapter: Any) -> None:
         self._adapter = adapter
         self._pickers: dict[str, ActivePickerState] = {}
         self._clarify_messages: OrderedDict[str, tuple[str, str, str]] = OrderedDict()  # clarify_id -> (message_id, question, chat_id)
         self._approvals: OrderedDict[str, tuple[str, str]] = OrderedDict()  # request_id/session_key -> (command summary, chat_id)
+        self._slash_confirms: OrderedDict[str, ActiveSlashConfirmState] = OrderedDict()
+        self._vault_codes: OrderedDict[str, ActiveVaultCodeState] = OrderedDict()
+        self._active_update_prompt: Optional[tuple[str, str]] = None  # (prompt_id, chat_id)
 
     @property
     def _language(self) -> str:
@@ -231,6 +278,27 @@ class CardActionRouter:
             if oldest != state.picker_id:
                 self._pickers.pop(oldest, None)
 
+    def register_slash_confirm(self, state: ActiveSlashConfirmState) -> None:
+        if not state.confirm_id:
+            return
+        self._slash_confirms[state.confirm_id] = state
+        self._slash_confirms.move_to_end(state.confirm_id)
+        while len(self._slash_confirms) > self._MAX_SLASH_CONFIRM_ENTRIES:
+            self._slash_confirms.popitem(last=False)
+
+    def register_vault_code(self, state: ActiveVaultCodeState) -> None:
+        now = time.monotonic()
+        for pid, entry in list(self._vault_codes.items()):
+            if entry.expires_at <= now:
+                self._vault_codes.pop(pid, None)
+        self._vault_codes[state.prompt_id] = state
+        self._vault_codes.move_to_end(state.prompt_id)
+        while len(self._vault_codes) > self._MAX_VAULT_CODE_ENTRIES:
+            self._vault_codes.popitem(last=False)
+
+    def register_update_prompt(self, prompt_id: str, chat_id: str) -> None:
+        self._active_update_prompt = (prompt_id, str(chat_id or "").strip())
+
     def _resolve_chat_type(self, chat_id: str) -> str:
         cid = str(chat_id or "").strip()
         if cid.startswith("ou_"):
@@ -267,6 +335,12 @@ class CardActionRouter:
             return self._handle_clarify(ctx)
         if route == "picker":
             return self._handle_picker(ctx)
+        if route == "slash_confirm":
+            return self._handle_slash_confirm(ctx)
+        if route == "vault_code":
+            return self._handle_vault_code(ctx)
+        if route == "update_prompt":
+            return self._handle_update_prompt(ctx)
         return self._handle_custom_or_form(ctx)
 
     def _handle_approval(self, ctx: CardCallbackContext) -> Any:
@@ -543,6 +617,227 @@ class CardActionRouter:
                 loop.create_task(_invoke())
             else:
                 asyncio.run_coroutine_threadsafe(_invoke(), loop)
+
+    def _handle_slash_confirm(self, ctx: CardCallbackContext) -> Any:
+        lang = self._language
+        confirm_id = str(ctx.action_value.get("confirm_id") or "").strip()
+        choice = str(ctx.action_value.get("choice") or "cancel").strip().lower()
+        if choice not in {"once", "always", "cancel"}:
+            choice = "cancel"
+        state = self._slash_confirms.get(confirm_id) if confirm_id else None
+        session_key = state.session_key if state is not None else str(ctx.action_value.get("session_key") or "")
+        expected_chat_id = state.chat_id if state is not None else ""
+        title = state.title if state is not None else str(ctx.action_value.get("title") or "")
+
+        if expected_chat_id and ctx.chat_id and ctx.chat_id != expected_chat_id:
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
+        if not admitted:
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        refusal = slash_confirm_refusal(
+            session_key,
+            confirm_id,
+            ctx.clicker_id,
+            extra=self._adapter_extra(),
+            admitted=admitted,
+        )
+        if refusal:
+            return build_callback_response(toast_text=refusal_text(refusal), toast_type="warning")
+
+        if state is None and not session_key:
+            return build_callback_response(
+                card_dict=build_clarify_retired_card(t("slash_confirm_expired_notice", lang), lang=lang),
+                toast_text=t("slash_confirm_expired_toast", lang),
+                toast_type="warning",
+            )
+
+        self._slash_confirms.pop(confirm_id, None)
+        decision_key = {
+            "once": "slash_confirm_once",
+            "always": "slash_confirm_always",
+            "cancel": "slash_confirm_cancel",
+        }[choice]
+        decision_label = t(decision_key, lang)
+        cancelled = choice == "cancel"
+
+        if callable(resolve_slash_confirm):
+            self._schedule_slash_confirm_resolve(
+                session_key=session_key,
+                confirm_id=confirm_id,
+                choice=choice,
+                title=title,
+                decision_label=decision_label,
+                actor_id=ctx.clicker_id,
+                cancelled=cancelled,
+                message_id=(state.message_id if state is not None else "") or ctx.open_message_id,
+            )
+
+        card = build_slash_confirm_resolved_card(
+            title=title,
+            decision_label=decision_label,
+            actor_id=ctx.clicker_id,
+            cancelled=cancelled,
+            lang=lang,
+        )
+        return build_callback_response(
+            card_dict=card,
+            toast_text=t("slash_confirm_result_toast", lang, decision=decision_label),
+            toast_type="info" if cancelled else "success",
+        )
+
+    def _schedule_slash_confirm_resolve(
+        self,
+        *,
+        session_key: str,
+        confirm_id: str,
+        choice: str,
+        title: str,
+        decision_label: str,
+        actor_id: str,
+        cancelled: bool,
+        message_id: str,
+    ) -> None:
+        if not callable(resolve_slash_confirm):
+            return
+        lang = self._language
+        loop: Optional[asyncio.AbstractEventLoop] = getattr(self._adapter, "_main_loop", None)
+
+        async def _invoke() -> None:
+            try:
+                res = await resolve_slash_confirm(session_key, confirm_id, choice)
+            except Exception as exc:
+                logger.warning("[feishu_card2] slash_confirm resolve error: %s", exc, exc_info=True)
+                return
+            if not message_id or getattr(self._adapter, "transport", None) is None:
+                return
+            if res is None:
+                retired = build_clarify_retired_card(t("slash_confirm_expired_notice", lang), lang=lang)
+                try:
+                    await self._adapter.transport.patch_message(message_id, json.dumps(retired, ensure_ascii=False))
+                except Exception as exc:
+                    logger.debug("[feishu_card2] slash_confirm retired patch failed: %s", exc)
+                return
+            if isinstance(res, str) and res.strip():
+                updated = build_slash_confirm_resolved_card(
+                    title=title,
+                    decision_label=decision_label,
+                    actor_id=actor_id,
+                    cancelled=cancelled,
+                    result_text=res.strip(),
+                    lang=lang,
+                )
+                try:
+                    await self._adapter.transport.patch_message(message_id, json.dumps(updated, ensure_ascii=False))
+                except Exception as exc:
+                    logger.debug("[feishu_card2] slash_confirm result patch failed: %s", exc)
+
+        if loop is not None and not loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                loop.create_task(_invoke())
+            else:
+                asyncio.run_coroutine_threadsafe(_invoke(), loop)
+
+    def _handle_vault_code(self, ctx: CardCallbackContext) -> Any:
+        lang = self._language
+        prompt_id = str(ctx.action_value.get("prompt_id") or "").strip()
+        admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
+        if not admitted:
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        state = self._vault_codes.get(prompt_id) if prompt_id else None
+        if state is None or state.expires_at <= time.monotonic():
+            if prompt_id:
+                self._vault_codes.pop(prompt_id, None)
+            return build_callback_response(
+                card_dict=build_vault_code_resolved_card(site="", accepted=False, lang=lang),
+                toast_text=t("vault_code_expired_toast", lang),
+                toast_type="warning",
+            )
+
+        if state.chat_id and ctx.chat_id and ctx.chat_id != state.chat_id:
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        if state.user_id and ctx.clicker_id != state.user_id:
+            return build_callback_response(
+                toast_text=t("vault_code_not_author_toast", lang),
+                toast_type="warning",
+            )
+
+        form = ctx.form_value or {}
+        code = str(form.get("vault_code_value") or "").strip()
+        if not code:
+            return build_callback_response(
+                toast_text=t("vault_code_empty_toast", lang),
+                toast_type="warning",
+            )
+
+        self._vault_codes.pop(prompt_id, None)
+        try:
+            accepted = bool(state.submit(code))
+        except Exception as exc:
+            # Never log `code`!
+            logger.warning("[feishu_card2] vault code submit callback failed for site=%s: %s", state.site, exc)
+            accepted = False
+
+        card = build_vault_code_resolved_card(site=state.site, accepted=accepted, lang=lang)
+        return build_callback_response(
+            card_dict=card,
+            toast_text=t("vault_code_submitted_toast" if accepted else "vault_code_expired_toast", lang),
+            toast_type="success" if accepted else "warning",
+        )
+
+    def _handle_update_prompt(self, ctx: CardCallbackContext) -> Any:
+        lang = self._language
+        prompt_id = str(ctx.action_value.get("prompt_id") or "").strip()
+        answer = str(ctx.action_value.get("answer") or "").strip().lower()
+        if answer not in {"y", "n"}:
+            return build_callback_response(toast_text=t("update_prompt_stale_toast", lang), toast_type="warning")
+
+        admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
+        if not admitted:
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        refusal = update_prompt_refusal(ctx.clicker_id, extra=self._adapter_extra())
+        if refusal:
+            return build_callback_response(toast_text=refusal_text(refusal), toast_type="warning")
+
+        active = self._active_update_prompt
+        if active is None or active[0] != prompt_id:
+            return build_callback_response(
+                card_dict=build_clarify_retired_card(t("update_prompt_stale_toast", lang), lang=lang),
+                toast_text=t("update_prompt_stale_toast", lang),
+                toast_type="warning",
+            )
+        if active[1] and ctx.chat_id and ctx.chat_id != active[1]:
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        try:
+            from hermes_constants import get_hermes_home
+
+            response_path = Path(get_hermes_home()) / ".update_response"
+            tmp = response_path.with_suffix(".tmp")
+            tmp.write_text(answer, encoding="utf-8")
+            tmp.replace(response_path)
+        except Exception as exc:
+            logger.warning("[feishu_card2] Failed writing .update_response: %s", exc)
+            return build_callback_response(
+                toast_text=t("update_prompt_write_error_toast", lang),
+                toast_type="warning",
+            )
+
+        self._active_update_prompt = None
+        card = build_update_prompt_resolved_card(answer=answer, actor_id=ctx.clicker_id, lang=lang)
+        return build_callback_response(
+            card_dict=card,
+            toast_text=t("update_prompt_sent_toast", lang, answer=answer),
+            toast_type="success",
+        )
 
     def _handle_custom_or_form(self, ctx: CardCallbackContext) -> Any:
         lang = self._language
