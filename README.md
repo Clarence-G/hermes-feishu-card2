@@ -116,6 +116,18 @@ hermes config set plugins.entries.feishu-card2.settings.thinking_preview_lines 2
 > - To stream model reasoning deltas into the thinking panel, also enable:
 >   `hermes config set plugins.stream_reasoning_deltas true`
 
+## Configuration: Processing Status Reactions
+
+The bot reacts to your inbound message while it is being processed — on by default, the same acknowledgement the built-in `feishu` adapter gives; set `false` to opt out:
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `processing_reactions` | `true` | React `Typing` to the inbound message while Hermes works on it, remove it on completion, and react `CrossMark` on failure (`SUCCESS`/`CANCELLED` leave the message unreacted) |
+
+```bash
+hermes config set plugins.entries.feishu-card2.settings.processing_reactions false
+```
+
 ## Security & Behavior Disclosure
 
 - **External network connections**: Establishes a background WebSocket long connection (`lark-oapi`) and persistent HTTPS REST connections (`httpx.AsyncClient`) to `open.feishu.cn` (or `open.larksuite.com`, or a user-configured HTTPS domain) for bot probing, CardKit v1 streaming, IM messaging, interactive callbacks, and inbound/outbound media transfers.
@@ -209,6 +221,7 @@ hermes config set plugins.entries.feishu-card2.settings.show_thinking true
 hermes config set plugins.entries.feishu-card2.settings.show_tool_timeline true
 hermes config set plugins.entries.feishu-card2.settings.throttle_ms 200
 hermes config set plugins.entries.feishu-card2.settings.require_mention_in_group true
+hermes config set plugins.entries.feishu-card2.settings.processing_reactions false  # 处理状态表情回复（默认开启，与内置 feishu 通道一致；设 false 关闭。处理中回复 Typing，失败时换为 CrossMark）
 hermes config set plugins.entries.feishu-card2.settings.language zh   # 可选："en"（默认）或 "zh"（简体中文）
 hermes config set plugins.entries.feishu-card2.settings.tool_preview_chars 80       # 每条工具预览最大字符数（0 = 不限）
 hermes config set plugins.entries.feishu-card2.settings.tool_preview_max_params 2   # 无主参数时最多展示几个参数（0 = 全部）

@@ -111,3 +111,8 @@ config_schema:
     default: 2
     label: "Live thinking preview lines (fixed-window)"
     description: "Maximum text lines clamped for the live thinking preview inside the fixed-window panel during streaming (1-6)"
+  processing_reactions:
+    type: bool
+    default: true
+    label: "Processing status reactions (Typing/CrossMark)"
+    description: "When enabled, reacts Typing to the inbound message while it is being processed and swaps to CrossMark on failure; success leaves the message unreacted"
