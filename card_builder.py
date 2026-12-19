@@ -117,7 +117,7 @@ def build_stop_button_bar(
     thread_id: Optional[str] = None,
     lang: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Build a compact single-button row embedded on active streaming cards to abort generation."""
+    """Build a subtle right-aligned tiny button row embedded on active streaming cards."""
     return {
         "tag": "column_set",
         "element_id": EL_STOP_BAR,
@@ -125,14 +125,17 @@ def build_stop_button_bar(
         "columns": [
             {
                 "tag": "column",
-                "width": "auto",
+                "width": "weighted",
+                "weight": 1,
+                "horizontal_align": "right",
+                "vertical_align": "center",
                 "elements": [
                     {
                         "tag": "button",
                         "element_id": EL_STOP_BTN,
                         "text": {"tag": "plain_text", "content": t("stream_stop_button", lang)[:24]},
-                        "type": "danger_text",
-                        "size": "small",
+                        "type": "default",
+                        "size": "tiny",
                         "value": {
                             "hermes_route": "stream_stop",
                             "chat_id": str(chat_id or ""),

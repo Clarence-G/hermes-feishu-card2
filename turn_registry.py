@@ -54,6 +54,14 @@ class TurnContextRegistry:
         self._by_session_key: dict[str, Any] = _state.setdefault("by_session_key", {})
         self._by_turn_id: dict[str, Any] = _state.setdefault("by_turn_id", {})
         self._created_at: dict[int, float] = _state.setdefault("created_at", {})
+        # Detached background subagent tracking: survives parent card finalize so subagent_stop
+        # can backfill the parent card in-place and isolate child tool calls from the parent panel.
+        self._active_child_sessions: dict[str, tuple[Any, float]] = _state.setdefault("active_child_sessions", {})
+        # Short-lived (chat_id, thread_id) -> (parent_card_message_id, ts) anchor so the follow-up
+        # delegation result card automatically quotes the original dispatch card.
+        self._pending_subagent_anchors: dict[tuple[str, str], tuple[str, float]] = _state.setdefault(
+            "pending_subagent_anchors", {}
+        )
 
     def register_stream(
         self,
@@ -224,8 +232,89 @@ class TurnContextRegistry:
                 return matched
         return None
 
+    def record_subagent_reply_anchor(
+        self,
+        chat_id: str,
+        thread_id: Optional[str],
+        card_message_id: str,
+    ) -> None:
+        cid = str(chat_id or "").strip()
+        mid = str(card_message_id or "").strip()
+        if not cid or not mid:
+            return
+        with self._lock:
+            now = time.monotonic()
+            for k, (_m, ts) in list(self._pending_subagent_anchors.items()):
+                if now - ts > 60.0:
+                    self._pending_subagent_anchors.pop(k, None)
+            self._pending_subagent_anchors[(cid, str(thread_id or "").strip())] = (mid, now)
+
+    def pop_subagent_reply_anchor(
+        self,
+        chat_id: str,
+        thread_id: Optional[str] = None,
+        *,
+        window_s: float = 60.0,
+    ) -> Optional[str]:
+        cid = str(chat_id or "").strip()
+        if not cid:
+            return None
+        key = (cid, str(thread_id or "").strip())
+        with self._lock:
+            entry = self._pending_subagent_anchors.pop(key, None)
+            if entry is None:
+                return None
+            mid, ts = entry
+            if time.monotonic() - ts > window_s:
+                return None
+            return mid
+
+    def _is_isolated_child_tool_event(self, kwargs: dict[str, Any]) -> bool:
+        """Return True if a tool hook belongs to a tracked child subagent rather than the parent turn."""
+        sid = str(kwargs.get("session_id") or get_session_env("HERMES_SESSION_ID", "") or "").strip()
+        if not sid:
+            return False
+        with self._lock:
+            self._evict_expired_locked()
+            return sid in self._active_child_sessions and sid not in self._by_session_id
+
     def dispatch_hook(self, hook_name: str, kwargs: dict[str, Any]) -> None:
         """Process Hermes plugin lifecycle hooks cleanly without side effects on other platforms."""
+        if hook_name in {"on_tool_start", "pre_tool_call", "post_tool_call"} and self._is_isolated_child_tool_event(kwargs):
+            return None
+
+        if hook_name == "subagent_stop":
+            child_sid = str(kwargs.get("child_session_id") or kwargs.get("child_subagent_id") or "").strip()
+            session = None
+            with self._lock:
+                self._evict_expired_locked()
+                if child_sid and child_sid in self._active_child_sessions:
+                    session, _ts = self._active_child_sessions.pop(child_sid)
+            if session is None:
+                session = self.lookup_for_hook(kwargs, is_stream_hook=False)
+            if session is None:
+                return None
+            card_mid = str(getattr(session, "card_message_id", "") or "").strip()
+            chat_id = str(getattr(session, "chat_id", "") or "").strip()
+            thread_id = getattr(session, "thread_id", None)
+            if chat_id and card_mid:
+                self.record_subagent_reply_anchor(chat_id, thread_id, card_mid)
+            tool_history = kwargs.get("tool_call_history")
+            tool_count = len(tool_history) if isinstance(tool_history, (list, tuple)) else 0
+            fn = getattr(session, "record_subagent_stop", None)
+            if callable(fn):
+                _schedule_on_session_loop(
+                    session,
+                    fn(
+                        role=str(kwargs.get("child_role") or "subagent"),
+                        child_id=child_sid,
+                        status=str(kwargs.get("child_status") or "completed"),
+                        duration_ms=kwargs.get("duration_ms"),
+                        tool_count=tool_count,
+                    ),
+                )
+            return None
+
         is_stream_hook = hook_name in {"on_stream_start", "on_stream_delta", "on_stream_end"}
         session = self.lookup_for_hook(kwargs, is_stream_hook=is_stream_hook)
         if session is None:
@@ -263,6 +352,14 @@ class TurnContextRegistry:
             return None
 
         if hook_name == "subagent_start":
+            child_id = str(kwargs.get("child_session_id") or kwargs.get("child_subagent_id") or "").strip()
+            parent_sid = str(kwargs.get("parent_session_id") or "").strip()
+            if child_id and child_id != parent_sid:
+                with self._lock:
+                    self._active_child_sessions[child_id] = (session, time.monotonic())
+                    if len(self._active_child_sessions) > 128:
+                        oldest_key = min(self._active_child_sessions, key=lambda k: self._active_child_sessions[k][1])
+                        self._active_child_sessions.pop(oldest_key, None)
             fn = getattr(session, "record_subagent_start", None)
             if callable(fn):
                 _schedule_on_session_loop(
@@ -270,21 +367,7 @@ class TurnContextRegistry:
                     fn(
                         role=str(kwargs.get("child_role") or "subagent"),
                         goal=str(kwargs.get("child_goal") or ""),
-                        child_id=str(kwargs.get("child_session_id") or kwargs.get("child_subagent_id") or ""),
-                    ),
-                )
-            return None
-
-        if hook_name == "subagent_stop":
-            fn = getattr(session, "record_subagent_stop", None)
-            if callable(fn):
-                _schedule_on_session_loop(
-                    session,
-                    fn(
-                        role=str(kwargs.get("child_role") or "subagent"),
-                        child_id=str(kwargs.get("child_session_id") or kwargs.get("child_subagent_id") or ""),
-                        status=str(kwargs.get("child_status") or "completed"),
-                        duration_ms=kwargs.get("duration_ms"),
+                        child_id=child_id,
                     ),
                 )
             return None
@@ -325,6 +408,12 @@ class TurnContextRegistry:
 
     def _evict_expired_locked(self) -> None:
         now = time.monotonic()
+        for child_sid, (_sess, ts) in list(self._active_child_sessions.items()):
+            if now - ts > self._ttl_seconds:
+                self._active_child_sessions.pop(child_sid, None)
+        for anchor_key, (_mid, ts) in list(self._pending_subagent_anchors.items()):
+            if now - ts > 60.0:
+                self._pending_subagent_anchors.pop(anchor_key, None)
         expired_ids = [sid for sid, ts in self._created_at.items() if now - ts > self._ttl_seconds]
         if not expired_ids:
             return

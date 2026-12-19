@@ -748,6 +748,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 thread_id=thread_id,
             )
 
+        if not reply_to and not meta.get("_interim_send"):
+            anchored = get_turn_registry().pop_subagent_reply_anchor(chat_id, thread_id)
+            if anchored:
+                reply_to = anchored
+
         chunks = split_markdown_for_cards(content or "")
         sent_msg_ids: list[str] = []
         last_raw: Any = None

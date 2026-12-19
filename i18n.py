@@ -538,8 +538,16 @@ MESSAGES: dict[str, dict[str, str]] = {
     },
     # Streaming stop button & live lifecycle hook notices
     "stream_stop_button": {
-        "en": "⏹ Stop",
-        "zh": "⏹ 停止生成",
+        "en": "■ Stop",
+        "zh": "■ 停止",
+    },
+    "subagent_tools_one": {
+        "en": "1 tool",
+        "zh": "1 次工具",
+    },
+    "subagent_tools_many": {
+        "en": "{count} tools",
+        "zh": "{count} 次工具",
     },
     "stream_stop_triggered_toast": {
         "en": "Stopping generation...",

@@ -220,9 +220,18 @@ def _apply_thinking_cap(text: str, max_chars: int) -> str:
     return f"… {tail}"
 
 
+def _tool_status_icon(status: str) -> str:
+    if status == "done":
+        return "✅"
+    if status == "error":
+        return "❌"
+    if status == "background":
+        return "🔄"
+    return "⏳"
+
+
 def _format_tool_entry_line(entry: dict[str, str], *, preview_override: Optional[str] = None) -> str:
-    status = entry.get("status", "running")
-    icon = "✅" if status == "done" else ("❌" if status == "error" else "⏳")
+    icon = _tool_status_icon(entry.get("status", "running"))
     tool = entry.get("tool", "tool")
     preview = entry.get("preview", "") if preview_override is None else preview_override
     if preview:
@@ -246,8 +255,7 @@ def _flatten_thinking_preview(text: str, *, max_chars: int = 240) -> str:
 
 def _format_tool_slot_line(entry: dict[str, str], *, max_chars: int = 96) -> str:
     """Format one single-line tool entry for live fixed-window ``div`` slots."""
-    status = entry.get("status", "running")
-    icon = "✅" if status == "done" else ("❌" if status == "error" else "⏳")
+    icon = _tool_status_icon(entry.get("status", "running"))
     tool = entry.get("tool", "tool")
     preview = " ".join((entry.get("preview", "") or "").split())
     if not preview:
@@ -262,8 +270,7 @@ def _clip_tool_entry_line_utf8(entry: dict[str, str], max_bytes: int) -> str:
     full = _format_tool_entry_line(entry)
     if _utf8_bytes(full) <= max_bytes:
         return full
-    status = entry.get("status", "running")
-    icon = "✅" if status == "done" else ("❌" if status == "error" else "⏳")
+    icon = _tool_status_icon(entry.get("status", "running"))
     tool = entry.get("tool", "tool")
     base = f"- {icon} `{tool}`"
     prefix = f"{base} — `"
@@ -976,8 +983,12 @@ class CardStreamSession:
         child_id: str = "",
         status: str = "completed",
         duration_ms: Any = None,
+        tool_count: int = 0,
     ) -> None:
-        if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+        if not self.show_tool_timeline or self.state == StreamState.FALLBACK_STATIC:
+            return
+        is_closed_backfill = self.state == StreamState.CLOSED
+        if is_closed_backfill and not self.card_id:
             return
         self._clear_approval_notice_if_active()
         norm_status = str(status or "completed").strip().lower()
@@ -998,22 +1009,68 @@ class CardStreamSession:
             if queue and idx in queue:
                 queue.remove(idx)
 
-        dur_suffix = ""
+        meta_parts: list[str] = []
         try:
             ms = int(duration_ms) if duration_ms is not None else 0
             if ms >= 1000:
-                dur_suffix = _format_stats_duration(ms / 1000.0)
+                meta_parts.append(_format_stats_duration(ms / 1000.0))
         except (TypeError, ValueError):
-            dur_suffix = ""
+            pass
+        if isinstance(tool_count, int) and tool_count > 0:
+            if tool_count == 1:
+                meta_parts.append(t("subagent_tools_one", self.language))
+            else:
+                meta_parts.append(t("subagent_tools_many", self.language, count=tool_count))
+        meta_suffix = " · ".join(meta_parts)
 
         if idx is not None and 0 <= idx < len(self._tool_entries):
             self._tool_entries[idx]["status"] = new_status
-            if dur_suffix:
+            if meta_suffix:
                 existing = self._tool_entries[idx].get("preview", "")
-                self._tool_entries[idx]["preview"] = f"{existing} ({dur_suffix})" if existing else dur_suffix
+                self._tool_entries[idx]["preview"] = f"{existing} ({meta_suffix})" if existing else meta_suffix
         else:
-            self._tool_entries.append({"tool": label, "preview": dur_suffix, "status": new_status})
+            self._tool_entries.append({"tool": label, "preview": meta_suffix, "status": new_status})
+
+        if is_closed_backfill:
+            async with self._card_lock:
+                await self._refresh_closed_panel_locked()
+            return
         await self._maybe_flush_panel()
+
+    async def _refresh_closed_panel_locked(self) -> None:
+        """In-place update of a finalized card's collapsed panel when a background subagent finishes."""
+        if not self.card_id:
+            return
+        thinking_md, tools_md = self._prepare_panel_sections()
+        has_thinking = bool(self.show_thinking and thinking_md)
+        has_tools = bool(tools_md)
+        if not has_thinking and not has_tools:
+            return
+        panel = build_thinking_panel_element(
+            thinking_text=thinking_md,
+            tools_text=tools_md,
+            expanded=False,
+            include_thinking=has_thinking,
+            include_tools=has_tools,
+            lang=self.language,
+        )
+        if self._panel_inserted:
+            res = await self._put_element_safe(EL_THINKING_PANEL, panel)
+        else:
+            res = await self._post_elements_safe(
+                target_element_id=EL_MD_BODY,
+                elements=[panel],
+                insert_type="insert_before",
+            )
+            if res.ok:
+                self._panel_inserted = True
+        if not res.ok:
+            logger.debug(
+                "[feishu_card2] Background subagent panel backfill skipped (card=%s code=%s msg=%s)",
+                self.card_id,
+                getattr(res, "code", None),
+                getattr(res, "msg", ""),
+            )
 
     async def record_compaction_notice(self) -> None:
         if not self.can_accept_status_notice():
@@ -1298,6 +1355,10 @@ class CardStreamSession:
             had_status = bool(self._status_notice)
             self._status_notice = ""
             self._approval_notice_active = False
+            # Async background subagents outlive this parent turn; show 🔄 instead of stuck ⏳.
+            for sub_idx in self._active_subagents.values():
+                if 0 <= sub_idx < len(self._tool_entries) and self._tool_entries[sub_idx].get("status") == "running":
+                    self._tool_entries[sub_idx]["status"] = "background"
 
             seg = self._last_sent_body or prepare_card_markdown(self._current_raw_segment())
             summary = " ".join(seg.split()).strip()[:60] or t("stream_summary_completed", self.language)
@@ -1502,6 +1563,8 @@ class CardStreamSession:
                 self._live_tool_lines = list(tool_lines)
                 self._live_notice_text = notice_text
                 self._last_panel_flush_at = time.monotonic()
+                if not self._status_deleted:
+                    await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
             return
 
         actions = self._build_fixed_window_batch_actions(
@@ -2271,6 +2334,10 @@ class CardStreamManager:
 
         if session is None or session.state == StreamState.CLOSED:
             await self._flush_stale_pending_final(key)
+            if not reply_to:
+                pop_anchor = getattr(self._registry, "pop_subagent_reply_anchor", None)
+                if callable(pop_anchor):
+                    reply_to = pop_anchor(chat_id, thread_id) or reply_to
             settings = self._adapter.behavior_settings
             try:
                 loop = asyncio.get_running_loop()

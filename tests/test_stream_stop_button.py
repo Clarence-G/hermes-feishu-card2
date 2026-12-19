@@ -102,6 +102,13 @@ class TestStreamingStopButton(unittest.IsolatedAsyncioTestCase):
         created_card = json.loads(create_calls[0]["data"])
         el_ids = [el["element_id"] for el in created_card["body"]["elements"]]
         self.assertIn(EL_STOP_BAR, el_ids)
+        stop_bar = next(el for el in created_card["body"]["elements"] if el["element_id"] == EL_STOP_BAR)
+        stop_col = stop_bar["columns"][0]
+        stop_btn = stop_col["elements"][0]
+        self.assertEqual(stop_col["horizontal_align"], "right")
+        self.assertEqual(stop_btn["type"], "default")
+        self.assertEqual(stop_btn["size"], "tiny")
+        self.assertNotIn("⏹", stop_btn["text"]["content"])
 
         # Finalize must cleanly delete EL_STOP_BAR
         self.assertTrue(await adapter.send_stream_frame("Generating answer... Done.", finalize=True, chat_id="oc_dm"))
