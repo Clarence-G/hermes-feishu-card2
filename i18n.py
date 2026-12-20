@@ -429,6 +429,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Submitted.",
         "zh": "已提交",
     },
+    "card_action_processing_toast": {
+        "en": "Processing...",
+        "zh": "正在处理…",
+    },
     "card_action_unauthorized_toast": {
         "en": "You are not authorized to perform this action.",
         "zh": "您无权执行此操作。",
@@ -675,8 +679,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "zh": "允许所有私聊用户（仅开发环境推荐）",
     },
     "setup_prompt_group_chats": {
-        "en": "Allowed group chat_ids (comma-separated, optional)",
-        "zh": "允许响应的群聊 chat_id（逗号分隔，可留空）",
+        "en": "Allowed group chat_ids (comma-separated, optional; leave blank to keep existing)",
+        "zh": "允许响应的群聊 chat_id（逗号分隔，可留空；留空保留原值）",
     },
     "setup_home_channel_label": {
         "en": "Feishu Card 2.0 Cron / Notifications",

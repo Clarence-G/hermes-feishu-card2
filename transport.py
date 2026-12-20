@@ -559,9 +559,21 @@ class FeishuTransport:
                 if not self._custom_http_client and self._http_client_loop is None:
                     self._http_client_loop = loop
                 return self._http_client
-            # Event loop changed; discard stale client bound to a previous loop.
+            # Event loop changed; schedule best-effort close if old loop is still running.
+            old_client = self._http_client
+            old_loop = self._http_client_loop
             self._http_client = None
             self._http_client_loop = None
+            if (
+                old_loop is not None
+                and not old_loop.is_closed()
+                and old_loop.is_running()
+                and not getattr(old_client, "is_closed", False)
+            ):
+                try:
+                    old_loop.call_soon_threadsafe(old_loop.create_task, old_client.aclose())
+                except RuntimeError:
+                    pass
         import httpx
 
         self._http_client = httpx.AsyncClient(
@@ -738,6 +750,8 @@ class FeishuTransport:
         while True:
             token = await self._get_tenant_access_token(stale_token=stale_token)
             stale_token = None
+            retry_delay: Optional[float] = None
+            retry_token_refresh = False
             try:
                 async with http.stream(
                     "GET",
@@ -749,9 +763,8 @@ class FeishuTransport:
                     status = resp.status_code
                     if status == 429 and rate_retries < _RATE_LIMIT_MAX_RETRIES:
                         rate_retries += 1
-                        await asyncio.sleep(_parse_retry_after_delay(resp.headers, rate_retries))
-                        continue
-                    if status < 200 or status >= 300:
+                        retry_delay = _parse_retry_after_delay(resp.headers, rate_retries)
+                    elif status < 200 or status >= 300:
                         raw_err = await resp.aread()
                         try:
                             err_payload = json.loads(raw_err.decode("utf-8", errors="replace")) if raw_err else {}
@@ -765,80 +778,87 @@ class FeishuTransport:
                         if not did_refresh_token and err_code in _TOKEN_INVALID_CODES:
                             did_refresh_token = True
                             stale_token = token
-                            continue
-                        if err_code == 99991400 and rate_retries < _RATE_LIMIT_MAX_RETRIES:
+                            retry_token_refresh = True
+                        elif err_code == 99991400 and rate_retries < _RATE_LIMIT_MAX_RETRIES:
                             rate_retries += 1
-                            await asyncio.sleep(_parse_retry_after_delay(resp.headers, rate_retries))
-                            continue
-                        logger.warning(
-                            "[feishu_card2] Failed to download resource %s (%s): code=%s msg=%s",
-                            file_key,
-                            resource_type,
-                            err_code,
-                            err_payload.get("msg"),
-                        )
-                        return None
-
-                    cl_hdr = str(resp.headers.get("content-length") or "").strip()
-                    if cl_hdr:
-                        try:
-                            declared = int(cl_hdr)
-                        except ValueError:
-                            declared = 0
-                        if declared > 0:
-                            if on_size_check is not None:
-                                on_size_check(declared)
-                            if max_bytes > 0 and declared > max_bytes:
-                                raise ValueError(
-                                    f"Inbound {resource_type} exceeds {max_bytes} byte limit ({declared} bytes)"
-                                )
-
-                    ctype = str(resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-                    has_disposition = bool(resp.headers.get("content-disposition"))
-                    buf = bytearray()
-                    async for chunk in resp.aiter_bytes():
-                        if not chunk:
-                            continue
-                        buf.extend(chunk)
-                        if max_bytes > 0 and len(buf) > max_bytes:
-                            if on_size_check is not None:
-                                on_size_check(len(buf))
-                            raise ValueError(
-                                f"Inbound {resource_type} exceeds {max_bytes} byte limit ({len(buf)} bytes)"
+                            retry_delay = _parse_retry_after_delay(resp.headers, rate_retries)
+                        else:
+                            logger.warning(
+                                "[feishu_card2] Failed to download resource %s (%s): code=%s msg=%s",
+                                file_key,
+                                resource_type,
+                                err_code,
+                                err_payload.get("msg"),
                             )
-                    data = bytes(buf)
-                    if ctype == "application/json" and not has_disposition and data.startswith(b"{"):
-                        try:
-                            err_payload = json.loads(data.decode("utf-8", errors="replace"))
-                        except (TypeError, ValueError):
-                            err_payload = None
-                        if isinstance(err_payload, dict) and "code" in err_payload:
-                            err_code = _coerce_int_code(err_payload.get("code"), 0)
-                            if err_code != 0:
-                                if not did_refresh_token and err_code in _TOKEN_INVALID_CODES:
-                                    did_refresh_token = True
-                                    stale_token = token
-                                    continue
-                                if err_code == 99991400 and rate_retries < _RATE_LIMIT_MAX_RETRIES:
-                                    rate_retries += 1
-                                    await asyncio.sleep(_parse_retry_after_delay(resp.headers, rate_retries))
-                                    continue
-                                logger.warning(
-                                    "[feishu_card2] Failed to download resource %s (%s): code=%s msg=%s",
-                                    file_key,
-                                    resource_type,
-                                    err_code,
-                                    err_payload.get("msg"),
+                            return None
+                    else:
+                        cl_hdr = str(resp.headers.get("content-length") or "").strip()
+                        if cl_hdr:
+                            try:
+                                declared = int(cl_hdr)
+                            except ValueError:
+                                declared = 0
+                            if declared > 0:
+                                if on_size_check is not None:
+                                    on_size_check(declared)
+                                if max_bytes > 0 and declared > max_bytes:
+                                    raise ValueError(
+                                        f"Inbound {resource_type} exceeds {max_bytes} byte limit ({declared} bytes)"
+                                    )
+
+                        ctype = str(resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                        has_disposition = bool(resp.headers.get("content-disposition"))
+                        buf = bytearray()
+                        async for chunk in resp.aiter_bytes():
+                            if not chunk:
+                                continue
+                            buf.extend(chunk)
+                            if max_bytes > 0 and len(buf) > max_bytes:
+                                if on_size_check is not None:
+                                    on_size_check(len(buf))
+                                raise ValueError(
+                                    f"Inbound {resource_type} exceeds {max_bytes} byte limit ({len(buf)} bytes)"
                                 )
-                                return None
-                    if on_size_check is not None:
-                        on_size_check(len(data))
-                    return data
+                        data = bytes(buf)
+                        if ctype == "application/json" and not has_disposition and data.startswith(b"{"):
+                            try:
+                                err_payload = json.loads(data.decode("utf-8", errors="replace"))
+                            except (TypeError, ValueError):
+                                err_payload = None
+                            if isinstance(err_payload, dict) and "code" in err_payload:
+                                err_code = _coerce_int_code(err_payload.get("code"), 0)
+                                if err_code != 0:
+                                    if not did_refresh_token and err_code in _TOKEN_INVALID_CODES:
+                                        did_refresh_token = True
+                                        stale_token = token
+                                        retry_token_refresh = True
+                                    elif err_code == 99991400 and rate_retries < _RATE_LIMIT_MAX_RETRIES:
+                                        rate_retries += 1
+                                        retry_delay = _parse_retry_after_delay(resp.headers, rate_retries)
+                                    else:
+                                        logger.warning(
+                                            "[feishu_card2] Failed to download resource %s (%s): code=%s msg=%s",
+                                            file_key,
+                                            resource_type,
+                                            err_code,
+                                            err_payload.get("msg"),
+                                        )
+                                        return None
+                        if not retry_token_refresh and retry_delay is None:
+                            if on_size_check is not None:
+                                on_size_check(len(data))
+                            return data
             except Exception as exc:
                 if not protocol_retried and _is_remote_protocol_error(exc):
                     protocol_retried = True
                     continue
                 raise
+            if retry_token_refresh:
+                continue
+            if retry_delay is not None:
+                # Sleep AFTER exiting http.stream() so the pooled connection slot is released first.
+                await asyncio.sleep(retry_delay)
+                continue
 
     async def request_json(
         self,

@@ -46,6 +46,7 @@ from .card_builder import (
     build_static_card,
     build_update_prompt_card,
     build_vault_code_card,
+    normalize_clarify_multi_options,
 )
 from .card_stream import (
     CardStreamManager,
@@ -135,7 +136,22 @@ def _classify_feishu_send_error(
         tok in lowered for tok in ("permission", "forbidden", "not in chat", "no access")
     ):
         return "forbidden", False
-    if code in {230001, 230011, 230006, 404} or any(
+    if code == 230001:
+        if any(
+            tok in lowered
+            for tok in (
+                "message_id",
+                "parent",
+                "not found",
+                "recalled",
+                "withdrawn",
+                "deleted",
+                "thread",
+            )
+        ):
+            return "not_found", False
+        return "bad_format", False
+    if code in {230011, 230006, 404} or any(
         tok in lowered for tok in ("not found", "message_id_invalid", "chat not found")
     ):
         return "not_found", False
@@ -1047,6 +1063,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         self._completed_inflight_reactions.discard(message_id)
         try:
             reaction_id = await self._add_reaction(chat_id, message_id, _REACTION_IN_PROGRESS)
+        except BaseException:
+            self._completed_inflight_reactions.discard(message_id)
+            raise
         finally:
             self._inflight_processing_reactions.discard(message_id)
         if not reaction_id:
@@ -1724,6 +1743,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if meta.get("chat_type"):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         multi_select = bool(meta.get("multi_select"))
+        option_value_map: dict[str, str] = {}
+        if multi_select and choices:
+            _opts, option_value_map = normalize_clarify_multi_options(choices)
         card = build_clarify_card(
             clarify_id=clarify_id,
             question=question,
@@ -1735,7 +1757,13 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         meta["_skip_subagent_anchor"] = True
         res = await self.send(chat_id, question, metadata=meta)
         if res.success and res.message_id:
-            self._action_router.remember_clarify(clarify_id, res.message_id, question, chat_id=chat_id)
+            self._action_router.remember_clarify(
+                clarify_id,
+                res.message_id,
+                question,
+                chat_id=chat_id,
+                option_value_map=option_value_map,
+            )
         return res
 
     async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:
@@ -2130,11 +2158,12 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         try:
             data = await asyncio.to_thread(path.read_bytes)
             effective_name = file_name or path.name
+            file_type = await asyncio.to_thread(map_feishu_file_type, path)
             file_key = await upload_file_bytes(
                 self.transport,
                 data,
                 file_name=effective_name,
-                file_type=map_feishu_file_type(path),
+                file_type=file_type,
             )
             if not file_key:
                 return SendResult(success=False, error="Failed to upload document to Feishu")

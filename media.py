@@ -331,6 +331,7 @@ def _check_stream_size(size: int, *, media_type: str, max_bytes: Optional[int] =
 
 async def download_remote_bytes(url: str, *, max_bytes: Optional[int] = None) -> tuple[bytes, str]:
     """Download remote media strictly via Hermes' SSRF-guarded ``platform_http_client`` with streaming size cap."""
+    effective_limit = _resolve_stream_byte_limit(max_bytes) or MAX_FEISHU_FILE_BYTES
     async with platform_http_client() as client:
         if callable(getattr(client, "stream", None)):
             async with client.stream("GET", url, follow_redirects=True) as resp:
@@ -342,27 +343,22 @@ async def download_remote_bytes(url: str, *, max_bytes: Optional[int] = None) ->
                     except ValueError:
                         declared = 0
                     if declared > 0:
-                        _check_stream_size(declared, media_type="remote media", max_bytes=max_bytes)
+                        _check_stream_size(declared, media_type="remote media", max_bytes=effective_limit)
                 buf = bytearray()
-                limit = _resolve_stream_byte_limit(max_bytes) or MAX_FEISHU_FILE_BYTES
                 async for chunk in resp.aiter_bytes():
                     if not chunk:
                         continue
                     buf.extend(chunk)
-                    if limit > 0 and len(buf) > limit:
-                        _check_stream_size(len(buf), media_type="remote media", max_bytes=max_bytes)
-                        if max_bytes is None and len(buf) > MAX_FEISHU_FILE_BYTES:
-                            raise ValueError(
-                                f"Remote media exceeds {MAX_FEISHU_FILE_BYTES / (1024 * 1024):.0f} MB fallback limit"
-                            )
+                    if len(buf) > effective_limit:
+                        _check_stream_size(len(buf), media_type="remote media", max_bytes=effective_limit)
                 data = bytes(buf)
-                _check_stream_size(len(data), media_type="remote media", max_bytes=max_bytes)
+                _check_stream_size(len(data), media_type="remote media", max_bytes=effective_limit)
                 content_type = str(resp.headers.get("content-type") or "").split(";")[0].strip()
         else:
             resp = await client.get(url, follow_redirects=True)
             resp.raise_for_status()
             data = await resp.aread()
-            _check_stream_size(len(data), media_type="remote media", max_bytes=max_bytes)
+            _check_stream_size(len(data), media_type="remote media", max_bytes=effective_limit)
             content_type = str(resp.headers.get("content-type") or "").split(";")[0].strip()
         if not content_type:
             url_path = urlparse(url).path or url
@@ -373,24 +369,38 @@ async def download_remote_bytes(url: str, *, max_bytes: Optional[int] = None) ->
 
 def _read_raw_file_bounded(raw_file: Any, limit: int, resource_type: str) -> bytes:
     """Read a synchronous file-like object with byte cap and guaranteed close."""
+    effective_limit = limit if limit > 0 else MAX_FEISHU_FILE_BYTES
     try:
         if hasattr(raw_file, "read"):
-            if limit > 0:
-                buf = bytearray()
-                chunk_size = 65536
-                try:
-                    while True:
-                        chunk = raw_file.read(chunk_size)
-                        if not chunk:
-                            break
-                        buf.extend(chunk)
-                        if len(buf) > limit:
-                            validate_inbound_media_size(len(buf), media_type=resource_type)
-                    return bytes(buf)
-                except TypeError:
-                    return raw_file.read()
-            return raw_file.read()
-        return bytes(raw_file)
+            buf = bytearray()
+            chunk_size = 65536
+            try:
+                while True:
+                    chunk = raw_file.read(chunk_size)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > effective_limit:
+                        validate_inbound_media_size(len(buf), media_type=resource_type)
+                        raise ValueError(
+                            f"Inbound {resource_type} exceeds {effective_limit / (1024 * 1024):.0f} MB limit"
+                        )
+                return bytes(buf)
+            except TypeError:
+                data = raw_file.read()
+                if len(data) > effective_limit:
+                    validate_inbound_media_size(len(data), media_type=resource_type)
+                    raise ValueError(
+                        f"Inbound {resource_type} exceeds {effective_limit / (1024 * 1024):.0f} MB limit"
+                    )
+                return data
+        data = bytes(raw_file)
+        if len(data) > effective_limit:
+            validate_inbound_media_size(len(data), media_type=resource_type)
+            raise ValueError(
+                f"Inbound {resource_type} exceeds {effective_limit / (1024 * 1024):.0f} MB limit"
+            )
+        return data
     finally:
         close_fn = getattr(raw_file, "close", None)
         if callable(close_fn):
@@ -410,7 +420,7 @@ async def download_message_resource(
     """Download an inbound Feishu image/file/audio attachment via im.v1.message_resource.get."""
     if transport is None or not message_id or not file_key:
         return None
-    limit = _resolve_stream_byte_limit()
+    effective_limit = _resolve_stream_byte_limit() or MAX_FEISHU_FILE_BYTES
     if (
         getattr(transport, "supports_pooled_http", False) is True
         and callable(getattr(transport, "stream_message_resource", None))
@@ -419,7 +429,7 @@ async def download_message_resource(
             message_id,
             file_key,
             resource_type=resource_type,
-            max_bytes=limit or MAX_FEISHU_FILE_BYTES,
+            max_bytes=effective_limit,
             on_size_check=lambda n: validate_inbound_media_size(n, media_type=resource_type),
         )
 
@@ -449,7 +459,7 @@ async def download_message_resource(
     raw_file = getattr(resp, "file", None)
     if raw_file is None:
         return None
-    data = await asyncio.to_thread(_read_raw_file_bounded, raw_file, limit, resource_type)
+    data = await asyncio.to_thread(_read_raw_file_bounded, raw_file, effective_limit, resource_type)
     validate_inbound_media_size(len(data), media_type=resource_type)
     return data
 

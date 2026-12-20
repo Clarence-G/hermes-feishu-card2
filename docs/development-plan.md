@@ -64,7 +64,7 @@ hermes-feishu-card2/
 ├── standalone.py               # 脱离 Gateway 的 standalone_sender_fn（供 Cron / hermes send）
 ├── scripts/
 │   └── feishu_smoke.py         # 离线 Schema 检验与真实飞书测试群端到端冒烟验收脚本
-└── tests/                      # 24 个回归测试模块（覆盖协议、流式、交互、媒体、并发与安全）
+└── tests/                      # 30 个回归测试模块（覆盖协议、流式、交互、媒体、并发与安全）
     ├── test_manifest_and_register.py
     ├── test_card_budget.py
     ├── test_card_stream.py
@@ -82,13 +82,19 @@ hermes-feishu-card2/
     ├── test_merge_forward.py
     ├── test_processing_reactions.py
     ├── test_r2_audit_fixes.py
+    ├── test_r3_audit_fixes.py
+    ├── test_r4_audit_fixes.py
     ├── test_runtime_footer_note.py
     ├── test_stability_and_threading.py
     ├── test_stream_stop_button.py
     ├── test_turn_registry_reload.py
     ├── test_unflagged_footer_capture.py
     ├── test_ux_and_error_codes.py
-    └── test_r3_audit_fixes.py
+    ├── test_audit_fixes_io.py
+    ├── test_audit_fixes_stream.py
+    ├── test_audit_fixes_core.py
+    ├── test_audit_fixes_ops.py
+    └── test_audit_fixes_ui.py
 ```
 
 ### 2.2 延迟加载与进程隔离约束
@@ -198,7 +204,7 @@ dependencies = [
 - **严格过滤规则**：
   - `on_tool_start` / `post_tool_call` / `on_stream_delta`（并兼容旧版 `pre_tool_call`）收到事件时，先查 `session_id` 或 `task_id` 是否存在于 `by_session_id`（必要时辅以 `get_session_env("HERMES_SESSION_PLATFORM") == "feishu_card2"` 与 `(chat_id, thread_id)` 精确匹配）；未命中（说明来自 CLI、其他平台或未绑定的子 Agent）直接 `return None` 忽略，彻底防止跨渠道串台。
   - 若处于 `plugins.isolation: host` 模式（或未开启 `plugins.stream_reasoning_deltas`），导致思考/工具 Hook 未到达或 `by_session_id` 为空，主正文仍由 `send_stream_frame` 正常流式输出。
-- **确定性回收**：在 `finalize=True`、`on_stream_end`、`interrupt_session_activity` 或超时保护（默认 30 分钟）触发时清理映射，防止内存泄漏。
+- **确定性回收**：`on_stream_end` **不解绑** `by_session_id`（避免同一轮次多步工具调用或上下文压缩 Hook 断链）；映射在流式会话终结（`finalize=True` / 打断 / 关流触发 `unregister_stream()`）或超时保护（默认 30 分钟，含滑动刷新）时确定性清理，防止内存泄漏。
 
 ### 4.4 CardKit v1 流式引擎（`card_stream.py`）
 

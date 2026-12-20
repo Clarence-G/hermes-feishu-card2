@@ -221,13 +221,14 @@ class CardActionRouter:
         self._adapter = adapter
         self._lock = threading.Lock()
         self._pickers: OrderedDict[str, ActivePickerState] = OrderedDict()
-        self._clarify_messages: OrderedDict[str, tuple[str, str, str]] = OrderedDict()  # clarify_id -> (message_id, question, chat_id)
+        self._clarify_messages: OrderedDict[str, tuple[str, str, str, dict[str, str]]] = OrderedDict()  # clarify_id -> (message_id, question, chat_id, option_value_map)
         self._approvals: OrderedDict[str, tuple[str, str]] = OrderedDict()  # request_id/session_key -> (command summary, chat_id)
         self._approval_session_chats: OrderedDict[str, str] = OrderedDict()  # session_key -> chat_id
         self._slash_confirms: OrderedDict[str, ActiveSlashConfirmState] = OrderedDict()
         self._resolved_slash_confirms: OrderedDict[str, float] = OrderedDict()
         self._vault_codes: OrderedDict[str, ActiveVaultCodeState] = OrderedDict()
         self._active_update_prompt: Optional[tuple[str, str]] = None  # (prompt_id, chat_id)
+        self._answered_recovered_update_prompts: OrderedDict[str, float] = OrderedDict()
 
     @property
     def _language(self) -> str:
@@ -328,13 +329,26 @@ class CardActionRouter:
         question: str,
         *,
         chat_id: str = "",
+        option_value_map: Optional[dict[str, str]] = None,
     ) -> None:
         if clarify_id and message_id:
             with self._lock:
-                self._clarify_messages[clarify_id] = (message_id, question, str(chat_id or "").strip())
+                self._clarify_messages[clarify_id] = (
+                    message_id,
+                    question,
+                    str(chat_id or "").strip(),
+                    dict(option_value_map or {}),
+                )
                 self._clarify_messages.move_to_end(clarify_id)
                 while len(self._clarify_messages) > self._MAX_CLARIFY_ENTRIES:
                     self._clarify_messages.popitem(last=False)
+
+    def get_clarify_option_map(self, clarify_id: str) -> dict[str, str]:
+        with self._lock:
+            entry = self._clarify_messages.get(clarify_id)
+        if not entry or len(entry) < 4:
+            return {}
+        return dict(entry[3])
 
     def get_clarify_message(self, clarify_id: str) -> Optional[tuple[str, str]]:
         with self._lock:
@@ -384,7 +398,27 @@ class CardActionRouter:
 
     def register_update_prompt(self, prompt_id: str, chat_id: str) -> None:
         with self._lock:
+            self._answered_recovered_update_prompts.pop(prompt_id, None)
             self._active_update_prompt = (prompt_id, str(chat_id or "").strip())
+
+    def _is_group_admin(self, clicker_id: str) -> bool:
+        """Return True if ``clicker_id`` is explicitly listed in ``group_allow_admin_from``."""
+        uid = str(clicker_id or "").strip()
+        if not uid:
+            return False
+        extra = self._adapter_extra()
+        if not isinstance(extra, dict):
+            return False
+        raw = extra.get("group_allow_admin_from")
+        if raw is None:
+            return False
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            items = raw
+        elif isinstance(raw, str):
+            items = (s for s in raw.split(",") if s.strip())
+        else:
+            items = (raw,)
+        return uid in {str(it).strip() for it in items if str(it).strip()}
 
     def _resolve_chat_type(self, chat_id: str) -> str:
         cid = str(chat_id or "").strip()
@@ -595,11 +629,16 @@ class CardActionRouter:
             form = ctx.form_value or {}
             selected = form.get("clarify_choices")
             custom = str(form.get("clarify_custom_text") or "").strip()
+            option_map = self.get_clarify_option_map(clarify_id)
             items: list[str] = []
             if isinstance(selected, list):
-                items.extend(str(x) for x in selected if str(x).strip())
+                for x in selected:
+                    raw_item = str(x)
+                    if raw_item.strip():
+                        items.append(option_map.get(raw_item, raw_item))
             elif selected:
-                items.append(str(selected))
+                raw_item = str(selected)
+                items.append(option_map.get(raw_item, raw_item))
             if custom:
                 items.append(custom)
             answer = ", ".join(items) if items else ""
@@ -904,16 +943,18 @@ class CardActionRouter:
         if refusal:
             return build_callback_response(toast_text=refusal_text(refusal), toast_type="warning")
 
-        if not confirm_id or already_resolved or (state is None and not session_key):
-            return build_callback_response(
-                card_dict=build_clarify_retired_card(t("slash_confirm_expired_notice", lang), lang=lang),
-                toast_text=t("slash_confirm_expired_toast", lang),
-                toast_type="warning",
-            )
-
         if not callable(resolve_slash_confirm):
             return build_callback_response(
                 toast_text=t("slash_confirm_unavailable_toast", lang),
+                toast_type="warning",
+            )
+
+        # Require registered server-side state so cross-chat verification cannot be bypassed
+        # (upstream approval.slash_confirm._pending is in-memory only anyway).
+        if not confirm_id or already_resolved or state is None or not session_key:
+            return build_callback_response(
+                card_dict=build_clarify_retired_card(t("slash_confirm_expired_notice", lang), lang=lang),
+                toast_text=t("slash_confirm_expired_toast", lang),
                 toast_type="warning",
             )
 
@@ -1027,6 +1068,11 @@ class CardActionRouter:
             logger.warning("[feishu_card2] Failed to schedule slash_confirm resolve for confirm_id=%s", confirm_id)
 
     def _handle_vault_code(self, ctx: CardCallbackContext) -> Any:
+        """Handle one-time 2FA/OTP form submission synchronously within Feishu's 3s callback window.
+
+        Contract: upstream ``ActiveVaultCodeState.submit(code)`` must be a fast, non-blocking
+        in-memory setter (e.g. resolving an Event/Future) and must never perform blocking I/O.
+        """
         lang = self._language
         prompt_id = str(ctx.action_value.get("prompt_id") or "").strip()
         admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
@@ -1097,6 +1143,7 @@ class CardActionRouter:
 
         recovered_ok = False
         pending_chat_type = ""
+        response_path: Optional[Path] = None
         if active is None and ctx.chat_id:
             # Recover across gateway restart when HERMES_HOME/.update_pending.json matches this chat.
             try:
@@ -1140,6 +1187,7 @@ class CardActionRouter:
         if refusal:
             return build_callback_response(toast_text=refusal_text(refusal), toast_type="warning")
 
+        recovered_key = ""
         if active is not None:
             if active[0] != prompt_id:
                 return build_callback_response(
@@ -1163,6 +1211,21 @@ class CardActionRouter:
                 toast_text=t("update_prompt_stale_toast", lang),
                 toast_type="warning",
             )
+        else:
+            recovered_key = prompt_id or ctx.open_message_id or ctx.chat_id
+            with self._lock:
+                if recovered_key in self._answered_recovered_update_prompts or (
+                    response_path is not None and response_path.exists()
+                ):
+                    return build_callback_response(
+                        card_dict=build_clarify_retired_card(t("update_prompt_stale_toast", lang), lang=lang),
+                        toast_text=t("update_prompt_stale_toast", lang),
+                        toast_type="warning",
+                    )
+                self._answered_recovered_update_prompts[recovered_key] = time.monotonic()
+                self._answered_recovered_update_prompts.move_to_end(recovered_key)
+                while len(self._answered_recovered_update_prompts) > 64:
+                    self._answered_recovered_update_prompts.popitem(last=False)
 
         tmp: Optional[Path] = None
         try:
@@ -1171,23 +1234,56 @@ class CardActionRouter:
             response_path = Path(get_hermes_home()) / ".update_response"
             tmp = response_path.with_name(f".update_response.{uuid.uuid4().hex[:8]}.tmp")
             tmp.write_text(answer, encoding="utf-8")
-            os.replace(tmp, response_path)
-            tmp = None
-        except Exception as exc:
-            if tmp is not None:
+            if active is None:
+                # Atomic exclusive publish so concurrent / cross-process clicks cannot overwrite
+                # an already-committed restart-recovery response.
                 try:
-                    tmp.unlink(missing_ok=True)
+                    os.link(tmp, response_path)
+                except FileExistsError:
+                    return build_callback_response(
+                        card_dict=build_clarify_retired_card(t("update_prompt_stale_toast", lang), lang=lang),
+                        toast_text=t("update_prompt_stale_toast", lang),
+                        toast_type="warning",
+                    )
                 except OSError:
-                    pass
+                    # Fallback for filesystems without hardlink support: serialize under self._lock.
+                    with self._lock:
+                        if response_path.exists():
+                            return build_callback_response(
+                                card_dict=build_clarify_retired_card(t("update_prompt_stale_toast", lang), lang=lang),
+                                toast_text=t("update_prompt_stale_toast", lang),
+                                toast_type="warning",
+                            )
+                        os.replace(tmp, response_path)
+                        tmp = None
+                else:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    tmp = None
+            else:
+                os.replace(tmp, response_path)
+                tmp = None
+        except Exception as exc:
             if active is not None:
                 with self._lock:
                     if self._active_update_prompt is None:
                         self._active_update_prompt = active
+            elif recovered_key:
+                with self._lock:
+                    self._answered_recovered_update_prompts.pop(recovered_key, None)
             logger.warning("[feishu_card2] Failed writing .update_response: %s", exc)
             return build_callback_response(
                 toast_text=t("update_prompt_write_error_toast", lang),
                 toast_type="warning",
             )
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         card = build_update_prompt_resolved_card(answer=answer, actor_id=ctx.clicker_id, lang=lang)
         return build_callback_response(
@@ -1201,6 +1297,9 @@ class CardActionRouter:
         expected_chat_id = str(ctx.action_value.get("chat_id") or "").strip()
         chat_id = ctx.chat_id or expected_chat_id
         if not chat_id or (expected_chat_id and ctx.chat_id != expected_chat_id):
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        if not ctx.open_message_id:
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
 
         admitted = self._is_actor_admitted(ctx.clicker_id, chat_id)
@@ -1220,7 +1319,7 @@ class CardActionRouter:
                 active_session = get_stop_sess(
                     chat_id,
                     thread_id=thread_id,
-                    card_message_id=ctx.open_message_id or None,
+                    card_message_id=ctx.open_message_id,
                 )
             else:
                 has_active = getattr(stream_mgr, "has_active_session", None)
@@ -1235,7 +1334,12 @@ class CardActionRouter:
 
         resolved_chat_type = self._resolve_chat_type(chat_id)
         initiator_id = getattr(active_session, "initiator_id", None)
-        if resolved_chat_type in {"group", "forum", "topic"} and initiator_id and ctx.clicker_id != initiator_id:
+        if (
+            resolved_chat_type in {"group", "forum", "topic"}
+            and initiator_id
+            and ctx.clicker_id != initiator_id
+            and not self._is_group_admin(ctx.clicker_id)
+        ):
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
 
         stop_msg_id = f"card_stop_{uuid.uuid4().hex[:12]}"
@@ -1350,7 +1454,7 @@ class CardActionRouter:
                 except Exception as exc:
                     logger.debug("[feishu_card2] Cold-start chat_type lookup failed for %s: %s", chat_id, exc)
             if not self._is_actor_admitted(ctx.clicker_id, chat_id, chat_type=resolved_type):
-                logger.debug(
+                logger.warning(
                     "[feishu_card2] Dropping unauthorized custom card action after chat_type=%s lookup (chat=%s)",
                     resolved_type,
                     chat_id,
@@ -1361,4 +1465,9 @@ class CardActionRouter:
         if not self._schedule_on_main_loop(_dispatch_custom_event):
             self._adapter._last_custom_event = _build_event(self._resolve_chat_type(chat_id))  # helpful hook in sync unit tests without running loop
 
+        if needs_cold_lookup:
+            return build_callback_response(
+                toast_text=t("card_action_processing_toast", lang),
+                toast_type="info",
+            )
         return build_callback_response(toast_text=t("card_action_submitted_toast", lang), toast_type="success")

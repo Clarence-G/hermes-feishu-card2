@@ -105,8 +105,14 @@ def _split_table_row(line: str) -> list[str]:
     stripped = line.strip()
     if stripped.startswith("|"):
         stripped = stripped[1:]
-    if stripped.endswith("|") and not stripped.endswith(r"\|"):
-        stripped = stripped[:-1]
+    if stripped.endswith("|"):
+        bs_count = 0
+        idx = len(stripped) - 2
+        while idx >= 0 and stripped[idx] == "\\":
+            bs_count += 1
+            idx -= 1
+        if bs_count % 2 == 0:
+            stripped = stripped[:-1]
     cells: list[str] = []
     buf: list[str] = []
     escaped = False

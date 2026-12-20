@@ -32,6 +32,19 @@ logger = logging.getLogger(__name__)
 
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
 _AUDIO_EXTS = frozenset({".opus", ".ogg", ".oga", ".mp3", ".wav", ".m4a", ".aac", ".amr", ".flac", ".webm"})
+# Codes where a native image/audio/video bubble rejection may still succeed as a plain file attachment.
+_MEDIA_FORMAT_FALLBACK_CODES = frozenset({230001, 230004, 230025, 230099, 99992402})
+
+
+def _is_media_format_fallback(code: int, msg: str) -> bool:
+    if code not in _MEDIA_FORMAT_FALLBACK_CODES:
+        return False
+    lowered = str(msg or "").lower()
+    if code == 230001 and any(
+        tok in lowered for tok in ("message_id", "parent", "not found", "recalled", "withdrawn", "deleted", "thread")
+    ):
+        return False
+    return True
 
 
 async def standalone_send(
@@ -141,19 +154,27 @@ async def standalone_send(
                 return outcome.failure(send_error(size_err, nothing_sent=False))
             send_path = path
             cleanup_temp = False
+            cached_data: Optional[bytes] = None
             try:
                 if is_image:
-                    data = await asyncio.to_thread(path.read_bytes)
-                    image_key = await upload_image_bytes(tr, data)
-                    if image_key:
-                        res = await _deliver_one(
-                            "image",
-                            json.dumps({"image_key": image_key}, ensure_ascii=False),
+                    cached_data = await asyncio.to_thread(path.read_bytes)
+                    image_key = await upload_image_bytes(tr, cached_data)
+                    if not image_key:
+                        return outcome.failure(
+                            send_error(f"Failed to upload image to Feishu: {path.name}", nothing_sent=False)
                         )
-                        if res.ok:
-                            outcome.landed(res.data.get("message_id"))
-                            continue
-                if not force_document and suffix in _AUDIO_EXTS:
+                    res = await _deliver_one(
+                        "image",
+                        json.dumps({"image_key": image_key}, ensure_ascii=False),
+                    )
+                    if res.ok:
+                        outcome.landed(res.data.get("message_id"))
+                        continue
+                    if not _is_media_format_fallback(res.code, res.msg):
+                        return outcome.failure(
+                            send_error(f"Feishu error {res.code}: {res.msg}", nothing_sent=False)
+                        )
+                elif not force_document and suffix in _AUDIO_EXTS:
                     send_path, cleanup_temp = await asyncio.to_thread(prepare_opus_voice_file, path)
                     out_err = check_outbound_file_size(send_path, max_bytes=MAX_FEISHU_FILE_BYTES, label="audio")
                     if out_err:
@@ -176,14 +197,20 @@ async def standalone_send(
                             file_type="opus",
                             duration_ms=duration_ms,
                         )
-                        if file_key:
-                            res = await _deliver_one("audio", json.dumps({"file_key": file_key}, ensure_ascii=False))
-                            if not res.ok:
-                                res = await _deliver_one("file", json.dumps({"file_key": file_key}, ensure_ascii=False))
-                            if res.ok:
-                                outcome.landed(res.data.get("message_id"))
-                                continue
-                if not force_document and suffix == ".mp4":
+                        if not file_key:
+                            return outcome.failure(
+                                send_error(f"Failed to upload audio file to Feishu: {path.name}", nothing_sent=False)
+                            )
+                        res = await _deliver_one("audio", json.dumps({"file_key": file_key}, ensure_ascii=False))
+                        if not res.ok and _is_media_format_fallback(res.code, res.msg):
+                            res = await _deliver_one("file", json.dumps({"file_key": file_key}, ensure_ascii=False))
+                        if not res.ok:
+                            return outcome.failure(
+                                send_error(f"Feishu error {res.code}: {res.msg}", nothing_sent=False)
+                            )
+                        outcome.landed(res.data.get("message_id"))
+                        continue
+                elif not force_document and suffix == ".mp4":
                     duration_ms = await asyncio.to_thread(probe_media_duration_ms, path)
                     data = await asyncio.to_thread(path.read_bytes)
                     file_key = await upload_file_bytes(
@@ -193,20 +220,26 @@ async def standalone_send(
                         file_type="mp4",
                         duration_ms=duration_ms,
                     )
-                    if file_key:
-                        thumb_bytes = await asyncio.to_thread(extract_video_thumbnail_bytes, path)
-                        thumb_key = await upload_image_bytes(tr, thumb_bytes) if thumb_bytes else None
-                        media_payload: dict[str, Any] = {"file_key": file_key}
-                        if thumb_key:
-                            media_payload["image_key"] = thumb_key
-                        res = await _deliver_one("media", json.dumps(media_payload, ensure_ascii=False))
-                        if not res.ok:
-                            res = await _deliver_one("file", json.dumps({"file_key": file_key}, ensure_ascii=False))
-                        if res.ok:
-                            outcome.landed(res.data.get("message_id"))
-                            continue
-                data = await asyncio.to_thread(path.read_bytes)
-                file_type = map_feishu_file_type(path)
+                    if not file_key:
+                        return outcome.failure(
+                            send_error(f"Failed to upload video file to Feishu: {path.name}", nothing_sent=False)
+                        )
+                    thumb_bytes = await asyncio.to_thread(extract_video_thumbnail_bytes, path)
+                    thumb_key = await upload_image_bytes(tr, thumb_bytes) if thumb_bytes else None
+                    media_payload: dict[str, Any] = {"file_key": file_key}
+                    if thumb_key:
+                        media_payload["image_key"] = thumb_key
+                    res = await _deliver_one("media", json.dumps(media_payload, ensure_ascii=False))
+                    if not res.ok and _is_media_format_fallback(res.code, res.msg):
+                        res = await _deliver_one("file", json.dumps({"file_key": file_key}, ensure_ascii=False))
+                    if not res.ok:
+                        return outcome.failure(
+                            send_error(f"Feishu error {res.code}: {res.msg}", nothing_sent=False)
+                        )
+                    outcome.landed(res.data.get("message_id"))
+                    continue
+                data = cached_data if cached_data is not None else await asyncio.to_thread(path.read_bytes)
+                file_type = await asyncio.to_thread(map_feishu_file_type, path)
                 file_key = await upload_file_bytes(tr, data, file_name=path.name, file_type=file_type)
                 if not file_key:
                     return outcome.failure(

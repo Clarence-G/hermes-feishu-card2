@@ -139,11 +139,12 @@ class TestP0CustomFormAuthzPickerValidationAndConcurrency(unittest.IsolatedAsync
         adapter.handle_message.assert_not_awaited()
 
         # 4. Admitted user in uncached oc_* chat that resolves to an unallowlisted group is dropped post-lookup
+        #    and only receives a neutral processing toast synchronously (never a premature green "Submitted.").
         adapter.get_chat_info = AsyncMock(return_value={"name": "Other Group", "type": "group"})
         resp_other_grp = adapter._action_router.handle_action_sync(
             _cb(clicker="ou_owner", chat_id="oc_other_group", value={"k": "v"})
         )
-        self.assertEqual(resp_other_grp.toast.type, "success")
+        self.assertEqual(resp_other_grp.toast.type, "info")
         await asyncio.sleep(0.02)
         adapter.get_chat_info.assert_awaited_once_with("oc_other_group")
         adapter.handle_message.assert_not_awaited()
@@ -153,7 +154,7 @@ class TestP0CustomFormAuthzPickerValidationAndConcurrency(unittest.IsolatedAsync
         resp_dm = adapter._action_router.handle_action_sync(
             _cb(clicker="ou_owner", chat_id="oc_cold_dm", value={"k": "v"})
         )
-        self.assertEqual(resp_dm.toast.type, "success")
+        self.assertEqual(resp_dm.toast.type, "info")
         await asyncio.sleep(0.02)
         adapter.handle_message.assert_awaited_once()
 

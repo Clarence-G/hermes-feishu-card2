@@ -1530,10 +1530,13 @@ class CardStreamSession:
                 self.state = StreamState.FALLBACK_STATIC
                 return False
             if self._last_put_failed_code == ERR_STREAM_TIMEOUT_CLOSED:
-                # Server closed Card 1 and reopen+PATCH failed: do NOT write again or drop uncommitted text.
+                # Server closed current card and reopen+PATCH failed: preserve uncommitted text and carry prefix.
                 committed = min(self._last_committed_raw_len, len(raw_seg))
-                carry_next = ""
-                if committed > 0:
+                if committed <= len(self._carry_prefix):
+                    committed = 0
+                    carry_next = self._carry_prefix
+                else:
+                    carry_next = ""
                     head_raw = raw_seg[:committed]
                     tail_raw = raw_seg[committed:]
                     fence_state = _open_fence_state_at(head_raw)
@@ -1652,14 +1655,22 @@ class CardStreamSession:
                         head_prepared = head_r
                         self._last_sent_body = head_r or " "
                         self._last_committed_raw_len = effective_cut
+                        if effective_cut >= len(raw_seg) and not effective_carry:
+                            # Entire remaining segment landed on the current card — do not open an empty continuation card.
+                            self.state = StreamState.STREAMING
+                            self._last_body_flush_at = time.monotonic()
+                            return True
                     else:
                         self.state = StreamState.FALLBACK_STATIC
                         return False
                 else:
-                    # Card 1 died with 200850 during rollover write: keep uncommitted text for Card 2.
+                    # Card died with 200850 during rollover write: keep uncommitted text & carry prefix for next card.
                     effective_cut = min(self._last_committed_raw_len, len(raw_seg))
-                    effective_carry = ""
-                    if effective_cut > 0:
+                    if effective_cut <= len(self._carry_prefix):
+                        effective_cut = 0
+                        effective_carry = self._carry_prefix
+                    else:
+                        effective_carry = ""
                         head_raw = raw_seg[:effective_cut]
                         tail_raw = raw_seg[effective_cut:]
                         fence_state = _open_fence_state_at(head_raw)

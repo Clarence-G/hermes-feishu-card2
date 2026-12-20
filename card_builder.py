@@ -579,7 +579,7 @@ def build_approval_card(
     raw_command = command or ""
     raw_desc = str(description).replace("```", "'''").strip() if description else ""
 
-    def _render_approval_md(cmd_text: str, desc_text: str) -> str:
+    def _render_approval_md(cmd_text: str, desc_text: str, *, desc_truncated: bool = False) -> str:
         cmd_block = render_command_block(
             cmd_text,
             lang=lang,
@@ -588,7 +588,10 @@ def build_approval_card(
         lines = [f"{t('approval_command_label', lang)}\n{cmd_block}"]
         if desc_text:
             safe_desc = prepare_card_markdown(desc_text)
-            lines.append(f"{t('approval_description_label', lang)} {safe_desc}")
+            desc_line = _close_open_fence(f"{t('approval_description_label', lang)} {safe_desc}")
+            if desc_truncated:
+                desc_line = f"{desc_line}\n{trunc_notice}"
+            lines.append(desc_line)
         return "\n\n".join(lines)
 
     columns: list[dict[str, Any]] = []
@@ -643,8 +646,11 @@ def build_approval_card(
     }
     card = sanitize_card_schema2(card)
     if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        capped_desc = f"{raw_desc[:1000]}\n{trunc_notice}" if len(raw_desc) > 1000 else raw_desc
-        card["body"]["elements"][0]["content"] = _render_approval_md(raw_command, capped_desc)
+        desc_was_truncated = len(raw_desc) > 1000
+        capped_desc = raw_desc[:1000].rstrip() if desc_was_truncated else raw_desc
+        card["body"]["elements"][0]["content"] = _render_approval_md(
+            raw_command, capped_desc, desc_truncated=desc_was_truncated
+        )
         if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
             _fit_markdown_element_to_budget(
                 card,
@@ -653,6 +659,7 @@ def build_approval_card(
                 render_for_len=lambda n: _render_approval_md(
                     f"{raw_command[:n].rstrip()}\n{trunc_notice}" if n < len(raw_command) else raw_command,
                     capped_desc,
+                    desc_truncated=desc_was_truncated,
                 ),
             )
     return card
@@ -707,6 +714,50 @@ def build_approval_resolved_card(
     return card
 
 
+def normalize_clarify_multi_options(
+    choices: Optional[list[Any]],
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Build Feishu ``multi_select_static`` options and an ``opt_val -> original_val`` reverse map."""
+    normalized_choices: list[tuple[str, str]] = []
+    for item in choices or ():
+        if isinstance(item, dict):
+            label = str(item.get("label") or item.get("value") or "").strip()
+            val = str(item.get("value") or label).strip()
+        else:
+            label = str(item).strip()
+            val = label
+        if label:
+            normalized_choices.append((label, val))
+
+    options: list[dict[str, Any]] = []
+    option_value_map: dict[str, str] = {}
+    seen_pairs: set[tuple[str, str]] = set()
+    seen_opt_vals: set[str] = set()
+    for idx, (label, val) in enumerate(normalized_choices[:20]):
+        pair = (label, val)
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        opt_val = val[:120]
+        if opt_val in seen_opt_vals:
+            suffix = f"#{idx}"
+            opt_val = f"{val[: 120 - len(suffix)]}{suffix}"
+            counter = 1
+            while opt_val in seen_opt_vals:
+                suffix = f"#{idx}_{counter}"
+                opt_val = f"{val[: 120 - len(suffix)]}{suffix}"
+                counter += 1
+        seen_opt_vals.add(opt_val)
+        option_value_map[opt_val] = val
+        options.append(
+            {
+                "text": {"tag": "plain_text", "content": label[:60]},
+                "value": opt_val,
+            }
+        )
+    return options, option_value_map
+
+
 def build_clarify_card(
     clarify_id: str,
     question: str,
@@ -738,30 +789,7 @@ def build_clarify_card(
     ]
 
     if multi_select and normalized_choices:
-        options: list[dict[str, Any]] = []
-        seen_pairs: set[tuple[str, str]] = set()
-        seen_opt_vals: set[str] = set()
-        for idx, (label, val) in enumerate(normalized_choices[:20]):
-            pair = (label, val)
-            if pair in seen_pairs:
-                continue
-            seen_pairs.add(pair)
-            opt_val = val[:120]
-            if opt_val in seen_opt_vals:
-                suffix = f"#{idx}"
-                opt_val = f"{val[: 120 - len(suffix)]}{suffix}"
-                counter = 1
-                while opt_val in seen_opt_vals:
-                    suffix = f"#{idx}_{counter}"
-                    opt_val = f"{val[: 120 - len(suffix)]}{suffix}"
-                    counter += 1
-            seen_opt_vals.add(opt_val)
-            options.append(
-                {
-                    "text": {"tag": "plain_text", "content": label[:60]},
-                    "value": opt_val,
-                }
-            )
+        options, _option_value_map = normalize_clarify_multi_options(choices)
         # Card 2.0 requirement: `form` MUST live at body top-level (never inside collapsible_panel).
         elements.append(
             {
@@ -1119,7 +1147,11 @@ def build_model_picker_card(
 
     model_buttons: list[dict[str, Any]] = []
     for idx, m in enumerate(page_models):
-        m_id = str(_provider_attr(m, "id", "") or _provider_attr(m, "model", "") or m).strip()
+        m_id = str(
+            _provider_attr(m, "id", "")
+            or _provider_attr(m, "model", "")
+            or ("" if isinstance(m, dict) else m)
+        ).strip()
         m_label = str(_provider_attr(m, "label", "") or m_id).strip() or f"#{idx + 1}"
         is_current = m_id == current_model and active_provider == current_provider
         model_buttons.append(
@@ -1181,13 +1213,19 @@ def build_choice_picker_card(
     clamped_page = max(0, min(int(page), total_pages - 1))
     page_items = items[clamped_page * safe_page_size : (clamped_page + 1) * safe_page_size]
 
+    def _render_cp_info(title_txt: str) -> str:
+        safe_title = prepare_card_markdown(title_txt, max_tables=2)
+        return (
+            t("picker_page_info", lang, title=safe_title, page=clamped_page + 1, total_pages=total_pages)
+            if total_pages > 1
+            else safe_title
+        )
+
     elements: list[dict[str, Any]] = [
         {
             "tag": "markdown",
             "element_id": validate_element_id("cp_info"),
-            "content": t("picker_page_info", lang, title=resolved_title, page=clamped_page + 1, total_pages=total_pages)
-            if total_pages > 1
-            else resolved_title,
+            "content": _render_cp_info(resolved_title),
         }
     ]
     choice_buttons: list[dict[str, Any]] = []
@@ -1232,7 +1270,20 @@ def build_choice_picker_card(
         },
         "body": {"elements": elements},
     }
-    return sanitize_card_schema2(card)
+    card = sanitize_card_schema2(card)
+    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
+        trunc_notice = t("card_content_truncated_notice", lang)
+        _fit_markdown_element_to_budget(
+            card,
+            element_idx=0,
+            max_source_len=len(resolved_title),
+            render_for_len=lambda n: _render_cp_info(
+                f"{_close_open_fence(resolved_title[:n].rstrip())}\n{trunc_notice}"
+                if n < len(resolved_title)
+                else resolved_title
+            ),
+        )
+    return card
 
 
 def build_picker_resolved_card(
@@ -1278,8 +1329,6 @@ def build_slash_confirm_card(
             "choice": choice,
             "title": resolved_title[:60],
         }
-        if chat_id:
-            btn_val["chat_id"] = str(chat_id)
         columns.append(
             {
                 "tag": "column",

@@ -105,7 +105,7 @@
 | `11310` (`card table number over limit`) | 单卡 Markdown 表格超过 **5 个** | 渲染前扫描表格数，第 6 个起自动降级为代码块 |
 | 单卡 **10 QPS** / 群聊 **5 QPS** | 高频透传 LLM Token Delta | 按 `card_id` 加串行锁 + `throttle_ms`（默认 200ms）正文节流 + `panel_throttle_ms`（默认 500ms，可配 100–5000ms）思考/工具合并窗口 |
 | `200850` (`Card streaming timeout`) | 长工具/慢推理轮次导致飞书自动关闭流式模式 | 优先尝试一次 `PATCH /settings` 重开 `streaming_mode: true`；失败则切换原地 `PATCH` 更新正文，仍失败再 `ROLLOVER` 封存旧卡并新开续答卡 |
-| `200810`（卡片正在交互中） | 卡片交互回调进行中暂时拒绝更新 | 审批/Clarify/选择器一律独立发卡，不与流式卡混用；`PUT /content` 遇 `200810` 先短暂退避重试 1 次（0.3s），仍失败再降级为静态卡 |
+| `200810`（卡片正在交互中） | 卡片交互回调进行中暂时拒绝更新 | 审批/Clarify/选择器一律独立发卡，不与流式卡混用；`_cardkit_request()` 统一覆盖全部 CardKit 写接口（`PUT` / `PATCH` / `POST` / `DELETE`），遇 `200810` 先短暂退避重试 1 次（0.3s），仍失败再降级为静态卡 |
 | `300302` (`update_multi is false`) | 流式模式下未设 `update_multi: true` | 建卡与更新强制设置 `"update_multi": true` |
 | `300309` (`Card streaming closed`) | 服务端自动关闭流式或建卡未开 `streaming_mode: true` | 建卡强制开启 `streaming_mode: true`；若长轮次中服务端关流，自动尝试重开或切换原地 `PATCH` 恢复，失败则降级为静态卡；关流或打断后状态机置 `CLOSED` 丢弃滞后帧 |
 | `300317`（`sequence` 未连续递增） | 并发写同一张卡导致 `sequence` 乱序或重复 | 单卡强串行 `asyncio.Lock` + 全 CardKit 写接口统一自动顺延 `sequence` 重试一次 |
@@ -302,7 +302,7 @@
 - `form_value`: `event.action.form_value`（`dict | None`，Card 2.0 表单输入）
 
 路由优先级（所有内置路由均执行 fail-closed 跨群与准入校验）：
-1. 若 `action_value.get("hermes_route")` 命中 `approval` / `clarify` / `picker` / `slash_confirm` / `vault_code` / `update_prompt` / `stream_stop`，走对应内置状态机与鉴权（其中 `stream_stop` 严格校验 `open_message_id == session.card_message_id` 且群聊下校验发起人），并优先在 `P2CardActionTriggerResponse` 中同步返回 Toast 或更新后的卡片 JSON。
+1. 若 `action_value.get("hermes_route")` 命中 `approval` / `clarify` / `picker` / `slash_confirm` / `vault_code` / `update_prompt` / `stream_stop`，走对应内置状态机与鉴权（其中 `stream_stop` 强制非空 `open_message_id == session.card_message_id` 且群聊下仅放行发起人或 `group_allow_admin_from` 管理员），并优先在 `P2CardActionTriggerResponse` 中同步返回 Toast 或更新后的卡片 JSON。
 2. 否则视为**自定义交互卡片 / 表单提交**：
    - 将 `action_value`、`option`、`form_value` 序列化为普通文本消息（**禁止以 `/` 开头**）。
    - 构造 `MessageEvent(text=..., message_type=MessageType.TEXT, reply_to_message_id=open_message_id or None, allow_gateway_control=False)` 投递给 `self.handle_message(event)`。
