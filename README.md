@@ -52,7 +52,7 @@ hermes gateway setup
 ### Feishu / Lark Open Platform Prerequisites
 
 1. Create a custom app in the [Feishu Open Platform](https://open.feishu.cn/) (or [Lark](https://open.larksuite.com/)) and enable the **Bot** capability.
-2. Enable the recommended app scopes:
+2. Enable the recommended app scopes (see [Security & Behavior Disclosure](#security--behavior-disclosure) for exact read/write API usage):
    - `im:message`, `im:message:send_as_bot`, `im:message:readonly`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`
    - `im:message.reactions:write_only` (optional; enables `Typing` / `CrossMark` processing-status reactions)
    - `im:resource` (inbound/outbound images, files, audio, and video)
@@ -68,7 +68,7 @@ hermes gateway setup
 | Setting | Default | Description |
 | --- | --- | --- |
 | `streaming_enabled` | `true` | Enable CardKit v1 typewriter streaming (when `false`, sends static Card 2.0 cards) |
-| `show_stop_button` | `true` | Embed a compact `⏹ Stop` button on active streaming cards (automatically removed on finish) |
+| `show_stop_button` | `true` | Embed a compact `■ Stop` button on active streaming cards (automatically removed on finish) |
 | `show_thinking` | `true` | Show collapsible reasoning panel when reasoning deltas arrive |
 | `show_tool_timeline` | `true` | Show tool execution progress inside the collapsible panel |
 | `throttle_ms` | `200` | Minimum interval in ms between streaming body flushes (`50`–`2000`) |
@@ -154,10 +154,16 @@ hermes config set plugins.entries.feishu-card2.settings.footer_stats false
 
 ## Security & Behavior Disclosure
 
-- **External network connections**: Establishes a background WebSocket long connection (`lark-oapi`) and persistent HTTPS REST connections (`httpx.AsyncClient`) to `open.feishu.cn` (or `open.larksuite.com`, or a user-configured HTTPS domain) for bot probing, CardKit v1 streaming, IM messaging, interactive callbacks, and inbound/outbound media transfers.
+- **External network connections**: Establishes a per-instance isolated background WebSocket long connection (`lark-oapi`, without process-wide SDK module rebinding) and persistent HTTPS REST connections (`httpx.AsyncClient`) to `open.feishu.cn` (or `open.larksuite.com`, or a user-configured HTTPS domain) for bot probing, CardKit v1 streaming, IM messaging, interactive callbacks, and inbound/outbound media transfers.
+- **Read & write scope usage**:
+  - `im:message:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`: receive inbound DM and `@mention` group messages over WebSocket; for **allowlisted/authorized senders only**, call `GET /open-apis/im/v1/messages/:message_id` to resolve quoted parent message context (`reply_to_text`), expand `merge_forward` transcripts, and backfill standalone Card 2.0 degradation stubs. Unauthorized senders never trigger outbound REST reads.
+  - `im:resource`: for authorized senders only, download inbound images, files, audio, and video attachments (`GET /open-apis/im/v1/messages/:message_id/resources/:file_key`) into Hermes's media cache; upload outbound images/files/audio/video.
+  - `im:chat:readonly`: call `GET /open-apis/im/v1/chats/:chat_id` solely to read chat display name and `chat_mode` (`p2p` vs `group` vs `topic`) for access-control and thread routing; never lists or scans unrelated chat histories.
+  - `cardkit:card:read`, `cardkit:card:write`: create and stream updates to CardKit v1 cards created by this bot.
+  - `im:message`, `im:message:send_as_bot`, `im:message.reactions:write_only` (optional): send/reply/patch/recall bot replies and optionally toggle `Typing` / `CrossMark` processing reactions on inbound messages.
 - **Credentials & access control**: Reads `FEISHU_CARD2_APP_ID`, `FEISHU_CARD2_APP_SECRET`, and optional `FEISHU_CARD2_*` settings exclusively via Hermes's profile-scoped config/secret helpers (`extra_or_secret`), never directly from `.env` files or other tools' credential stores.
-- **File & media access**: Downloads inbound Feishu images, files, audio, and videos (`media`) into Hermes's temp/media cache directory; for authorized senders, calls `im.v1.message.get` to expand `merge_forward` transcripts and backfill standalone Card 2.0 stubs; uploads explicit `MEDIA:/absolute/path/to/file` attachments referenced in agent replies; and fetches outbound image URLs through Hermes's SSRF-checked HTTP client (`platform_http_client`).
-- **Telemetry & updates**: Zero telemetry or usage reporting; no self-updating code; no runtime monkey-patching of Hermes core.
+- **File & media access**: Downloads inbound media into Hermes's temp/media cache directory; uploads explicit `MEDIA:/absolute/path/to/file` attachments referenced in agent replies (with 10 MB image / 30 MB file pre-upload checks); and fetches outbound image URLs through Hermes's SSRF-checked HTTP client (`platform_http_client`).
+- **Telemetry & updates**: Zero telemetry or usage reporting; no self-updating code; no runtime monkey-patching of Hermes core or `lark-oapi` module globals.
 
 ---
 
@@ -213,12 +219,16 @@ hermes config set plugins.entries.feishu-card2.settings.footer_stats false
 ## 飞书开放平台准备
 
 1. 在[飞书开放平台](https://open.feishu.cn/)（或 [Lark](https://open.larksuite.com/)）创建企业自建应用，启用**机器人**能力。
-2. 建议开通应用权限：
-   - `im:message`、`im:message:send_as_bot`、`im:message:readonly`、`im:message.group_at_msg:readonly`、`im:message.p2p_msg:readonly`
-   - `im:message.reactions:write_only`（可选；用于处理中 `Typing` / 失败 `CrossMark` 状态表情回复）
-   - `im:resource`（收发图片/文件/语音）
-   - `im:chat:readonly`（查询群名称/类型）
-   - `cardkit:card:write`、`cardkit:card:read`（CardKit v1 流式卡片必需）
+2. 建议开通应用权限及读写范围说明：
+   - **只读权限（Read Scopes）**：
+     - `im:message:readonly`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`：接收单聊与群 `@机器人` 消息；**仅对通过白名单鉴权的发送者**调用 `GET /open-apis/im/v1/messages/:message_id` 拉取引用回复原文、展开 `merge_forward` 合并转发记录与回填独立 Card 2.0 存根（未鉴权用户不触发任何外发 REST 读取）。
+     - `im:chat:readonly`：仅调用 `GET /open-apis/im/v1/chats/:chat_id` 获取群名称与 `chat_mode`（区分单聊/群聊/话题群），绝不拉取无关群历史。
+     - `cardkit:card:read`：配合 CardKit v1 流式卡片状态读取与校验。
+   - **写入与媒体权限（Write / Media Scopes）**：
+     - `im:message`、`im:message:send_as_bot`：发送、回复、更新与撤回机器人消息。
+     - `im:message.reactions:write_only`（可选）：处理中 `Typing` / 失败 `CrossMark` 状态表情回复。
+     - `im:resource`：对已鉴权发送者下载入站图片/文件/音频/视频到本地缓存，以及上传出站媒体。
+     - `cardkit:card:write`：创建并流式刷新本机器人发出的 CardKit v1 卡片。
 3. 在「事件与回调」中选择 **使用长连接接收事件（WebSocket）**：
    - 订阅事件：`im.message.receive_v1`
    - 订阅回调：`card.action.trigger`

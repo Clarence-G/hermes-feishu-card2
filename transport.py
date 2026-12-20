@@ -7,81 +7,222 @@ the plugin package for manifest validation or config checks remains lightweight.
 from __future__ import annotations
 
 import asyncio
+import http
 import json
 import logging
-import sys
 import threading
 import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
+from urllib.parse import parse_qs, urlparse
 
 from .config import DEFAULT_LANGUAGE
 from .i18n import t
 
 logger = logging.getLogger(__name__)
 
-_WS_SHIM_LOCK_KEY = "_hermes_feishu_card2_ws_shim_lock"
-_WS_THREAD_LOCAL_KEY = "_hermes_feishu_card2_ws_thread_local"
-_WS_SHIM_LOCK: threading.Lock = sys.__dict__.setdefault(_WS_SHIM_LOCK_KEY, threading.Lock())
-_WS_THREAD_LOCAL: threading.local = sys.__dict__.setdefault(_WS_THREAD_LOCAL_KEY, threading.local())
+DEFAULT_WS_ENDPOINT_TIMEOUT: tuple[float, float] = (10.0, 30.0)
 
 
-class _ThreadLocalLoopProxy:
-    """Route ``lark_oapi.ws.client.loop`` to the active WS thread's own event loop."""
+def _build_isolated_ws_client(
+    lark_mod: Any,
+    *,
+    app_id: str,
+    app_secret: str,
+    event_handler: Any,
+    log_level: Any,
+    domain: str,
+    auto_reconnect: bool = True,
+    endpoint_timeout: tuple[float, float] = DEFAULT_WS_ENDPOINT_TIMEOUT,
+) -> Any:
+    """Create a per-instance ``lark.ws.Client`` subclass with isolated loop and HTTP timeout.
 
-    _is_hermes_ws_loop_proxy = True
+    Avoids process-wide rebinding of ``lark_oapi.ws.client.loop`` / ``.requests`` and
+    installs zero shared state on ``sys``.
+    """
+    import requests
+    import websockets
+    from lark_oapi.core.const import UTF_8
+    from lark_oapi.core.json import JSON
+    from lark_oapi.core.utils import Strings
+    from lark_oapi.ws import client as ws_mod
+    from lark_oapi.ws.const import DEVICE_ID, GEN_ENDPOINT_URI, INTERNAL_ERROR, NO_CREDENTIAL, OK, SERVICE_ID, SYSTEM_BUSY
+    from lark_oapi.ws.exception import ClientException, ConnectionClosedException, ServerException
+    from lark_oapi.ws.model import EndpointResp
 
-    def __init__(self, fallback_loop: Any, *, thread_local: Optional[threading.local] = None) -> None:
-        object.__setattr__(self, "_fallback_loop", fallback_loop)
-        object.__setattr__(self, "_thread_local", thread_local if thread_local is not None else _WS_THREAD_LOCAL)
+    base_cls = lark_mod.ws.Client
+    invalid_handshake_exc = getattr(ws_mod, "InvalidHandshake", Exception)
+    parse_conn_exc = getattr(ws_mod, "_parse_ws_conn_exception", None)
+    build_conn_url = getattr(ws_mod, "build_connection_url", None)
+    ws_connect_kwargs_fn = getattr(ws_mod, "_ws_connect_kwargs", None)
+    select_fn = getattr(ws_mod, "_select", None)
+    extract_aud = getattr(ws_mod, "extract_aud_from_url", None)
+    build_proxy_url = getattr(ws_mod, "build_proxy_url", None)
+    user_agent_hdr = getattr(ws_mod, "USER_AGENT", "User-Agent")
+    x_target_service_hdr = getattr(ws_mod, "X_TARGET_SERVICE", "X-Target-Service")
 
-    def _current_loop(self) -> Any:
-        tl = object.__getattribute__(self, "_thread_local")
-        loop = getattr(tl, "loop", None)
-        if loop is not None:
-            return loop
-        return object.__getattribute__(self, "_fallback_loop")
+    class _IsolatedLarkWsClient(base_cls):  # type: ignore[misc,valid-type]
+        def __init__(self) -> None:
+            super().__init__(
+                app_id,
+                app_secret,
+                event_handler=event_handler,
+                log_level=log_level,
+                domain=domain,
+                auto_reconnect=auto_reconnect,
+            )
+            self._own_loop: Optional[asyncio.AbstractEventLoop] = None
+            self._endpoint_timeout: tuple[float, float] = endpoint_timeout
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._current_loop(), name)
+        def bind_loop(self, ws_loop: asyncio.AbstractEventLoop) -> None:
+            self._own_loop = ws_loop
 
-    def __setattr__(self, name: str, value: Any) -> None:
-        setattr(self._current_loop(), name, value)
+        async def _idle_forever(self) -> None:
+            if callable(select_fn):
+                await select_fn()
+                return
+            while True:
+                await asyncio.sleep(3600)
 
-    def __repr__(self) -> str:
-        return f"<_ThreadLocalLoopProxy target={self._current_loop()!r}>"
+        def start(self) -> None:
+            ws_loop = self._own_loop
+            if ws_loop is None:
+                ws_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(ws_loop)
+                self._own_loop = ws_loop
+            try:
+                ws_loop.run_until_complete(self._connect())
+            except ClientException as exc:
+                logger.error("[feishu_card2] WS connect failed: %s", exc)
+                raise
+            except Exception as exc:
+                logger.error("[feishu_card2] WS connect failed: %s", exc)
+                ws_loop.run_until_complete(self._disconnect())
+                if self._auto_reconnect:
+                    ws_loop.run_until_complete(self._reconnect())
+                else:
+                    raise
 
+            ws_loop.create_task(self._ping_loop())
+            ws_loop.run_until_complete(self._idle_forever())
 
-class _RequestsWithEndpointTimeout:
-    """Wrap ``lark_oapi.ws.client.requests`` so WS endpoint POST calls always have a timeout."""
+        async def _connect(self) -> None:
+            await self._lock.acquire()
+            if self._conn is not None:
+                self._lock.release()
+                return
+            try:
+                raw_url = self._get_conn_url()
+                conn_host = getattr(self, "_connection_host", None)
+                conn_url = build_conn_url(raw_url, conn_host) if callable(build_conn_url) else raw_url
+                parsed = urlparse(conn_url)
+                query = parse_qs(parsed.query)
+                conn_id = query[DEVICE_ID][0]
+                service_id = query[SERVICE_ID][0]
 
-    _is_hermes_requests_timeout_wrapper = True
+                conn_headers = getattr(self, "_connection_headers", None)
+                connect_kwargs = ws_connect_kwargs_fn(conn_headers) if callable(ws_connect_kwargs_fn) else {}
+                conn = await websockets.connect(conn_url, **connect_kwargs)
+                self._conn = conn
+                self._conn_url = conn_url
+                self._conn_id = conn_id
+                self._service_id = service_id
 
-    def __init__(self, wrapped: Any, *, default_timeout: tuple[float, float] = (10.0, 30.0)) -> None:
-        self._wrapped = wrapped
-        self._default_timeout = default_timeout
+                logger.info(
+                    "[feishu_card2] WS connected to %s://%s%s (service_id=%s)",
+                    parsed.scheme,
+                    parsed.netloc,
+                    parsed.path,
+                    service_id,
+                )
+                asyncio.get_running_loop().create_task(self._receive_message_loop())
+            except invalid_handshake_exc as exc:
+                if callable(parse_conn_exc):
+                    parse_conn_exc(exc)
+                else:
+                    raise
+            finally:
+                self._lock.release()
 
-    def post(self, *args: Any, **kwargs: Any) -> Any:
-        kwargs.setdefault("timeout", self._default_timeout)
-        return self._wrapped.post(*args, **kwargs)
+        async def _receive_message_loop(self) -> None:
+            try:
+                while True:
+                    if self._conn is None:
+                        raise ConnectionClosedException("connection is closed")
+                    msg = await self._conn.recv()
+                    asyncio.get_running_loop().create_task(self._handle_message(msg))
+            except Exception as exc:
+                logger.error("[feishu_card2] WS receive loop exited: %s", exc)
+                await self._disconnect()
+                if self._auto_reconnect:
+                    await self._reconnect()
+                else:
+                    raise
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._wrapped, name)
+        def _get_conn_url(self) -> str:
+            assertion_provider = getattr(self, "_client_assertion_provider", None)
+            if Strings.is_empty(self._app_id) or (
+                assertion_provider is None and Strings.is_empty(self._app_secret)
+            ):
+                raise ClientException(
+                    NO_CREDENTIAL,
+                    "app_id is required and either app_secret or client_assertion_provider is required",
+                )
 
+            headers = dict(getattr(self, "_headers", {}) or {})
+            headers.update({"locale": "zh"})
+            user_agent = getattr(self, "_user_agent", None)
+            if user_agent:
+                headers[user_agent_hdr] = user_agent
 
-def _install_ws_shims(ws_client_mod: Any) -> None:
-    """Idempotently install multi-profile WS isolation and endpoint timeout shims."""
-    with _WS_SHIM_LOCK:
-        current_loop = getattr(ws_client_mod, "loop", None)
-        if getattr(current_loop, "_is_hermes_ws_loop_proxy", False) is not True:
-            ws_client_mod.loop = _ThreadLocalLoopProxy(current_loop, thread_local=_WS_THREAD_LOCAL)
-        orig_requests = getattr(ws_client_mod, "requests", None)
-        if (
-            orig_requests is not None
-            and getattr(orig_requests, "_is_hermes_requests_timeout_wrapper", False) is not True
-        ):
-            ws_client_mod.requests = _RequestsWithEndpointTimeout(orig_requests)
+            url = self._domain + GEN_ENDPOINT_URI
+            body: dict[str, Any] = {"AppID": self._app_id}
+            if assertion_provider is not None and callable(extract_aud):
+                aud = extract_aud(self._domain)
+                assertion_token = assertion_provider.retrieve_token(aud)
+                if assertion_token is None or Strings.is_empty(assertion_token.value):
+                    raise ClientException(7101, "client assertion token is empty")
+                body["AppSecret"] = ""
+                body["ClientAssertion"] = assertion_token.value
+                if assertion_token.target_info is not None and callable(build_proxy_url):
+                    url = build_proxy_url(assertion_token.target_info, GEN_ENDPOINT_URI)
+                    headers[x_target_service_hdr] = aud
+            else:
+                body["AppSecret"] = self._app_secret
+
+            response = requests.post(
+                url,
+                headers=headers,
+                json=body,
+                timeout=self._endpoint_timeout,
+            )
+            if response.status_code != http.HTTPStatus.OK:
+                msg = "system busy"
+                try:
+                    payload = json.loads(str(response.content, UTF_8))
+                    msg = payload.get("msg") or msg
+                except Exception:
+                    pass
+                raise ServerException(response.status_code, msg)
+
+            resp = JSON.unmarshal(str(response.content, UTF_8), EndpointResp)
+            if resp.code == OK:
+                pass
+            elif resp.code == SYSTEM_BUSY:
+                raise ServerException(resp.code, "system busy")
+            elif resp.code == INTERNAL_ERROR:
+                raise ServerException(resp.code, resp.msg)
+            else:
+                raise ClientException(resp.code, resp.msg)
+
+            data = resp.data
+            if data.ClientConfig is not None:
+                self._configure(data.ClientConfig)
+
+            return data.URL
+
+    return _IsolatedLarkWsClient()
 
 
 @dataclass(frozen=True)
@@ -548,9 +689,10 @@ class FeishuTransport:
             builder = builder.register_p2_card_action_trigger(_handle_card_sync)
         handler = builder.build()
 
-        ws_client = lark.ws.Client(
-            self.app_id,
-            self.app_secret,
+        ws_client = _build_isolated_ws_client(
+            lark,
+            app_id=self.app_id,
+            app_secret=self.app_secret,
             event_handler=handler,
             log_level=lark.LogLevel.WARNING,
             domain=domain_url,
@@ -561,14 +703,9 @@ class FeishuTransport:
         def _run_ws() -> None:
             ws_loop = asyncio.new_event_loop()
             asyncio.set_event_loop(ws_loop)
-            _WS_THREAD_LOCAL.loop = ws_loop
             self._ws_loop = ws_loop
+            ws_client.bind_loop(ws_loop)
             exit_exc: Optional[BaseException] = None
-            try:
-                import lark_oapi.ws.client as ws_client_mod
-                _install_ws_shims(ws_client_mod)
-            except Exception:
-                pass
             try:
                 ws_client.start()
             except Exception as exc:
@@ -576,10 +713,6 @@ class FeishuTransport:
                 if not self._ws_stop_event.is_set():
                     logger.warning("Feishu WS client stopped with error: %s", exc)
             finally:
-                try:
-                    _WS_THREAD_LOCAL.loop = None
-                except Exception:
-                    pass
                 try:
                     ws_loop.close()
                 except Exception:

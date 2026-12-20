@@ -40,11 +40,10 @@ from hermes_feishu_card2.card_stream import (  # noqa: E402
 from hermes_feishu_card2.config import MAX_CARD_BYTES  # noqa: E402
 from hermes_feishu_card2.standalone import standalone_send  # noqa: E402
 from hermes_feishu_card2.transport import (  # noqa: E402
+    DEFAULT_WS_ENDPOINT_TIMEOUT,
     FeishuApiResult,
     FeishuTransport,
-    _RequestsWithEndpointTimeout,
-    _WS_THREAD_LOCAL,
-    _install_ws_shims,
+    _build_isolated_ws_client,
 )
 from hermes_feishu_card2.turn_registry import TurnContextRegistry  # noqa: E402
 
@@ -106,56 +105,108 @@ class _RecordingCardKitTransport:
 
 
 class TestCR03WsIsolationAndTimeout(unittest.IsolatedAsyncioTestCase):
-    def test_thread_local_loop_proxy_isolates_concurrent_profiles(self) -> None:
-        fake_mod = types.SimpleNamespace(
-            loop=types.SimpleNamespace(tag="fallback"),
-            requests=types.SimpleNamespace(post=lambda *a, **kw: (a, kw)),
+    def test_isolated_ws_client_uses_per_instance_loop_without_global_rebinding(self) -> None:
+        import lark_oapi as lark
+        import lark_oapi.ws.client as ws_mod
+
+        orig_mod_loop = ws_mod.loop
+        orig_mod_requests = ws_mod.requests
+
+        handler = lark.EventDispatcherHandler.builder("", "").build()
+        c1 = _build_isolated_ws_client(
+            lark,
+            app_id="cli_iso_1",
+            app_secret="sec_iso_1",
+            event_handler=handler,
+            log_level=lark.LogLevel.WARNING,
+            domain=lark.FEISHU_DOMAIN,
         )
-        _install_ws_shims(fake_mod)
-        # Idempotent second install does not double-wrap
-        _install_ws_shims(fake_mod)
+        c2 = _build_isolated_ws_client(
+            lark,
+            app_id="cli_iso_2",
+            app_secret="sec_iso_2",
+            event_handler=handler,
+            log_level=lark.LogLevel.WARNING,
+            domain=lark.FEISHU_DOMAIN,
+        )
 
-        barrier = threading.Barrier(2)
-        seen: dict[str, str] = {}
+        # Must NEVER rebind lark_oapi.ws.client globals or write WS shim keys into sys.__dict__
+        self.assertIs(ws_mod.loop, orig_mod_loop)
+        self.assertIs(ws_mod.requests, orig_mod_requests)
+        self.assertNotIn("_hermes_feishu_card2_ws_shim_lock", sys.__dict__)
+        self.assertNotIn("_hermes_feishu_card2_ws_thread_local", sys.__dict__)
 
-        def _worker(name: str) -> None:
-            _WS_THREAD_LOCAL.loop = types.SimpleNamespace(tag=name)
-            try:
-                barrier.wait(timeout=2.0)
-                seen[name] = fake_mod.loop.tag
-                barrier.wait(timeout=2.0)
-                seen[f"{name}_after"] = fake_mod.loop.tag
-            finally:
-                _WS_THREAD_LOCAL.loop = None
+        seen_loops: dict[str, asyncio.AbstractEventLoop] = {}
+        loop1 = asyncio.new_event_loop()
+        loop2 = asyncio.new_event_loop()
+        c1.bind_loop(loop1)
+        c2.bind_loop(loop2)
 
-        t1 = threading.Thread(target=_worker, args=("profile_a",))
-        t2 = threading.Thread(target=_worker, args=("profile_b",))
-        t1.start()
-        t2.start()
-        t1.join(timeout=3.0)
-        t2.join(timeout=3.0)
+        async def _fake_connect(tag: str) -> None:
+            seen_loops[tag] = asyncio.get_running_loop()
 
-        self.assertEqual(seen["profile_a"], "profile_a")
-        self.assertEqual(seen["profile_b"], "profile_b")
-        self.assertEqual(seen["profile_a_after"], "profile_a")
-        self.assertEqual(seen["profile_b_after"], "profile_b")
-        # Main thread falls back cleanly
-        self.assertEqual(fake_mod.loop.tag, "fallback")
+        async def _fake_ping() -> None:
+            return None
 
-    def test_requests_endpoint_timeout_wrapper(self) -> None:
+        async def _fake_idle() -> None:
+            return None
+
+        c1._connect = lambda: _fake_connect("c1")
+        c1._ping_loop = _fake_ping
+        c1._idle_forever = _fake_idle
+        c2._connect = lambda: _fake_connect("c2")
+        c2._ping_loop = _fake_ping
+        c2._idle_forever = _fake_idle
+
+        try:
+            t1 = threading.Thread(target=c1.start)
+            t2 = threading.Thread(target=c2.start)
+            t1.start()
+            t2.start()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+        finally:
+            loop1.close()
+            loop2.close()
+
+        self.assertIs(seen_loops["c1"], loop1)
+        self.assertIs(seen_loops["c2"], loop2)
+        self.assertIsNot(seen_loops["c1"], seen_loops["c2"])
+        self.assertIs(ws_mod.loop, orig_mod_loop)
+
+    def test_isolated_ws_client_get_conn_url_passes_explicit_timeout(self) -> None:
+        import lark_oapi as lark
+        import lark_oapi.ws.client as ws_mod
+
+        orig_mod_requests = ws_mod.requests
+        handler = lark.EventDispatcherHandler.builder("", "").build()
+        client = _build_isolated_ws_client(
+            lark,
+            app_id="cli_to",
+            app_secret="sec_to",
+            event_handler=handler,
+            log_level=lark.LogLevel.WARNING,
+            domain=lark.FEISHU_DOMAIN,
+        )
+
         captured: list[dict] = []
 
-        class _FakeReq:
-            def post(self, url, **kwargs):
-                captured.append({"url": url, **kwargs})
-                return "ok"
+        class _FakeResp:
+            status_code = 200
+            content = json.dumps(
+                {"code": 0, "msg": "ok", "data": {"URL": "wss://open.feishu.cn/ws?device_id=d1&service_id=1"}}
+            ).encode("utf-8")
 
-        wrapped = _RequestsWithEndpointTimeout(_FakeReq())
-        wrapped.post("https://open.feishu.cn/callback/ws/endpoint")
-        wrapped.post("https://open.feishu.cn/callback/ws/endpoint", timeout=5)
+        def _fake_post(url, **kwargs):
+            captured.append({"url": url, **kwargs})
+            return _FakeResp()
 
-        self.assertEqual(captured[0]["timeout"], (10.0, 30.0))
-        self.assertEqual(captured[1]["timeout"], 5)
+        with patch("requests.post", side_effect=_fake_post):
+            url = client._get_conn_url()
+
+        self.assertIn("wss://open.feishu.cn/ws", url)
+        self.assertEqual(captured[0]["timeout"], DEFAULT_WS_ENDPOINT_TIMEOUT)
+        self.assertIs(ws_mod.requests, orig_mod_requests)
 
     def test_stop_ws_waits_for_disconnect_before_stopping_loop(self) -> None:
         tr = FeishuTransport("cli_ws", "sec_ws")

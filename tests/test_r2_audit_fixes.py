@@ -38,8 +38,7 @@ from hermes_feishu_card2.card_stream import (  # noqa: E402
 from hermes_feishu_card2.config import MAX_CARD_BYTES  # noqa: E402
 from hermes_feishu_card2.transport import (  # noqa: E402
     FeishuApiResult,
-    _WS_THREAD_LOCAL,
-    _install_ws_shims,
+    _build_isolated_ws_client,
 )
 
 
@@ -129,14 +128,22 @@ class TestR2DisconnectAndWsLifecycle(unittest.IsolatedAsyncioTestCase):
         adapter._set_fatal_error.assert_called_once()
         adapter._notify_fatal_error.assert_awaited_once()
 
-    def test_r2_03_install_ws_shims_survives_module_reload_without_double_wrapping(self) -> None:
-        fake_mod = types.SimpleNamespace(
-            loop=types.SimpleNamespace(tag="fallback"),
-            requests=types.SimpleNamespace(post=lambda *a, **kw: (a, kw)),
+    def test_r2_03_isolated_ws_client_leaves_sdk_globals_and_sys_untouched_across_reload(self) -> None:
+        import lark_oapi as lark
+        import lark_oapi.ws.client as ws_mod
+
+        orig_loop = ws_mod.loop
+        orig_requests = ws_mod.requests
+        handler = lark.EventDispatcherHandler.builder("", "").build()
+
+        c1 = _build_isolated_ws_client(
+            lark,
+            app_id="cli_r2_1",
+            app_secret="sec_r2_1",
+            event_handler=handler,
+            log_level=lark.LogLevel.WARNING,
+            domain=lark.FEISHU_DOMAIN,
         )
-        _install_ws_shims(fake_mod)
-        first_loop_proxy = fake_mod.loop
-        first_req_proxy = fake_mod.requests
 
         # Simulate plugin hot reload by loading a fresh copy of transport.py under a new module name
         mod_name = "hermes_feishu_card2._reloaded_transport_test"
@@ -153,34 +160,20 @@ class TestR2DisconnectAndWsLifecycle(unittest.IsolatedAsyncioTestCase):
         finally:
             sys.modules.pop(mod_name, None)
 
-        # Shared threading.local survives reload
-        self.assertIs(reloaded._WS_THREAD_LOCAL, _WS_THREAD_LOCAL)
+        c2 = reloaded._build_isolated_ws_client(
+            lark,
+            app_id="cli_r2_2",
+            app_secret="sec_r2_2",
+            event_handler=handler,
+            log_level=lark.LogLevel.WARNING,
+            domain=lark.FEISHU_DOMAIN,
+        )
 
-        # Re-installing shims from reloaded module must NOT wrap proxies a second time
-        reloaded._install_ws_shims(fake_mod)
-        self.assertIs(fake_mod.loop, first_loop_proxy)
-        self.assertIs(fake_mod.requests, first_req_proxy)
-
-        # Threads writing to reloaded._WS_THREAD_LOCAL still resolve through the original proxy
-        seen: dict[str, str] = {}
-        barrier = threading.Barrier(2)
-
-        def _worker(tag: str, tl: threading.local) -> None:
-            tl.loop = types.SimpleNamespace(tag=tag)
-            try:
-                barrier.wait(timeout=2.0)
-                seen[tag] = fake_mod.loop.tag
-            finally:
-                tl.loop = None
-
-        t1 = threading.Thread(target=_worker, args=("old_mod_thread", _WS_THREAD_LOCAL))
-        t2 = threading.Thread(target=_worker, args=("new_mod_thread", reloaded._WS_THREAD_LOCAL))
-        t1.start()
-        t2.start()
-        t1.join(timeout=3.0)
-        t2.join(timeout=3.0)
-
-        self.assertEqual(seen, {"old_mod_thread": "old_mod_thread", "new_mod_thread": "new_mod_thread"})
+        # Zero process-wide SDK rebinding and zero shared state on sys.__dict__
+        self.assertIs(ws_mod.loop, orig_loop)
+        self.assertIs(ws_mod.requests, orig_requests)
+        self.assertFalse(any(k.startswith("_hermes_feishu_card2_ws_") for k in sys.__dict__))
+        self.assertIsNot(c1, c2)
 
 
 class TestR2RolloverFallbackAndRecovery(unittest.IsolatedAsyncioTestCase):
