@@ -18,6 +18,10 @@ from gateway.platforms.base import (
     validate_inbound_media_size,
 )
 try:
+    from gateway.platforms.base import get_inbound_media_max_bytes
+except ImportError:  # pragma: no cover - backward compatibility with older Hermes builds
+    get_inbound_media_max_bytes = None
+try:
     from gateway.platforms.base import transcode_to_ogg_opus
 except ImportError:  # pragma: no cover - backward compatibility with older Hermes builds
     transcode_to_ogg_opus = None
@@ -33,14 +37,12 @@ logger = logging.getLogger(__name__)
 # Feishu OpenAPI hard outbound upload size limits
 MAX_FEISHU_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_FEISHU_FILE_BYTES = 30 * 1024 * 1024  # 30 MB
-_OPUS_NATIVE_EXTS = frozenset({".opus", ".ogg", ".amr"})
+_OPUS_NATIVE_EXTS = frozenset({".opus", ".ogg"})
 
 _FEISHU_FILE_TYPE_MAP = {
     ".opus": "opus",
     ".ogg": "opus",
-    ".amr": "opus",
     ".mp4": "mp4",
-    ".mov": "mp4",
     ".pdf": "pdf",
     ".doc": "doc",
     ".docx": "doc",
@@ -142,13 +144,24 @@ def check_outbound_file_size(
     return None
 
 
+def is_ogg_opus_file(path: Path) -> bool:
+    """Return True if ``path`` starts with an OggS header carrying an ``OpusHead`` packet."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(128)
+    except OSError:
+        return False
+    return head[:4] == b"OggS" and b"OpusHead" in head
+
+
 def prepare_opus_voice_file(path: Path) -> tuple[Path, bool]:
     """Best-effort transcode non-Opus audio to Ogg/Opus for Feishu native voice bubbles.
 
     Returns ``(effective_path, should_cleanup)``. Falls back to the original path when
     already Opus-compatible or when ``ffmpeg``/``transcode_to_ogg_opus`` is unavailable.
     """
-    if path.suffix.lower() in _OPUS_NATIVE_EXTS:
+    suffix = path.suffix.lower()
+    if suffix == ".opus" or (suffix == ".ogg" and is_ogg_opus_file(path)):
         return path, False
     if not callable(transcode_to_ogg_opus):
         return path, False
@@ -198,47 +211,92 @@ def probe_media_duration_ms(path: Path) -> Optional[int]:
 
 
 def extract_video_thumbnail_bytes(path: Path) -> Optional[bytes]:
-    """Best-effort extract a JPEG cover frame from a local video via ffmpeg."""
+    """Best-effort extract a JPEG cover frame from a local video via ffmpeg (falls back to ``-ss 0``)."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return None
-    try:
-        proc = subprocess.run(
-            [
-                ffmpeg,
-                "-v",
-                "error",
-                "-ss",
-                "0.5",
-                "-i",
-                str(path),
-                "-frames:v",
-                "1",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "mjpeg",
-                "pipe:1",
-            ],
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout and len(proc.stdout) <= MAX_FEISHU_IMAGE_BYTES:
-            return proc.stdout
-    except Exception:
-        return None
+    for seek in ("0.5", "0"):
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-v",
+                    "error",
+                    "-ss",
+                    seek,
+                    "-i",
+                    str(path),
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout and len(proc.stdout) <= MAX_FEISHU_IMAGE_BYTES:
+                return proc.stdout
+        except Exception:
+            return None
     return None
 
 
-async def download_remote_bytes(url: str) -> tuple[bytes, str]:
-    """Download remote media strictly via Hermes' SSRF-guarded ``platform_http_client``."""
+def _resolve_stream_byte_limit(max_bytes: Optional[int] = None) -> int:
+    inbound_limit = 0
+    if callable(get_inbound_media_max_bytes):
+        try:
+            inbound_limit = int(get_inbound_media_max_bytes() or 0)
+        except Exception:
+            inbound_limit = 0
+    caller_limit = int(max_bytes or 0) if max_bytes is not None else 0
+    if inbound_limit > 0 and caller_limit > 0:
+        return min(inbound_limit, caller_limit)
+    return inbound_limit or caller_limit
+
+
+def _check_stream_size(size: int, *, media_type: str, max_bytes: Optional[int] = None) -> None:
+    validate_inbound_media_size(size, media_type=media_type)
+    if max_bytes is not None and max_bytes > 0 and size > max_bytes:
+        raise ValueError(
+            f"Remote {media_type} exceeds {max_bytes / (1024 * 1024):.0f} MB limit ({size / (1024 * 1024):.1f} MB)"
+        )
+
+
+async def download_remote_bytes(url: str, *, max_bytes: Optional[int] = None) -> tuple[bytes, str]:
+    """Download remote media strictly via Hermes' SSRF-guarded ``platform_http_client`` with streaming size cap."""
     async with platform_http_client() as client:
-        resp = await client.get(url, follow_redirects=True)
-        resp.raise_for_status()
-        data = await resp.aread()
-        validate_inbound_media_size(len(data), media_type="remote media")
-        content_type = str(resp.headers.get("content-type") or "").split(";")[0].strip()
+        if callable(getattr(client, "stream", None)):
+            async with client.stream("GET", url, follow_redirects=True) as resp:
+                resp.raise_for_status()
+                cl_hdr = str(resp.headers.get("content-length") or "").strip()
+                if cl_hdr:
+                    try:
+                        declared = int(cl_hdr)
+                    except ValueError:
+                        declared = 0
+                    if declared > 0:
+                        _check_stream_size(declared, media_type="remote media", max_bytes=max_bytes)
+                buf = bytearray()
+                limit = _resolve_stream_byte_limit(max_bytes)
+                async for chunk in resp.aiter_bytes():
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if limit > 0 and len(buf) > limit:
+                        _check_stream_size(len(buf), media_type="remote media", max_bytes=max_bytes)
+                data = bytes(buf)
+                _check_stream_size(len(data), media_type="remote media", max_bytes=max_bytes)
+                content_type = str(resp.headers.get("content-type") or "").split(";")[0].strip()
+        else:
+            resp = await client.get(url, follow_redirects=True)
+            resp.raise_for_status()
+            data = await resp.aread()
+            _check_stream_size(len(data), media_type="remote media", max_bytes=max_bytes)
+            content_type = str(resp.headers.get("content-type") or "").split(";")[0].strip()
         if not content_type:
             guessed, _ = mimetypes.guess_type(url)
             content_type = guessed or "application/octet-stream"
@@ -281,7 +339,26 @@ async def download_message_resource(
     raw_file = getattr(resp, "file", None)
     if raw_file is None:
         return None
-    data = raw_file.read() if hasattr(raw_file, "read") else bytes(raw_file)
+    if hasattr(raw_file, "read"):
+        limit = _resolve_stream_byte_limit()
+        if limit > 0:
+            buf = bytearray()
+            chunk_size = 65536
+            try:
+                while True:
+                    chunk = raw_file.read(chunk_size)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > limit:
+                        validate_inbound_media_size(len(buf), media_type=resource_type)
+                data = bytes(buf)
+            except TypeError:
+                data = raw_file.read()
+        else:
+            data = raw_file.read()
+    else:
+        data = bytes(raw_file)
     validate_inbound_media_size(len(data), media_type=resource_type)
     return data
 

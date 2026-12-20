@@ -12,6 +12,7 @@ import asyncio
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
@@ -57,9 +58,9 @@ class TurnContextRegistry:
         # Detached background subagent tracking: survives parent card finalize so subagent_stop
         # can backfill the parent card in-place and isolate child tool calls from the parent panel.
         self._active_child_sessions: dict[str, tuple[Any, float]] = _state.setdefault("active_child_sessions", {})
-        # Short-lived (chat_id, thread_id) -> (parent_card_message_id, ts) anchor so the follow-up
-        # delegation result card automatically quotes the original dispatch card.
-        self._pending_subagent_anchors: dict[tuple[str, str], tuple[str, float]] = _state.setdefault(
+        # Short-lived (chat_id, thread_id) -> FIFO deque[(parent_card_message_id, ts)] anchors so follow-up
+        # delegation result cards automatically quote their original dispatch card without overwriting each other.
+        self._pending_subagent_anchors: dict[tuple[str, str], deque[tuple[str, float]]] = _state.setdefault(
             "pending_subagent_anchors", {}
         )
 
@@ -164,9 +165,9 @@ class TurnContextRegistry:
             if env_platform and env_platform != PLATFORM_NAME:
                 return None
 
+        explicit_sid = str(kwargs.get("parent_session_id") or kwargs.get("session_id") or "").strip()
         session_id = str(
-            kwargs.get("parent_session_id")
-            or kwargs.get("session_id")
+            explicit_sid
             or get_session_env("HERMES_SESSION_ID", "")
             or ""
         ).strip()
@@ -178,6 +179,12 @@ class TurnContextRegistry:
         chat_id = str(get_session_env("HERMES_SESSION_CHAT_ID", "") or "").strip()
         thread_id = str(get_session_env("HERMES_SESSION_THREAD_ID", "") or "").strip()
         msg_id = str(get_session_env("HERMES_SESSION_MESSAGE_ID", "") or "").strip()
+
+        def _can_bind_fallback(candidate: Any) -> bool:
+            if not explicit_sid:
+                return True
+            bound_sids = [k for k, v in self._by_session_id.items() if v is candidate]
+            return not bound_sids or explicit_sid in bound_sids
 
         with self._lock:
             self._evict_expired_locked()
@@ -204,33 +211,50 @@ class TurnContextRegistry:
             if explicit_session_key and explicit_session_key in self._by_session_key:
                 if not explicit_platform or explicit_platform == PLATFORM_NAME:
                     matched = self._by_session_key[explicit_session_key]
-                    if session_id:
-                        self._by_session_id[session_id] = matched
-                    self._created_at[id(matched)] = time.monotonic()
-                    return matched
+                    if _can_bind_fallback(matched):
+                        if session_id:
+                            self._by_session_id[session_id] = matched
+                        self._created_at[id(matched)] = time.monotonic()
+                        return matched
 
             # Fall back to route/reply binding ONLY when Hermes SessionContext confirms feishu_card2.
             if env_platform != PLATFORM_NAME:
                 return None
             if session_key and session_key in self._by_session_key:
                 matched = self._by_session_key[session_key]
-                if session_id:
-                    self._by_session_id[session_id] = matched
-                self._created_at[id(matched)] = time.monotonic()
-                return matched
+                if _can_bind_fallback(matched):
+                    if session_id:
+                        self._by_session_id[session_id] = matched
+                    self._created_at[id(matched)] = time.monotonic()
+                    return matched
             if chat_id and (chat_id, thread_id) in self._by_route:
                 matched = self._by_route[(chat_id, thread_id)]
-                if session_id:
-                    self._by_session_id[session_id] = matched
-                self._created_at[id(matched)] = time.monotonic()
-                return matched
+                if _can_bind_fallback(matched):
+                    if session_id:
+                        self._by_session_id[session_id] = matched
+                    self._created_at[id(matched)] = time.monotonic()
+                    return matched
             if chat_id and msg_id and (chat_id, msg_id) in self._by_reply_to:
                 matched = self._by_reply_to[(chat_id, msg_id)]
-                if session_id:
-                    self._by_session_id[session_id] = matched
-                self._created_at[id(matched)] = time.monotonic()
-                return matched
+                if _can_bind_fallback(matched):
+                    if session_id:
+                        self._by_session_id[session_id] = matched
+                    self._created_at[id(matched)] = time.monotonic()
+                    return matched
         return None
+
+    def _prune_subagent_anchors_locked(self, now: float, window_s: float = 60.0) -> None:
+        for k, raw in list(self._pending_subagent_anchors.items()):
+            # Handle legacy single-tuple entries if shared global state survived a hot-reload.
+            if isinstance(raw, tuple):
+                q: deque[tuple[str, float]] = deque([raw])
+                self._pending_subagent_anchors[k] = q
+            else:
+                q = raw
+            while q and now - q[0][1] > window_s:
+                q.popleft()
+            if not q:
+                self._pending_subagent_anchors.pop(k, None)
 
     def record_subagent_reply_anchor(
         self,
@@ -242,12 +266,17 @@ class TurnContextRegistry:
         mid = str(card_message_id or "").strip()
         if not cid or not mid:
             return
+        key = (cid, str(thread_id or "").strip())
         with self._lock:
             now = time.monotonic()
-            for k, (_m, ts) in list(self._pending_subagent_anchors.items()):
-                if now - ts > 60.0:
-                    self._pending_subagent_anchors.pop(k, None)
-            self._pending_subagent_anchors[(cid, str(thread_id or "").strip())] = (mid, now)
+            self._prune_subagent_anchors_locked(now, window_s=60.0)
+            q = self._pending_subagent_anchors.get(key)
+            if not isinstance(q, deque):
+                q = deque()
+                self._pending_subagent_anchors[key] = q
+            q.append((mid, now))
+            while len(q) > 32:
+                q.popleft()
 
     def pop_subagent_reply_anchor(
         self,
@@ -261,16 +290,31 @@ class TurnContextRegistry:
             return None
         key = (cid, str(thread_id or "").strip())
         with self._lock:
-            entry = self._pending_subagent_anchors.pop(key, None)
-            if entry is None:
+            now = time.monotonic()
+            raw = self._pending_subagent_anchors.get(key)
+            if raw is None:
                 return None
-            mid, ts = entry
-            if time.monotonic() - ts > window_s:
-                return None
-            return mid
+            if isinstance(raw, tuple):
+                self._pending_subagent_anchors.pop(key, None)
+                mid, ts = raw
+                return mid if now - ts <= window_s else None
+            while raw:
+                mid, ts = raw.popleft()
+                if now - ts <= window_s:
+                    if not raw:
+                        self._pending_subagent_anchors.pop(key, None)
+                    return mid
+            self._pending_subagent_anchors.pop(key, None)
+            return None
+
+    def _track_child_session_locked(self, child_id: str, session: Optional[Any]) -> None:
+        self._active_child_sessions[child_id] = (session, time.monotonic())
+        if len(self._active_child_sessions) > 512:
+            oldest_key = min(self._active_child_sessions, key=lambda k: self._active_child_sessions[k][1])
+            self._active_child_sessions.pop(oldest_key, None)
 
     def _is_isolated_child_tool_event(self, kwargs: dict[str, Any]) -> bool:
-        """Return True if a tool hook belongs to a tracked child subagent rather than the parent turn."""
+        """Return True if a tool hook belongs to a tracked child/grandchild subagent."""
         sid = str(kwargs.get("session_id") or get_session_env("HERMES_SESSION_ID", "") or "").strip()
         if not sid:
             return False
@@ -283,14 +327,30 @@ class TurnContextRegistry:
         if hook_name in {"on_tool_start", "pre_tool_call", "post_tool_call"} and self._is_isolated_child_tool_event(kwargs):
             return None
 
+        if hook_name == "subagent_start":
+            child_id = str(kwargs.get("child_session_id") or kwargs.get("child_subagent_id") or "").strip()
+            parent_sid = str(kwargs.get("parent_session_id") or "").strip()
+            if parent_sid and child_id and child_id != parent_sid:
+                with self._lock:
+                    self._evict_expired_locked()
+                    if parent_sid in self._active_child_sessions and parent_sid not in self._by_session_id:
+                        # Transitive grandchild isolation: track as isolated child without mutating grandparent panel.
+                        self._track_child_session_locked(child_id, None)
+                        return None
+
         if hook_name == "subagent_stop":
             child_sid = str(kwargs.get("child_session_id") or kwargs.get("child_subagent_id") or "").strip()
             session = None
+            found_child = False
             with self._lock:
                 self._evict_expired_locked()
                 if child_sid and child_sid in self._active_child_sessions:
                     session, _ts = self._active_child_sessions.pop(child_sid)
-            if session is None:
+                    found_child = True
+            if found_child:
+                if session is None:
+                    return None
+            else:
                 session = self.lookup_for_hook(kwargs, is_stream_hook=False)
             if session is None:
                 return None
@@ -356,10 +416,7 @@ class TurnContextRegistry:
             parent_sid = str(kwargs.get("parent_session_id") or "").strip()
             if child_id and child_id != parent_sid:
                 with self._lock:
-                    self._active_child_sessions[child_id] = (session, time.monotonic())
-                    if len(self._active_child_sessions) > 128:
-                        oldest_key = min(self._active_child_sessions, key=lambda k: self._active_child_sessions[k][1])
-                        self._active_child_sessions.pop(oldest_key, None)
+                    self._track_child_session_locked(child_id, session)
             fn = getattr(session, "record_subagent_start", None)
             if callable(fn):
                 _schedule_on_session_loop(
@@ -411,9 +468,7 @@ class TurnContextRegistry:
         for child_sid, (_sess, ts) in list(self._active_child_sessions.items()):
             if now - ts > self._ttl_seconds:
                 self._active_child_sessions.pop(child_sid, None)
-        for anchor_key, (_mid, ts) in list(self._pending_subagent_anchors.items()):
-            if now - ts > 60.0:
-                self._pending_subagent_anchors.pop(anchor_key, None)
+        self._prune_subagent_anchors_locked(now, window_s=60.0)
         expired_ids = [sid for sid, ts in self._created_at.items() if now - ts > self._ttl_seconds]
         if not expired_ids:
             return

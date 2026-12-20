@@ -354,7 +354,7 @@ class CardActionRouter:
         stored = self._approvals.get(approval_key) if approval_key else None
         expected_chat_id = stored[1] if isinstance(stored, tuple) and len(stored) >= 2 else ""
 
-        if expected_chat_id and ctx.chat_id and ctx.chat_id != expected_chat_id:
+        if expected_chat_id and ctx.chat_id != expected_chat_id:
             if approval_is_list_only(session_key, request_id):
                 return build_callback_response()
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
@@ -434,7 +434,7 @@ class CardActionRouter:
         clarify_id = str(ctx.action_value.get("clarify_id") or "")
         mode = str(ctx.action_value.get("mode") or "single")
         expected_chat_id = self.get_clarify_chat_id(clarify_id)
-        if expected_chat_id and ctx.chat_id and ctx.chat_id != expected_chat_id:
+        if expected_chat_id and ctx.chat_id != expected_chat_id:
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
 
         admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
@@ -524,7 +524,7 @@ class CardActionRouter:
                 toast_type="warning",
             )
 
-        if state.chat_id and ctx.chat_id and ctx.chat_id != state.chat_id:
+        if state.chat_id and ctx.chat_id != state.chat_id:
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
 
         refusal = picker_refusal(state.on_selected, ctx.clicker_id, extra=self._adapter_extra())
@@ -535,7 +535,9 @@ class CardActionRouter:
         if action_kind == "page":
             state.page = max(0, int(ctx.action_value.get("page", 0) or 0))
             if "provider" in ctx.action_value:
-                state.selected_provider = str(ctx.action_value["provider"] or "")
+                resolved_prov = self._match_picker_provider(state, str(ctx.action_value["provider"] or ""))
+                if resolved_prov is not None:
+                    state.selected_provider = resolved_prov
             card = self._render_picker_card(state)
             return build_callback_response(card_dict=card)
 
@@ -545,8 +547,10 @@ class CardActionRouter:
                 if isinstance(ctx.option, str) and ctx.option.strip()
                 else ctx.action_value.get("provider")
             )
-            state.selected_provider = str(chosen_prov or "")
-            state.page = 0
+            resolved_prov = self._match_picker_provider(state, str(chosen_prov or ""))
+            if resolved_prov is not None:
+                state.selected_provider = resolved_prov
+                state.page = 0
             card = self._render_picker_card(state)
             return build_callback_response(card_dict=card)
 
@@ -563,6 +567,21 @@ class CardActionRouter:
             toast_text=t("picker_selected_toast", lang, label=chosen_label),
             toast_type="success",
         )
+
+    @staticmethod
+    def _match_picker_provider(state: ActivePickerState, candidate: str) -> Optional[str]:
+        """Validate a provider selection against ``state.providers`` (matching full or 120-char truncated slug)."""
+        target = candidate.strip()
+        if not target:
+            return None
+        for p in state.providers or ():
+            if isinstance(p, dict):
+                slug = str(p.get("slug") or p.get("id") or p.get("name") or "").strip()
+            else:
+                slug = str(getattr(p, "slug", "") or getattr(p, "id", "") or getattr(p, "name", "")).strip()
+            if slug and (slug == target or slug[:120] == target):
+                return slug
+        return None
 
     def _render_picker_card(self, state: ActivePickerState) -> dict[str, Any]:
         lang = self._language
@@ -633,10 +652,10 @@ class CardActionRouter:
             choice = "cancel"
         state = self._slash_confirms.get(confirm_id) if confirm_id else None
         session_key = state.session_key if state is not None else str(ctx.action_value.get("session_key") or "")
-        expected_chat_id = state.chat_id if state is not None else ""
+        expected_chat_id = state.chat_id if state is not None else str(ctx.action_value.get("chat_id") or "").strip()
         title = state.title if state is not None else str(ctx.action_value.get("title") or "")
 
-        if expected_chat_id and ctx.chat_id and ctx.chat_id != expected_chat_id:
+        if not ctx.chat_id or (expected_chat_id and ctx.chat_id != expected_chat_id):
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
 
         admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
@@ -660,6 +679,12 @@ class CardActionRouter:
                 toast_type="warning",
             )
 
+        if not callable(resolve_slash_confirm):
+            return build_callback_response(
+                toast_text=t("slash_confirm_unavailable_toast", lang),
+                toast_type="warning",
+            )
+
         self._slash_confirms.pop(confirm_id, None)
         decision_key = {
             "once": "slash_confirm_once",
@@ -669,17 +694,16 @@ class CardActionRouter:
         decision_label = t(decision_key, lang)
         cancelled = choice == "cancel"
 
-        if callable(resolve_slash_confirm):
-            self._schedule_slash_confirm_resolve(
-                session_key=session_key,
-                confirm_id=confirm_id,
-                choice=choice,
-                title=title,
-                decision_label=decision_label,
-                actor_id=ctx.clicker_id,
-                cancelled=cancelled,
-                message_id=(state.message_id if state is not None else "") or ctx.open_message_id,
-            )
+        self._schedule_slash_confirm_resolve(
+            session_key=session_key,
+            confirm_id=confirm_id,
+            choice=choice,
+            title=title,
+            decision_label=decision_label,
+            actor_id=ctx.clicker_id,
+            cancelled=cancelled,
+            message_id=(state.message_id if state is not None else "") or ctx.open_message_id,
+        )
 
         card = build_slash_confirm_resolved_card(
             title=title,
@@ -767,10 +791,10 @@ class CardActionRouter:
                 toast_type="warning",
             )
 
-        if state.chat_id and ctx.chat_id and ctx.chat_id != state.chat_id:
+        if state.chat_id and ctx.chat_id != state.chat_id:
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
 
-        if state.user_id and ctx.clicker_id != state.user_id:
+        if not state.user_id or ctx.clicker_id != state.user_id:
             return build_callback_response(
                 toast_text=t("vault_code_not_author_toast", lang),
                 toast_type="warning",
@@ -815,14 +839,41 @@ class CardActionRouter:
             return build_callback_response(toast_text=refusal_text(refusal), toast_type="warning")
 
         active = self._active_update_prompt
-        if active is None or active[0] != prompt_id:
-            return build_callback_response(
-                card_dict=build_clarify_retired_card(t("update_prompt_stale_toast", lang), lang=lang),
-                toast_text=t("update_prompt_stale_toast", lang),
-                toast_type="warning",
-            )
-        if active[1] and ctx.chat_id and ctx.chat_id != active[1]:
-            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+        if active is not None:
+            if active[0] != prompt_id:
+                return build_callback_response(
+                    card_dict=build_clarify_retired_card(t("update_prompt_stale_toast", lang), lang=lang),
+                    toast_text=t("update_prompt_stale_toast", lang),
+                    toast_type="warning",
+                )
+            if active[1] and ctx.chat_id != active[1]:
+                return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+        else:
+            # Recover across gateway restart when HERMES_HOME/.update_pending.json matches this chat.
+            recovered_ok = False
+            try:
+                from hermes_constants import get_hermes_home
+
+                home = Path(get_hermes_home())
+                pending_path = home / ".update_pending.json"
+                response_path = home / ".update_response"
+                if pending_path.is_file() and not response_path.exists():
+                    pending = json.loads(pending_path.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(pending, dict)
+                        and str(pending.get("platform") or "").strip().lower() == "feishu_card2"
+                        and str(pending.get("chat_id") or "").strip() == ctx.chat_id
+                        and ctx.chat_id
+                    ):
+                        recovered_ok = True
+            except Exception:
+                recovered_ok = False
+            if not recovered_ok:
+                return build_callback_response(
+                    card_dict=build_clarify_retired_card(t("update_prompt_stale_toast", lang), lang=lang),
+                    toast_text=t("update_prompt_stale_toast", lang),
+                    toast_type="warning",
+                )
 
         try:
             from hermes_constants import get_hermes_home
@@ -850,7 +901,7 @@ class CardActionRouter:
         lang = self._language
         expected_chat_id = str(ctx.action_value.get("chat_id") or "").strip()
         chat_id = ctx.chat_id or expected_chat_id
-        if not chat_id or (expected_chat_id and ctx.chat_id and ctx.chat_id != expected_chat_id):
+        if not chat_id or (expected_chat_id and ctx.chat_id != expected_chat_id):
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
 
         admitted = self._is_actor_admitted(ctx.clicker_id, chat_id)
@@ -863,24 +914,31 @@ class CardActionRouter:
             or None
         )
         stream_mgr = getattr(self._adapter, "_stream_manager", None)
-        is_active = False
+        active_session = None
         if stream_mgr is not None:
-            has_active = getattr(stream_mgr, "has_active_session", None)
-            if callable(has_active) and has_active(chat_id, thread_id=thread_id):
-                is_active = True
+            get_stop_sess = getattr(stream_mgr, "get_active_session_for_stop", None)
+            if callable(get_stop_sess):
+                active_session = get_stop_sess(
+                    chat_id,
+                    thread_id=thread_id,
+                    card_message_id=ctx.open_message_id or None,
+                )
             else:
-                key = (chat_id, thread_id or "")
-                pending_cards = getattr(stream_mgr, "_pending_final_cards", {})
-                active_sessions = getattr(stream_mgr, "_sessions", {})
-                is_active = key in pending_cards or key in active_sessions
+                has_active = getattr(stream_mgr, "has_active_session", None)
+                if callable(has_active) and has_active(chat_id, thread_id=thread_id):
+                    active_session = True
 
-        if not is_active:
+        if active_session is None:
             return build_callback_response(
                 toast_text=t("stream_stop_already_done_toast", lang),
                 toast_type="info",
             )
 
         resolved_chat_type = self._resolve_chat_type(chat_id)
+        initiator_id = getattr(active_session, "initiator_id", None)
+        if resolved_chat_type in {"group", "forum"} and initiator_id and ctx.clicker_id != initiator_id:
+            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
         stop_msg_id = f"card_stop_{uuid.uuid4().hex[:12]}"
         build_source_fn = getattr(self._adapter, "build_source", None)
         if callable(build_source_fn):
@@ -922,6 +980,7 @@ class CardActionRouter:
                         chat_id,
                         thread_id=thread_id,
                         reason=t("stream_interrupted", lang),
+                        expected_card_message_id=ctx.open_message_id or None,
                     )
                 except Exception as exc:
                     logger.debug("[feishu_card2] Stream stop fallback interrupt failed: %s", exc)

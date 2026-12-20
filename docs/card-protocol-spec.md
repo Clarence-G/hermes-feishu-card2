@@ -1,6 +1,6 @@
 # 飞书 CardKit v1 与 Card JSON 2.0 协议及模板规范
 
-> **状态**：v0.1.7+ 实现同步版（已对齐飞书 CardKit v1 / IM v1 官方文档与 Hermes 宿主公开插件契约）
+> **状态**：v0.2.0 实现同步版（已对齐飞书 CardKit v1 / IM v1 官方文档与 Hermes 宿主公开插件契约）
 
 本规范是 `card_stream.py`、`card_builder.py`、`card_budget.py` 与 `card_actions.py` 的唯一协议参考，固化了经官方文档与实测验证的飞书 OpenAPI 报文结构、频控硬约束与错误处理策略。
 
@@ -12,13 +12,14 @@
 
 ### 1.1 必备权限（Scopes）
 - `im:message` / `im:message:send_as_bot`（发送与回复消息）
-- `im:message:readonly`（读取合并转发 `merge_forward` 子消息与独立 Card 2.0 占位回填）
+- `im:message:readonly`（读取引用回复原文、合并转发 `merge_forward` 子消息与独立 Card 2.0 占位回填；仅对通过白名单鉴权的发送者触发）
+- `im:message.reactions:write_only`（可选，默认开启处理中 `Typing` / 失败 `CrossMark` 状态表情回复）
 - `im:chat:readonly`（查询群名称与 `chat_mode`，区分单聊/群聊/话题群）
 - `im:message.p2p_msg:readonly`（接收单聊消息）
 - `im:message.group_at_msg:readonly`（接收群聊 `@机器人` 消息）
 - `im:resource`（上传/下载图片、文件、语音与视频资源）
 - `cardkit:card:write`（**核心**：创建、流式更新、修改配置与更新 CardKit 卡片实体）
-- `cardkit:card:read`（可选，读取卡片实体状态）
+- `cardkit:card:read`（读取卡片实体状态）
 
 ### 1.2 事件与回调订阅（选择 WebSocket 长连接模式）
 - **事件订阅**：`im.message.receive_v1`
@@ -73,8 +74,10 @@
   - **代码块渲染约束**：官方明确要求，如果 `content` 包含代码块，**必须去除代码块前后的多余空格**，否则可能导致代码块渲染失败。
 - **动态插入元素**（按需插入 `thinking_panel` / `footer_note`）：`POST /open-apis/cardkit/v1/cards/:card_id/elements`
   - 请求体需包含：`type`（`insert_before` / `insert_after` / `append`）、`target_element_id`、`elements`（组件数组序列化后的 **JSON 字符串**）、`sequence`、`uuid`。
-- **更新组件属性/局部替换**（如更新折叠面板标题/展开态）：`PATCH /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`（`partial_element`）；**整组件替换**：`PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`（`element`）。注意：`thinking_md`、`tools_md` 等 `markdown`/`plain_text` 子组件的文本更新，优先直接使用 `PUT .../elements/:element_id/content`。
-- **删除占位/空元素**（首段正文到达后移除 `status_placeholder`）：`DELETE /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`
+- **批量原子更新组件**（`fixed-window` 流式面板与 `compact` 闭卡切换）：`POST /open-apis/cardkit/v1/cards/:card_id/batch_update`
+  - 请求体需包含：`actions`（操作数组序列化后的 JSON 字符串，支持 `partial_update_element` / `add_elements` / `delete_elements`）、`sequence`、`uuid`。
+- **更新组件属性/局部替换**（如更新折叠面板标题/展开态或 `footer_note`）：`PATCH /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`（`partial_element`）；**整组件替换**（定稿回填完整折叠面板）：`PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`（`element`）。
+- **删除占位/交互元素**（移除 `status_placeholder` 或流式结束移除 `stop_bar`）：`DELETE /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`
   - **关键坑点**：`sequence` 必须放在 **Request Body** 中，不能放 URL Query String（否则报 `9499 Missing required parameter: Sequence`）。
 
 ### Step 4：关闭流式模式并定稿
@@ -114,17 +117,21 @@
 
 ---
 
-## 4. 六类标准 Card JSON 2.0 模板规范
+## 4. 标准 Card JSON 2.0 模板规范
 
 所有卡片均使用 `"schema": "2.0"`，全局配置 `"width_mode": "fill"` 与 `"update_multi": true`；所有 `element_id` 严格控制在 20 字符以内。
 
 ### 4.1 流式对话卡（Streaming Reply Card，走 CardKit v1）
 
-元素 ID 约定（全部 `<= 20` 字符，且与下方结构严格一致）：
-- `status_placeholder`（18 字符）：建卡初始占位 `markdown`，首段正文到达后通过 `DELETE` 移除
+元素 ID 约定（全部 `<= 20` 字符，且与 `card_builder.py` 严格一致）：
+- `status_placeholder`（18 字符）：建卡初始定高单行 `div`（`lark_md`, `lines: 1`），`compact` 模式下兼作单行状态条，首段正文到达或定稿后通过 `DELETE` 移除
 - `md_body`（7 字符）：主正文流式输出 `markdown`（**唯一必选主区**）
-- `thinking_panel`（14 字符，**按需动态插入**）：仅在收到思考或工具事件时通过 `POST /elements` 插入到 `md_body` 之前，内部包含 `thinking_md`（11 字符）与 `tools_md`（8 字符）
-- `footer_note`（11 字符，**定稿按需插入**）：流结束后可选插入模型名、耗时与 Token 摘要（灰色小字）
+- `stop_bar` / `stop_btn`（8 字符，**默认内嵌，可由 `show_stop_button: false` 关闭**）：底部右对齐轻量 `■ Stop` / `■ 停止` 按钮（`size: "tiny"`, `type: "default"`, `hermes_route: "stream_stop"`），关流/打断/降级清理时立即 `DELETE stop_bar`
+- `thinking_panel`（14 字符，**按需动态插入**）：仅在收到思考、工具、子 Agent 或状态通知事件时插入到 `md_body` 之前：
+  - **`fixed-window` 流式期（防抖定高）**：内部包含 `think_div`（`plain_text`, `lines: N`）、`panel_divider`（`hr`）、`tool_0`..`tool_4`（单行 `div` 工具槽位）与 `panel_notice`（单行通知），通过 `batch_update` 原子刷新
+  - **`compact` 流式期**：复用 `status_placeholder` 单行播报，不展开折叠面板
+  - **关流定稿后**：统一替换为折叠态（`expanded: false`）完整 Markdown 面板，内部包含 `thinking_md`、`panel_divider`（`hr`）与 `tools_md`；后台子 Agent 结束后原地 `PUT` 回填并具备 `200860` 降预算重试
+- `footer_note`（11 字符，**定稿按需插入**）：灰色单行 `<font color='grey'>...</font>`（自动将 `<1s` 规范化为 `≤1s`），承载本地耗时/工具数统计并与 Hermes runtime footer 同行合并
 
 最小建卡骨架（无多余空折叠框，避免污染简单问答）：
 
@@ -209,26 +216,35 @@
     "choice": "once"
   }
   ```
-- 提供 4 个标准按钮：`允许一次`（`once`，`primary`）、`本会话允许`（`session`，`default`）、`始终允许`（`always`，`default`）、`拒绝`（`deny`，`danger`）。
+- 提供 4 个标准按钮：`允许一次`（`once`，`primary`）、`本会话允许`（`session`，`default`）、`始终允许`（`always`，`default`）、`拒绝`（`deny`，`danger`），放入 `flex_mode: "bisect"` 响应式 `column_set` 且按钮 `width: "fill"`，命令采用动态长度反引号围栏防逃逸，`description` 经 Markdown 清洗。
 - **终态更新**：在 `card.action.trigger` 回调响应（`P2CardActionTriggerResponse`）中**直接同步返回无按钮的终态 Card JSON 2.0**（标注审批人、决策与时间）；仅在异步后续需要补充结果时才回退到 `im.v1.message.patch`。
 
 ### 4.3 Clarify 澄清提问卡（Clarify Card，走静态 Card 2.0）
 - **独立静态卡片**，展示问题正文与选项按钮列表。
-- 单选模式：每个选项一个按钮，`value` 携带 `{"hermes_route": "clarify", "clarify_id": "...", "choice_index": 0}`；额外附带“其他（自定义回复）”按钮（`action: "custom_text"`，触发 `mark_awaiting_text`）。
-- 多选模式：使用 Card 2.0 `form` 容器（位于卡片顶层 `body.elements`，不可放进 `collapsible_panel`）+ 复选/多选组件 + 提交按钮，从 `action.form_value` 读取选中集合并汇总结算，回调响应同步替换为已作答终态卡。
+- 单选模式：采用 `flex_mode: "stretch"` 响应式双列按钮网格，`value` 携带 `{"hermes_route": "clarify", "clarify_id": "...", "mode": "single", "choice_index": 0, ...}`；额外附带“其他（自定义回复）”按钮（`mode: "custom_text"`，触发 `mark_awaiting_text`）。
+- 多选模式：使用 Card 2.0 `form` 容器（位于卡片顶层 `body.elements`，不可放进 `collapsible_panel`）+ `multi_select_static` + 可选 `input` + 提交按钮，从 `action.form_value` 读取选中集合并汇总结算，回调响应同步替换为已作答终态卡。
 
 ### 4.4 模型 / 选项选择器卡（Model & Choice Picker Card，走静态 Card 2.0）
-- **独立静态卡片**，由 `GatewayRunner` 调用 `send_model_picker(chat_id, providers, current_model, current_provider, session_key, on_model_selected, ...)` 或 `send_choice_picker(...)` 触发，渲染当前 Provider 与模型分页按钮（或 `select_static` 下拉选择）。
-- `value` 携带 `{"hermes_route": "picker", "picker_id": "...", "provider": "...", "model": "...", "page": 1}`。
-- 切换分页或确认选择时，均在回调响应中直接同步返回更新后的 Card JSON 2.0；实际切换调用宿主传入的异步 `on_model_selected` / `on_choice_selected` 回调完成。
+- **独立静态卡片**，由 `GatewayRunner` 调用 `send_model_picker(...)` 或 `send_choice_picker(...)` 触发。
+- 多 Provider 切换使用 `select_static` 下拉组件（`mp_prov_sel`，`width: "fill"`），回调在 `event.action.option` 中传回所选 Provider slug（统一按 120 字符口径校验并映射回完整 slug）；模型/选项按钮采用 `flex_mode: "stretch"` 双列网格，翻页栏采用 `flex_mode: "bisect"`。
+- `value` 携带 `{"hermes_route": "picker", "picker_id": "...", "action_kind": "provider"|"page"|"select", ...}`。
+- 切换 Provider、分页或确认选择均在回调响应中直接同步返回更新后的 Card JSON 2.0；实际切换调用宿主传入的异步 `on_model_selected` / `on_choice_selected` 回调完成。
 
-### 4.5 Slash 命令确认卡（Slash Confirm Card，走静态 Card 2.0）
-- 主要用于 `/reload-mcp` 等需二次确认的高影响操作（`once` / `always` / `cancel`）。
-- 上游 Hermes Agent 已将 `approval.slash_confirm:resolve`（及 `gateway.approval_actor:slash_confirm_refusal`）正式公开至 `hermes_cli/data/plugin_api.json` 白名单；后续接入原生 Slash 确认卡片时可直接采用该公开契约并保留旧版宿主回退兼容。
+### 4.5 Slash 命令确认卡（Slash Confirm Card，走静态 Card 2.0，已落地）
+- 用于 `/reload mcp` 等需二次确认的高影响斜杠命令（`once` / `always` / `cancel`，`flex_mode: "bisect"` 响应式三按钮，`hermes_route: "slash_confirm"`）。
+- 通过 `gateway.approval_actor:slash_confirm_refusal` 鉴权并严格调用公开白名单 `approval.slash_confirm:resolve`（零私有核心导入）；在缺少该公开 API 的旧版 Hermes 上，`send_slash_confirm` 返回失败交由宿主降级为文本确认，且回调绝不伪造成功卡。
 
-### 4.6 Cron 与独立投递卡（Cron / Standalone Delivery Card，走静态 Card 2.0）
-- 顶部 `header` 标注任务名称与执行时间（`blue` / `green` / `red` 按成功或失败区分）。
-- 正文经过 `card_budget.py` 检查与拆卡；若附带媒体文件，先上传文件再补充附件消息。
+### 4.6 浏览器 2FA/OTP 验证码卡（Vault Code Card，走静态 Card 2.0，已落地）
+- 顶层 `form`（`vault_code_form`）包含密码掩码输入框（`input_type: "password"`, `required: true`, `max_length: 64`）与提交按钮（`hermes_route: "vault_code"`）。
+- 强制 **fail-closed 发起本人校验**（`state.user_id` 必须非空且等于 `ctx.clicker_id`）及跨群校验；提交后验证码绝不回显到终态卡片或写入日志。
+
+### 4.7 网关更新确认卡（Update Prompt Card，走静态 Card 2.0，已落地）
+- 用于 `hermes update --gateway` 的是/否交互确认（`flex_mode: "bisect"` 双按钮，`hermes_route: "update_prompt"`）。
+- 经 `update_prompt_refusal` 与当前活跃 `prompt_id` 校验后原子写入 `HERMES_HOME/.update_response`（`.tmp` + `replace`）；网关重启后支持对照 `HERMES_HOME/.update_pending.json` 校验恢复。
+
+### 4.8 Cron 与独立投递卡（Cron / Standalone Delivery Card，走静态 Card 2.0）
+- 顶部 `header` 标注任务名称与带时区时间戳（`blue` / `green` / `red` 按成功或失败区分）。
+- 正文经过 `card_budget.py` 检查与拆卡；附带媒体文件执行 10 MB 图片 / 30 MB 文件预检，并支持原生 Opus 语音与 MP4 视频投递。
 
 ---
 
@@ -237,14 +253,16 @@
 回调处理器在 `card_actions.py` 中统一提取以下字段：
 - `clicker_id`: `event.operator.open_id`
 - `chat_id`: `event.context.open_chat_id`
-- `open_message_id`: `event.context.open_message_id`（**唯一合法的回复锚点**）
+- `open_message_id`: `event.context.open_message_id`（**唯一合法的回复锚点与卡片身份校验键**）
 - `action_tag`: `event.action.tag`
+- `action_name`: `event.action.name`
 - `action_value`: `event.action.value`（`dict`）
+- `option`: `event.action.option` / `event.action.options`（`select_static` 等下拉组件选中值）
 - `form_value`: `event.action.form_value`（`dict | None`，Card 2.0 表单输入）
 
-路由优先级：
-1. 若 `action_value.get("hermes_route")` 命中 `approval` / `clarify` / `picker` / `slash_confirm`，走对应内置状态机与 `gateway.approval_actor` 鉴权，并优先在 `P2CardActionTriggerResponse` 中同步返回更新后的卡片 JSON。
+路由优先级（所有内置路由均执行 fail-closed 跨群与准入校验）：
+1. 若 `action_value.get("hermes_route")` 命中 `approval` / `clarify` / `picker` / `slash_confirm` / `vault_code` / `update_prompt` / `stream_stop`，走对应内置状态机与鉴权（其中 `stream_stop` 严格校验 `open_message_id == session.card_message_id` 且群聊下校验发起人），并优先在 `P2CardActionTriggerResponse` 中同步返回 Toast 或更新后的卡片 JSON。
 2. 否则视为**自定义交互卡片 / 表单提交**：
-   - 将 `action_tag`、`action_value`、`form_value` 序列化为普通文本消息（如 `[Feishu Card Action] tag=button value={...} form_value={...}`，**禁止以 `/` 开头**）。
-   - 构造 `MessageEvent(text=..., message_type=MessageType.TEXT, message_id=open_message_id or "")` 投递给 `self.handle_message(event)`。
-   - 同步返回轻量 Toast（如“已提交给 Hermes 处理”），确保 3 秒内完成 ACK。
+   - 将 `action_value`、`option`、`form_value` 序列化为普通文本消息（**禁止以 `/` 开头**）。
+   - 构造 `MessageEvent(text=..., message_type=MessageType.TEXT, reply_to_message_id=open_message_id or None, allow_gateway_control=False)` 投递给 `self.handle_message(event)`。
+   - 同步返回轻量 Toast，确保 3 秒内完成 ACK。

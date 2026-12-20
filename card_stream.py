@@ -390,12 +390,14 @@ class CardStreamSession:
         thinking_preview_lines: int = DEFAULT_THINKING_PREVIEW_LINES,
         fallback_send_fn: Optional[Callable[[str, str, Optional[str], Optional[str]], Awaitable[bool]]] = None,
         on_card_created: Optional[Callable[[str, Optional[str]], None]] = None,
+        initiator_id: Optional[str] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> None:
         self.transport = transport
         self.chat_id = chat_id
         self.reply_to = reply_to
         self.thread_id = thread_id
+        self.initiator_id = (initiator_id or "").strip() or None
         self.show_thinking = show_thinking
         self.show_tool_timeline = show_tool_timeline
         self.footer_stats = bool(footer_stats)
@@ -703,6 +705,13 @@ class CardStreamSession:
             async with self._card_lock:
                 await self._flush_panel_locked()
 
+    def _count_footer_tools(self) -> int:
+        """Count distinct tool invocations without double-counting ``delegate_task`` + ``🤖 role`` pairs."""
+        non_subagent = sum(1 for e in self._tool_entries if not str(e.get("tool") or "").startswith("🤖 "))
+        if non_subagent > 0:
+            return non_subagent
+        return len(self._tool_entries)
+
     def _format_footer_stats(self) -> tuple[str, str]:
         """Local turn stats for the grey footer line: ``(elapsed, tools)`` segments.
 
@@ -713,7 +722,7 @@ class CardStreamSession:
         """
         elapsed = max(0.0, time.monotonic() - self._created_at)
         elapsed_text = _format_stats_duration(elapsed) if elapsed >= 1.0 else ""
-        tools = len(self._tool_entries)
+        tools = self._count_footer_tools()
         tools_text = t("footer_stats_tools", self.language, count=tools) if tools else ""
         return elapsed_text, tools_text
 
@@ -740,7 +749,8 @@ class CardStreamSession:
             return False
         if combined == self._footer_note:
             return True
-        content = f"<font color='grey'>{combined}</font>"
+        safe_combined = re.sub(r"<(?=\d)", "≤", combined)
+        content = f"<font color='grey'>{safe_combined}</font>"
         if self._footer_note:
             res = await self._patch_element_safe(EL_FOOTER_NOTE, {"content": content})
         else:
@@ -772,13 +782,19 @@ class CardStreamSession:
         normalized = (text or "").strip()
         if not normalized or not self.card_id:
             return False
-        self._gateway_footer = normalized
-        if self._combined_footer_note() == self._footer_note:
-            return True
         async with self._card_lock:
+            self._gateway_footer = normalized
+            if self._combined_footer_note() == self._footer_note:
+                return True
             return await self._write_footer_note_locked()
 
-    def _build_card_budget_probe(self, markdown_segment: str) -> dict[str, Any]:
+    def _build_card_budget_probe(
+        self,
+        markdown_segment: str,
+        *,
+        precomputed_panel: Optional[dict[str, Any]] = None,
+        use_precomputed_panel: bool = False,
+    ) -> dict[str, Any]:
         card = build_streaming_card(
             title=t("stream_reply_cont_title", self.language, part=self._part_index) if self._part_index > 1 else None,
             body_text=markdown_segment,
@@ -788,7 +804,12 @@ class CardStreamSession:
             thread_id=self.thread_id,
             lang=self.language,
         )
-        if self._panel_inserted or self._has_live_panel_activity():
+        if use_precomputed_panel:
+            if precomputed_panel is not None:
+                elements = card.get("body", {}).get("elements")
+                if isinstance(elements, list):
+                    elements.insert(0, precomputed_panel)
+        elif self._panel_inserted or self._has_live_panel_activity():
             thinking_md, tools_md = self._prepare_panel_sections()
             has_thinking = bool(self.show_thinking and thinking_md)
             has_tools = bool(tools_md)
@@ -817,6 +838,28 @@ class CardStreamSession:
                 )
         return card
 
+    def _make_cached_budget_probe(self) -> Callable[[str], dict[str, Any]]:
+        """Precompute the panel element once per split check to avoid repeated work during binary search."""
+        precomputed_panel: Optional[dict[str, Any]] = None
+        if self._panel_inserted or self._has_live_panel_activity():
+            thinking_md, tools_md = self._prepare_panel_sections()
+            has_thinking = bool(self.show_thinking and thinking_md)
+            has_tools = bool(tools_md)
+            if has_thinking or has_tools:
+                precomputed_panel = build_thinking_panel_element(
+                    thinking_text=thinking_md,
+                    tools_text=tools_md,
+                    expanded=False,
+                    include_thinking=has_thinking,
+                    include_tools=has_tools,
+                    lang=self.language,
+                )
+        return lambda seg: self._build_card_budget_probe(
+            seg,
+            precomputed_panel=precomputed_panel,
+            use_precomputed_panel=True,
+        )
+
     def _archive_panel_content_for_rollover(self) -> None:
         """Clear thinking/completed tools already archived on the previous card so continuation cards don't duplicate them."""
         self.thinking_text = ""
@@ -824,14 +867,20 @@ class CardStreamSession:
         self._approval_notice_active = False
         running_entries: list[dict[str, str]] = []
         new_active: dict[str, list[int]] = {}
-        for entry in self._tool_entries:
+        old_to_new: dict[int, int] = {}
+        for old_idx, entry in enumerate(self._tool_entries):
             if entry.get("status") == "running":
-                idx = len(running_entries)
+                new_idx = len(running_entries)
                 running_entries.append(entry)
-                new_active.setdefault(entry.get("tool", ""), []).append(idx)
+                new_active.setdefault(entry.get("tool", ""), []).append(new_idx)
+                old_to_new[old_idx] = new_idx
         self._tool_entries = running_entries
         self._active_tools = new_active
-        self._active_subagents = {}
+        self._active_subagents = {
+            cid: old_to_new[old_idx]
+            for cid, old_idx in self._active_subagents.items()
+            if old_idx in old_to_new
+        }
 
     async def handle_frame(self, text: str, *, finalize: bool = False) -> bool:
         """Process one ``send_stream_frame`` invocation from GatewayStreamConsumer.
@@ -1037,11 +1086,11 @@ class CardStreamSession:
             return
         await self._maybe_flush_panel()
 
-    async def _refresh_closed_panel_locked(self) -> None:
+    async def _refresh_closed_panel_locked(self, *, budget_override: Optional[int] = None) -> None:
         """In-place update of a finalized card's collapsed panel when a background subagent finishes."""
         if not self.card_id:
             return
-        thinking_md, tools_md = self._prepare_panel_sections()
+        thinking_md, tools_md = self._prepare_panel_sections(budget_override=budget_override)
         has_thinking = bool(self.show_thinking and thinking_md)
         has_tools = bool(tools_md)
         if not has_thinking and not has_tools:
@@ -1064,6 +1113,14 @@ class CardStreamSession:
             )
             if res.ok:
                 self._panel_inserted = True
+        if not res.ok and getattr(res, "code", None) == ERR_BODY_TOO_LARGE and budget_override is None:
+            smaller = min(self.panel_max_bytes // 2, 4096)
+            logger.warning(
+                "[feishu_card2] Background subagent panel backfill hit 200860; retrying with panel budget=%d",
+                smaller,
+            )
+            await self._refresh_closed_panel_locked(budget_override=smaller)
+            return
         if not res.ok:
             logger.debug(
                 "[feishu_card2] Background subagent panel backfill skipped (card=%s code=%s msg=%s)",
@@ -1071,6 +1128,12 @@ class CardStreamSession:
                 getattr(res, "code", None),
                 getattr(res, "msg", ""),
             )
+        elif self.footer_stats and self._footer_note:
+            tools = self._count_footer_tools()
+            new_tools_text = t("footer_stats_tools", self.language, count=tools) if tools else ""
+            if new_tools_text != self._stats_tools:
+                self._stats_tools = new_tools_text
+                await self._write_footer_note_locked()
 
     async def record_compaction_notice(self) -> None:
         if not self.can_accept_status_notice():
@@ -1236,10 +1299,11 @@ class CardStreamSession:
             if not keep_compact_bar:
                 await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
 
+        probe = self._make_cached_budget_probe()
         cut, head_prepared, carry_prefix = find_markdown_split_point(
             raw_seg,
             max_bytes=self.max_card_bytes,
-            card_factory=self._build_card_budget_probe,
+            card_factory=probe,
         )
         if cut < len(raw_seg):
             return await self._perform_rollover_locked(raw_seg, cut, head_prepared, carry_prefix, is_final=is_final)
@@ -1253,7 +1317,7 @@ class CardStreamSession:
             cut2, head2, carry2 = find_markdown_split_point(
                 raw_seg[:forced_cut],
                 max_bytes=max(4096, self.max_card_bytes // 2),
-                card_factory=self._build_card_budget_probe,
+                card_factory=probe,
             )
             return await self._perform_rollover_locked(raw_seg, cut2, head2, carry2, is_final=is_final)
         if res == "fallback":
@@ -1320,15 +1384,16 @@ class CardStreamSession:
             raise
 
     async def _best_effort_cleanup_card_before_fallback_locked(self) -> None:
-        """Best-effort finalize the original card's status/panel before sending static fallback."""
+        """Best-effort finalize the original card's status/panel/stop bar before sending static fallback."""
         if not self.card_id:
             return
-        if not (self._panel_inserted or self._status_notice or not self._status_deleted):
+        if not (self._panel_inserted or self._status_notice or not self._status_deleted or self._stop_bar_present):
             return
         had_status = bool(self._status_notice)
         self._status_notice = ""
         self._approval_notice_active = False
         try:
+            await self._remove_stop_bar_locked()
             await self._finalize_panel_after_close_locked(had_status=had_status)
         except Exception as exc:
             logger.warning(
@@ -1603,6 +1668,8 @@ class CardStreamSession:
             self._live_tool_lines = list(tool_lines)
             self._live_notice_text = notice_text
             self._last_panel_flush_at = time.monotonic()
+            if not self._status_deleted:
+                await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
 
     def _build_fixed_window_batch_actions(
         self,
@@ -2337,8 +2404,15 @@ class CardStreamManager:
             if not reply_to:
                 pop_anchor = getattr(self._registry, "pop_subagent_reply_anchor", None)
                 if callable(pop_anchor):
-                    reply_to = pop_anchor(chat_id, thread_id) or reply_to
+                    anchored = pop_anchor(chat_id, thread_id)
+                    if anchored:
+                        reply_to = anchored
+                        if not thread_id:
+                            thread_id = self._adapter.lookup_thread_for_reply(reply_to)
+                            key = self._key(chat_id, thread_id)
             settings = self._adapter.behavior_settings
+            lookup_sender = getattr(self._adapter, "lookup_sender_for_message", None)
+            initiator_id = lookup_sender(reply_to) if callable(lookup_sender) and reply_to else None
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -2373,6 +2447,7 @@ class CardStreamManager:
                 thinking_preview_lines=settings.thinking_preview_lines,
                 fallback_send_fn=_fallback_send,
                 on_card_created=getattr(self._adapter, "remember_message_thread", None),
+                initiator_id=initiator_id,
                 loop=loop,
             )
             self._sessions[key] = session
@@ -2450,36 +2525,57 @@ class CardStreamManager:
                 self._record_recent_final_card(session)
         return ok
 
+    def get_active_session_for_stop(
+        self,
+        chat_id: str,
+        *,
+        thread_id: Optional[str] = None,
+        card_message_id: Optional[str] = None,
+    ) -> Optional[CardStreamSession]:
+        """Return the active or parked session for exact ``(chat_id, thread_id)`` matching ``card_message_id``."""
+        key = self._key(chat_id, thread_id)
+        expected_mid = (card_message_id or "").strip()
+        for candidate in (self._sessions.get(key), self._pending_final_cards.get(key)):
+            if candidate is None or candidate.state == StreamState.CLOSED:
+                continue
+            cand_mid = str(getattr(candidate, "card_message_id", "") or "").strip()
+            if expected_mid and cand_mid and cand_mid != expected_mid:
+                continue
+            return candidate
+        return None
+
     async def interrupt_for_chat(
         self,
         chat_id: str,
         thread_id: Optional[str] = None,
         reason: Optional[str] = None,
+        *,
+        expected_card_message_id: Optional[str] = None,
     ) -> None:
         key = self._key(chat_id, thread_id)
-        self._recent_final_cards.pop(key, None)
-        self._cancel_pending_final_timer(key)
-        pending = self._pending_final_cards.pop(key, None)
-        if pending is None and thread_id:
-            for k in [k for k in self._pending_final_cards if k[0] == chat_id]:
-                self._cancel_pending_final_timer(k)
-                pending = self._pending_final_cards.pop(k, None)
-                if pending is not None:
-                    break
-        if pending is not None:
-            await pending.interrupt(reason=reason)
+        expected_mid = (expected_card_message_id or "").strip()
 
-        session = self._sessions.pop(key, None)
-        if session is None and thread_id:
-            for k in [k for k in self._sessions if k[0] == chat_id]:
-                session = self._sessions.pop(k, None)
-                if session is not None:
-                    break
+        pending = self._pending_final_cards.get(key)
+        if pending is not None:
+            cand_mid = str(getattr(pending, "card_message_id", "") or "").strip()
+            if not expected_mid or not cand_mid or cand_mid == expected_mid:
+                self._cancel_pending_final_timer(key)
+                self._pending_final_cards.pop(key, None)
+                self._recent_final_cards.pop(key, None)
+                await pending.interrupt(reason=reason)
+
+        session = self._sessions.get(key)
         if session is not None:
-            try:
-                await session.interrupt(reason=reason)
-            finally:
-                self._registry.unregister_stream(session)
+            cand_mid = str(getattr(session, "card_message_id", "") or "").strip()
+            if not expected_mid or not cand_mid or cand_mid == expected_mid:
+                self._sessions.pop(key, None)
+                self._recent_final_cards.pop(key, None)
+                try:
+                    await session.interrupt(reason=reason)
+                finally:
+                    self._registry.unregister_stream(session)
+        elif not expected_mid:
+            self._recent_final_cards.pop(key, None)
 
     def has_active_session(self, chat_id: str, thread_id: Optional[str] = None) -> bool:
         return self._find_active_session(chat_id, thread_id) is not None

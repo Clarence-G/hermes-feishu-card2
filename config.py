@@ -7,8 +7,10 @@ from display/behavior toggles stored under ``plugins.entries.feishu-card2.settin
 from __future__ import annotations
 
 import importlib.util
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
 from gateway.platforms._shared import (
     apply_yaml_bridge,
@@ -58,8 +60,11 @@ YAML_BRIDGE_SPEC: tuple[tuple[str, str, str], ...] = (
     ("group_allowed_chats", ENV_GROUP_ALLOWED_CHATS, "csv"),
 )
 
+logger = logging.getLogger(__name__)
+
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 PLATFORM_HINT = (
     "You are on Feishu / Lark Card 2.0. Full Markdown, collapsible panels, and tables are supported. "
@@ -137,8 +142,22 @@ def normalize_panel_streaming_mode(value: Any) -> str:
     return DEFAULT_PANEL_STREAMING_MODE
 
 
+def is_allowed_domain_url(url: str) -> bool:
+    """Return True if ``url`` uses HTTPS or is an explicit local loopback HTTP endpoint."""
+    parsed = urlparse(str(url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if scheme == "https":
+        return True
+    if scheme == "http" and host in _LOOPBACK_HOSTS:
+        return True
+    return False
+
+
 def normalize_domain(value: Any) -> str:
-    """Normalize domain to 'feishu', 'lark', or an explicit HTTPS base URL."""
+    """Normalize domain to 'feishu', 'lark', or an explicit HTTPS (or loopback HTTP) base URL."""
     token = str(value or DEFAULT_DOMAIN).strip()
     if not token:
         return DEFAULT_DOMAIN
@@ -148,7 +167,14 @@ def normalize_domain(value: Any) -> str:
     if lowered in {"lark", "intl", "international"}:
         return "lark"
     if lowered.startswith(("https://", "http://")):
-        return token.rstrip("/")
+        if is_allowed_domain_url(token):
+            return token.rstrip("/")
+        logger.warning(
+            "[feishu_card2] Rejecting non-HTTPS remote domain %r; falling back to %r",
+            token,
+            DEFAULT_DOMAIN,
+        )
+        return DEFAULT_DOMAIN
     return DEFAULT_DOMAIN
 
 
@@ -284,8 +310,11 @@ def resolve_behavior_settings(
 
 
 def check_requirements() -> bool:
-    """Read-only probe checking that lark-oapi is importable without network/disk side effects."""
-    return importlib.util.find_spec("lark_oapi") is not None
+    """Read-only probe checking that required runtime deps are importable without side effects."""
+    return (
+        importlib.util.find_spec("lark_oapi") is not None
+        and importlib.util.find_spec("httpx") is not None
+    )
 
 
 def validate_config(config: Any) -> bool:

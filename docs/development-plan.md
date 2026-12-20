@@ -1,6 +1,6 @@
 # Hermes 第三方飞书 Card 2.0 渠道插件 — 详细开发实施方案
 
-> **状态**：已实现架构同步版（对应 `v0.1.7+`，已落地双模式防抖流式面板、`merge_forward` 展开、独立 Card 2.0 回填与全量鉴权加固）
+> **状态**：已实现架构同步版（对应 `v0.2.0`，已落地每实例隔离 WS 客户端、双模式防抖流式面板、一键停止按钮、全量交互卡片与生命周期 Hook、原生 Opus/MP4 媒体、runtime footer 与全量安全加固）
 >
 > **目标宿主**：Hermes Agent `>= 0.23.0`（Python `>= 3.11`）
 > **插件形态**：独立第三方 `kind: platform` 目录插件（Manifest v2，in-process 优先）  
@@ -63,13 +63,32 @@ hermes-feishu-card2/
 ├── setup_wizard.py             # hermes gateway setup 交互式配置向导
 ├── standalone.py               # 脱离 Gateway 的 standalone_sender_fn（供 Cron / hermes send）
 ├── scripts/
-│   └── feishu_smoke.py         # 真实飞书测试群端到端冒烟验收脚本
-└── tests/
+│   └── feishu_smoke.py         # 离线 Schema 检验与真实飞书测试群端到端冒烟验收脚本
+└── tests/                      # 24 个回归测试模块（覆盖协议、流式、交互、媒体、并发与安全）
     ├── test_manifest_and_register.py
     ├── test_card_budget.py
     ├── test_card_stream.py
     ├── test_card_actions.py
-    └── test_adapter_e2e_mock.py
+    ├── test_adapter_e2e_mock.py
+    ├── test_adapter_lifecycle_status.py
+    ├── test_batch1_hardening_and_quotes.py
+    ├── test_footer_stats.py
+    ├── test_i18n_and_approval_security.py
+    ├── test_inbound_fetch_authz.py
+    ├── test_interactive_cards_v2.py
+    ├── test_lifecycle_hooks_v2.py
+    ├── test_long_turn_recovery.py
+    ├── test_media_voice_video.py
+    ├── test_merge_forward.py
+    ├── test_processing_reactions.py
+    ├── test_r2_audit_fixes.py
+    ├── test_runtime_footer_note.py
+    ├── test_stability_and_threading.py
+    ├── test_stream_stop_button.py
+    ├── test_turn_registry_reload.py
+    ├── test_unflagged_footer_capture.py
+    ├── test_ux_and_error_codes.py
+    └── test_r3_audit_fixes.py
 ```
 
 ### 2.2 延迟加载与进程隔离约束
@@ -87,9 +106,10 @@ hermes-feishu-card2/
 
 | 能力领域 | 允许导入的公开接口 | 用途说明 |
 | --- | --- | --- |
-| 适配器基类与事件 | `gateway.platforms.base` (`BasePlatformAdapter`, `SendResult`), `gateway.platforms.event` (`MessageEvent`, `MessageType`), `gateway.config` (`Platform`, `PlatformConfig`) | 继承基类、构建标准化入站事件与出站结果；防冲突锁使用基类受保护方法 `self._acquire_platform_lock` / `self._release_platform_lock` |
-| 多 Profile 凭据与配置 | `gateway.platforms._shared` (`get_scoped_secret`, `extra_or_secret`, `seed_extra_from_env`, `apply_yaml_bridge`) | 兼容 `gateway.multiplex_profiles: true`，严禁裸用 `os.getenv` |
-| 平台注册元数据 | `gateway.platform_registry` (`PlatformEntry`) | 通过 `dataclasses.fields(PlatformEntry)` 做向后兼容特性探测 |
+| 适配器基类与事件 | `gateway.platforms.base` (`BasePlatformAdapter`, `SendResult`, `ExecApprovalPrompt`, `transcode_to_ogg_opus`, `validate_inbound_media_size`, `get_inbound_media_max_bytes`), `gateway.platforms.event` (`MessageEvent`, `MessageType`, `SessionSource`, `ProcessingOutcome`), `gateway.config` (`Platform`, `PlatformConfig`) | 继承基类、构建标准化入站事件与出站结果、语音 Opus 转码与入站大小校验；防冲突锁使用基类受保护方法 `self._acquire_platform_lock` / `self._release_platform_lock` |
+| 多 Profile 凭据与配置 | `gateway.platforms._shared` (`get_scoped_secret`, `extra_or_secret`, `seed_extra_from_env`, `apply_yaml_bridge`), `hermes_constants` (`get_hermes_home`) | 兼容 `gateway.multiplex_profiles: true`，严禁裸用 `os.getenv`；`get_hermes_home()` 用于 `/update` 响应原子写入与重启恢复 |
+| 平台注册元数据 | `gateway.platform_registry` (`PlatformEntry`) | 通过 `dataclasses.fields(PlatformEntry)` 探测并传入 `thread_reply_anchor`、`opus_voice`、`parse_target_ref_fn`、`validate_target_ref_fn` 等字段 |
+| 生命周期 Hook（12 项） | `pre_llm_call`、`on_tool_start`、`post_tool_call`、`on_stream_start`、`on_stream_delta`、`on_stream_end`、`subagent_start`、`subagent_stop`、`post_compaction`、`pre_approval_request`、`post_approval_response`、`agent_loop_stopped` | 驱动思考/工具/子 Agent 折叠面板、后台子 Agent 回填与孙级隔离、压缩提示、审批等待与中断收尾 |
 | 去重与 SSRF 客户端 | `gateway.platforms.helpers` (`MessageDeduplicator`, `platform_http_client`) | 防重连重复消费、SSRF 安全媒体下载 |
 | 会话上下文读取 | `gateway.session_context` (`get_session_env`) | 在生命周期 Hook 中读取 `HERMES_SESSION_PLATFORM` / `HERMES_SESSION_CHAT_ID` / `HERMES_SESSION_THREAD_ID` / `HERMES_SESSION_KEY` / `HERMES_SESSION_MESSAGE_ID` |
 | 高危命令审批 | `tools.approval` (`resolve_gateway_approval_card`), `gateway.approval_actor` (`approval_refusal`, `approval_is_list_only`, `refusal_text`) | 审批按钮点击鉴权、静默拒绝与结算 |
@@ -229,19 +249,20 @@ dev = [
 
 ### 4.1 传输层与长连接管理（`transport.py`）
 
-- 使用 `lark_oapi.ws.Client` 在独立后台线程运行 WebSocket 长连接，避免阻塞 Gateway 主 `asyncio` 事件循环；收到事件后通过 `loop.call_soon_threadsafe(...)` 投递到主循环处理。
+- 使用每实例隔离的 `_IsolatedLarkWsClient`（继承 `lark_oapi.ws.Client`，独立线程 + 独立事件循环 + `asyncio.to_thread` 非阻塞建连端点请求），彻底避免覆写 `lark_oapi.ws.client` 模块全局变量或在 `sys.__dict__` 写入共享状态；同时兼容 0 参/1 参 `_ws_connect_kwargs`，在断线重连耗尽或异常退出时通过 `asyncio.Event` 唤醒并触发 `on_ws_exit` 回调，关闭前取消全部挂起任务。
+- REST 调用走持久 Keep-Alive `httpx.AsyncClient` 连接池，支持路径参数 URL 编码、租户令牌自动刷新、HTTP `429` / 飞书 `99991400` 有界退避重试，并禁止非回环明文 `http://` 远端域名。
 - 事件注册使用 `lark.EventDispatcherHandler.builder("", "")`：
-  - `.register_p2_im_message_receive_v1(...)`：文本、富文本（post）、图片、文件、音频、群 `@mention`、话题（`root_id` / `parent_id`）。
-  - `.register_p2_card_action_trigger(...)`：所有 Card 2.0 按钮、下拉选择、表单提交回调。
-- 域名动态映射：`feishu` → `lark.FEISHU_DOMAIN`，`lark` → `lark.LARK_DOMAIN`。
-- 断线重连与优雅退出：`disconnect()` 时停止 WS 线程、关闭异步 HTTP 客户端并释放 `self._release_platform_lock()`。
+  - `.register_p2_im_message_receive_v1(...)`：文本、富文本（post）、图片、文件、音频、视频、`merge_forward`、独立卡片、群 `@mention`、话题。
+  - `.register_p2_card_action_trigger(...)`：所有 Card 2.0 按钮、下拉选择（`select_static`）、表单提交回调。
+- 域名动态映射：`feishu` → `lark.FEISHU_DOMAIN`，`lark` → `lark.LARK_DOMAIN`（仅允许 `https://` 或本地回环测试地址）。
+- 断线重连与优雅退出：`disconnect()` 时异步卸载 `stop_ws()`、关闭 `httpx` 连接池并释放 `self._release_platform_lock()`。
 
 ### 4.2 入站消息与话题会话路由（`adapter.py`）
 
 1. **去重**：第一时间用 `self._dedup.is_duplicate(message.message_id)` 拦截飞书重推与重连回放。
-2. **群聊 `@mention` 过滤**：当 `chat_type == "group"` 且 `require_mention_in_group=True` 时，校验 `mentions` 中是否包含机器人自身（启动时通过 `/open-apis/bot/v3/info` 缓存机器人 `open_id`），并清洗正文中的 `@_user_1` 占位符。
-3. **话题线程保留**：若入站消息存在 `root_id` 或 `parent_id`，将其映射到 `SessionSource.thread_id`，同时在本地缓存 `message_id -> thread_id` 供 `send_stream_frame(reply_to=...)` 反查，保证同一飞书话题内的多轮对话、流式卡片和系统提示都锚定在话题内，不外溢到主群流。
-4. **附件预处理**：图片/文件/语音通过 `im.v1.message_resource.get` 下载到 profile 作用域的缓存目录，并按大小上限校验后挂载到 `MessageEvent.media_urls` / `media_types`。
+2. **群聊 `@mention` 过滤**：当 `chat_type == "group"` 且 `require_mention_in_group=True` 时，校验 `mentions` 中是否包含机器人自身（启动时通过 `/open-apis/bot/v3/info` 缓存机器人 `open_id`），保留其他用户 `@name` 并清洗机器人占位符。
+3. **话题线程与普通引用区分（`_resolve_inbound_thread_id`）**：仅当入站消息携带真实飞书 `thread_id`（`omt_...`）或群聊多级 `root_id != parent_id` 时映射为 `SessionSource.thread_id`；单聊/普通群的普通引用回复仅保留 `reply_to_message_id`（并在鉴权后拉取被引用原文），不强行拆出新话题；本地 LRU 缓存 `message_id -> thread_id` 与 `message_id -> sender_open_id` 供流式卡锚定与群聊停止按钮鉴权。
+4. **附件预处理**：仅对通过白名单鉴权的发送者下载图片/文件/音频/视频到本地缓存，采用流式分块大小守卫防 OOM，并挂载到 `MessageEvent.media_urls` / `media_types`。
 
 ### 4.3 活跃轮次关联表（`turn_registry.py`）
 
@@ -375,6 +396,6 @@ stateDiagram-v2
 2. **严禁裸用 `os.getenv` / `os.environ`** 读取飞书凭据或平台开关，统一走 `get_scoped_secret` / `extra_or_secret`。
 3. **严禁在 Schema 2.0 卡片中使用 `wide_screen_mode`**，必须使用 `width_mode: "fill"`。
 4. **严禁向 `PUT .../elements/:element_id/content` 传增量 delta**，必须传当前分段的全量累计文本。
-5. **严禁在回调处理器里执行阻塞 I/O**：`card.action.trigger` 必须 3 秒内返回，交互卡一律独立发送，不与活跃流式卡混用。
+5. **严禁在回调处理器里执行阻塞 I/O**：`card.action.trigger` 必须 3 秒内返回。审批、Clarify、选择器、Slash 确认、2FA 表单与更新确认一律独立发送静态卡片，不与活跃流式卡混用；**唯一例外**是活跃流式卡底部内嵌的轻量 `stop_bar`（`■ Stop` / `■ 停止`）按钮，须严格校验 `open_message_id == session.card_message_id` 与群聊发起人权限，点击后仅返轻量 Toast 并在后台异步投递 `/stop` 与中断收尾，关流/降级时立即 `DELETE stop_bar`（同时 `PUT /content` 对并发 `200810` 具备 0.3s 退避重试）。
 6. **严禁把运行时状态写进插件源码目录**：需要持久化时必须使用 `plugins.plugin_storage.plugin_data_dir("feishu-card2")`。
 7. **严禁提交任何 `.env` 或真实凭据**：测试脚本仅从环境变量读取，并确保 `.gitignore` 生效。

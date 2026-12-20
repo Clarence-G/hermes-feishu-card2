@@ -49,16 +49,27 @@ def run_dry_run() -> dict[str, Any]:
         split_markdown_for_cards,
     )
     from hermes_feishu_card2.card_builder import (
+        EL_STOP_BAR,
         build_approval_card,
         build_clarify_card,
         build_cron_card,
+        build_fixed_window_panel_element,
+        build_model_picker_card,
         build_settings_payload,
+        build_slash_confirm_card,
         build_streaming_card,
         build_thinking_panel_element,
+        build_update_prompt_card,
+        build_vault_code_card,
     )
 
-    streaming = build_streaming_card(body_text="Hello **Feishu Card 2.0**")
+    streaming = build_streaming_card(body_text="Hello **Feishu Card 2.0**", show_stop_button=True, chat_id="oc_smoke")
     thinking = build_thinking_panel_element(thinking_text="Step 1 -> Step 2", tools_text="- ✅ `read_file`")
+    fixed_panel = build_fixed_window_panel_element(
+        thinking_preview="Checking schema 2.0",
+        tool_lines=["✅ `read_file` · `README.md`"],
+        thinking_lines=2,
+    )
 
     six_tables = "\n\n".join(
         f"#### Table {i}\n| Key | Val |\n| --- | --- |\n| k{i} | v{i} |" for i in range(1, 7)
@@ -70,6 +81,24 @@ def run_dry_run() -> dict[str, Any]:
 
     approval = build_approval_card("rm -rf /tmp/test", "Demo approval", session_key="smoke", request_id="req_smoke")
     clarify_form = build_clarify_card("clr_smoke", "Select environments:", ["dev", "staging", "prod"], multi_select=True)
+    model_picker = build_model_picker_card(
+        picker_id="mp_smoke",
+        providers=[
+            {"slug": "openai", "label": "OpenAI", "models": [{"id": "gpt-5", "label": "GPT-5"}]},
+            {"slug": "anthropic", "label": "Anthropic", "models": [{"id": "claude-4", "label": "Claude 4"}]},
+        ],
+        current_model="gpt-5",
+        current_provider="openai",
+    )
+    slash_confirm = build_slash_confirm_card(
+        confirm_id="cfm_smoke",
+        session_key="smoke",
+        chat_id="oc_smoke",
+        title="Reload MCP",
+        message="Confirm reloading MCP servers?",
+    )
+    vault_code = build_vault_code_card(prompt_id="vc_smoke", site="github.com", hint="Enter 6-digit OTP")
+    update_prompt = build_update_prompt_card(prompt_id="upd_smoke", prompt_text="Apply Hermes update?", default="y")
     cron = build_cron_card("Smoke Cron Report", degraded_md, status="success")
     settings_json = build_settings_payload(streaming_mode=False, summary="Smoke summary")
 
@@ -77,6 +106,10 @@ def run_dry_run() -> dict[str, Any]:
         ("streaming", streaming),
         ("approval", approval),
         ("clarify_form", clarify_form),
+        ("model_picker", model_picker),
+        ("slash_confirm", slash_confirm),
+        ("vault_code", vault_code),
+        ("update_prompt", update_prompt),
         ("cron", cron),
     ):
         assert card.get("schema") == "2.0", f"{name} missing schema 2.0"
@@ -88,11 +121,18 @@ def run_dry_run() -> dict[str, Any]:
     summary = {
         "dry_run": True,
         "streaming_elements": [e["element_id"] for e in streaming["body"]["elements"]],
+        "streaming_has_stop_bar": any(e.get("element_id") == EL_STOP_BAR for e in streaming["body"]["elements"]),
         "thinking_panel_tag": thinking["tag"],
+        "fixed_window_panel_tag": fixed_panel["tag"],
         "table_degradation_code_blocks": degraded_md.count("```text"),
         "rollover_chunk_count": len(rollover_chunks),
         "approval_buttons": len(approval["body"]["elements"][1]["columns"]),
+        "approval_flex_mode": approval["body"]["elements"][1].get("flex_mode"),
         "clarify_form_top_tags": [e["tag"] for e in clarify_form["body"]["elements"]],
+        "model_picker_has_select_static": any(e.get("tag") == "select_static" for e in model_picker["body"]["elements"]),
+        "slash_confirm_buttons": len(slash_confirm["body"]["elements"][1]["columns"]),
+        "vault_code_has_password_input": vault_code["body"]["elements"][1]["elements"][0].get("input_type") == "password",
+        "update_prompt_buttons": len(update_prompt["body"]["elements"][1]["columns"]),
         "cron_header_template": cron["header"]["template"],
         "close_settings_has_summary": bool(json.loads(settings_json)["config"]["summary"]["content"]),
     }
@@ -120,53 +160,56 @@ async def run_live_scenarios(scenario: str) -> None:
     from hermes_feishu_card2.transport import FeishuTransport
 
     transport = FeishuTransport(app_id, app_secret, domain)
-    transport.ensure_client()
-    bot = await transport.probe_bot_info_raw()
-    print(f"Bot probed: {bot}")
+    try:
+        transport.ensure_client()
+        bot = await transport.probe_bot_info_raw()
+        print(f"Bot probed: {bot}")
 
-    scenarios = ["stream", "thinking", "tables", "rollover", "interactive", "cron"] if scenario == "all" else [scenario]
+        scenarios = ["stream", "thinking", "tables", "rollover", "interactive", "cron"] if scenario == "all" else [scenario]
 
-    if "stream" in scenarios:
-        sess = CardStreamSession(transport=transport, chat_id=chat_id, throttle_ms=150)
-        await sess.handle_frame("", finalize=False)
-        for chunk in ("Checking Feishu CardKit v1 ", "Checking Feishu CardKit v1 typewriter stream... ", "Checking Feishu CardKit v1 typewriter stream... Done!"):
-            await sess.handle_frame(chunk, finalize=False)
-            await asyncio.sleep(0.25)
-        await sess.handle_frame("Checking Feishu CardKit v1 typewriter stream... Done!", finalize=True)
-        print("Scenario stream: OK")
+        if "stream" in scenarios:
+            sess = CardStreamSession(transport=transport, chat_id=chat_id, throttle_ms=150)
+            await sess.handle_frame("", finalize=False)
+            for chunk in ("Checking Feishu CardKit v1 ", "Checking Feishu CardKit v1 typewriter stream... ", "Checking Feishu CardKit v1 typewriter stream... Done!"):
+                await sess.handle_frame(chunk, finalize=False)
+                await asyncio.sleep(0.25)
+            await sess.handle_frame("Checking Feishu CardKit v1 typewriter stream... Done!", finalize=True)
+            print("Scenario stream: OK")
 
-    if "thinking" in scenarios:
-        sess = CardStreamSession(transport=transport, chat_id=chat_id, throttle_ms=150, thinking_throttle_ms=200)
-        await sess.handle_frame("", finalize=False)
-        await sess.append_thinking_delta("1. Inspecting CardKit v1 element insertion...\n")
-        await sess.record_tool_start("read_file", {"path": "docs/card-protocol-spec.md"})
-        await asyncio.sleep(0.3)
-        await sess.record_tool_end("read_file")
-        await sess.handle_frame("Thinking panel + tool timeline test passed.", finalize=True)
-        print("Scenario thinking: OK")
+        if "thinking" in scenarios:
+            sess = CardStreamSession(transport=transport, chat_id=chat_id, throttle_ms=150, thinking_throttle_ms=200)
+            await sess.handle_frame("", finalize=False)
+            await sess.append_thinking_delta("1. Inspecting CardKit v1 element insertion...\n")
+            await sess.record_tool_start("read_file", {"path": "docs/card-protocol-spec.md"})
+            await asyncio.sleep(0.3)
+            await sess.record_tool_end("read_file")
+            await sess.handle_frame("Thinking panel + tool timeline test passed.", finalize=True)
+            print("Scenario thinking: OK")
 
-    if "tables" in scenarios:
-        six_tables = "\n\n".join(
-            f"#### Table {i}\n| Item | Status |\n| --- | --- |\n| Row {i} | OK |" for i in range(1, 7)
-        )
-        await standalone_send({}, chat_id, six_tables, transport=transport, title="6-Table Degradation Check", status="success")
-        print("Scenario tables: OK")
+        if "tables" in scenarios:
+            six_tables = "\n\n".join(
+                f"#### Table {i}\n| Item | Status |\n| --- | --- |\n| Row {i} | OK |" for i in range(1, 7)
+            )
+            await standalone_send({}, chat_id, six_tables, transport=transport, title="6-Table Degradation Check", status="success")
+            print("Scenario tables: OK")
 
-    if "rollover" in scenarios:
-        sess = CardStreamSession(transport=transport, chat_id=chat_id, throttle_ms=150, max_card_bytes=4096)
-        await sess.handle_frame("", finalize=False)
-        long_text = "\n\n".join(f"Section {i}: " + ("abcdefg " * 40) for i in range(25))
-        await sess.handle_frame(long_text, finalize=True)
-        print("Scenario rollover: OK")
+        if "rollover" in scenarios:
+            sess = CardStreamSession(transport=transport, chat_id=chat_id, throttle_ms=150, max_card_bytes=4096)
+            await sess.handle_frame("", finalize=False)
+            long_text = "\n\n".join(f"Section {i}: " + ("abcdefg " * 40) for i in range(25))
+            await sess.handle_frame(long_text, finalize=True)
+            print("Scenario rollover: OK")
 
-    if "interactive" in scenarios:
-        card = build_approval_card("echo 'smoke ok'", "Smoke approval button check", session_key="smoke", request_id="req_smoke")
-        res = await transport.send_message(chat_id, "interactive", json.dumps(card, ensure_ascii=False))
-        print(f"Scenario interactive send ok={res.ok} msg_id={res.data.get('message_id')}")
+        if "interactive" in scenarios:
+            card = build_approval_card("echo 'smoke ok'", "Smoke approval button check", session_key="smoke", request_id="req_smoke")
+            res = await transport.send_message(chat_id, "interactive", json.dumps(card, ensure_ascii=False))
+            print(f"Scenario interactive send ok={res.ok} msg_id={res.data.get('message_id')}")
 
-    if "cron" in scenarios:
-        res = await standalone_send({}, chat_id, "## Cron Smoke Report\n\nAll checks nominal.", transport=transport, title="Cron Smoke", status="success")
-        print(f"Scenario cron: {res}")
+        if "cron" in scenarios:
+            res = await standalone_send({}, chat_id, "## Cron Smoke Report\n\nAll checks nominal.", transport=transport, title="Cron Smoke", status="success")
+            print(f"Scenario cron: {res}")
+    finally:
+        await transport.aclose()
 
 
 def main() -> int:

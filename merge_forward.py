@@ -722,11 +722,16 @@ def describe_other_message(msg_type: str, raw_content: str) -> str:
     return f"[{t} message]"
 
 
-def resolve_post_body(payload: dict[str, Any]) -> dict[str, Any]:
+def resolve_post_body(payload: dict[str, Any], *, lang: Optional[str] = None) -> dict[str, Any]:
     """Select the primary locale body of a Feishu ``post`` payload."""
     if isinstance(payload.get("content"), list):
         return payload
-    for locale_key in ("zh_cn", "en_us", "ja_jp"):
+    norm_lang = str(lang or "").strip().lower()
+    if norm_lang.startswith("en"):
+        locale_order = ("en_us", "zh_cn", "ja_jp")
+    else:
+        locale_order = ("zh_cn", "en_us", "ja_jp")
+    for locale_key in locale_order:
         candidate = payload.get(locale_key)
         if isinstance(candidate, dict):
             return candidate
@@ -742,12 +747,14 @@ def resolve_post_body(payload: dict[str, Any]) -> dict[str, Any]:
 def _walk_post_scope(
     raw_content: str,
     on_node: Callable[[dict[str, Any]], None],
+    *,
+    lang: Optional[str] = None,
 ) -> None:
     """Walk the active locale body (plus top-level ``content_v2``/``files`` if wrapped)."""
     payload = _parse_json_dict(raw_content)
     if not payload:
         return
-    body = resolve_post_body(payload)
+    body = resolve_post_body(payload, lang=lang)
 
     def walk(node: Any, depth: int = 0) -> None:
         if depth > 12:
@@ -769,7 +776,7 @@ def _walk_post_scope(
             on_node({"files": payload["files"]})
 
 
-def _walk_post_resources(raw_content: str) -> list[tuple[str, str, Optional[str]]]:
+def _walk_post_resources(raw_content: str, *, lang: Optional[str] = None) -> list[tuple[str, str, Optional[str]]]:
     """Every downloadable resource in a ``post`` payload as ``(msg_type, key, name)``.
 
     Scans the active locale body (plus top-level ``content_v2``/``files``) for
@@ -798,11 +805,11 @@ def _walk_post_resources(raw_content: str) -> list[tuple[str, str, Optional[str]
                 if isinstance(f, dict) and not f.get("is_folder"):
                     add("file", f.get("file_key"), f.get("file_name"))
 
-    _walk_post_scope(raw_content, visit)
+    _walk_post_scope(raw_content, visit, lang=lang)
     return out
 
 
-def _extract_post_folders(raw_content: str) -> list[str]:
+def _extract_post_folders(raw_content: str, *, lang: Optional[str] = None) -> list[str]:
     """Folder names attached via ``files`` arrays with ``is_folder=True``."""
     folders: list[str] = []
     seen: set[tuple[str, str]] = set()
@@ -819,7 +826,7 @@ def _extract_post_folders(raw_content: str) -> list[str]:
                         seen.add(sig)
                         folders.append(name)
 
-    _walk_post_scope(raw_content, visit)
+    _walk_post_scope(raw_content, visit, lang=lang)
     return folders
 
 
@@ -924,9 +931,10 @@ def expand_merge_forward_items(
 
     for children in children_by_parent.values():
         if len(children) > 1:
-            times = [_parse_numeric_create_time(child) for child in children]
-            if all(ts is not None for ts in times):
-                children.sort(key=lambda c: _parse_numeric_create_time(c) or 0)
+            indexed = [(idx, _parse_numeric_create_time(child), child) for idx, child in enumerate(children)]
+            if any(ts is not None for _idx, ts, _c in indexed):
+                indexed.sort(key=lambda t: (0 if t[1] is not None else 1, t[1] if t[1] is not None else 0, t[0]))
+                children[:] = [c for _idx, _ts, c in indexed]
 
     visited: set[str] = {root_message_id}
     media: list[MergeForwardMediaItem] = []

@@ -393,11 +393,12 @@ def build_static_card(
         }
     ]
     if footer_note:
+        safe_footer = re.sub(r"<(?=\d)", "≤", footer_note)
         elements.append(
             {
                 "tag": "markdown",
                 "element_id": EL_FOOTER_NOTE,
-                "content": f"<font color='grey'>{footer_note}</font>",
+                "content": f"<font color='grey'>{safe_footer}</font>",
             }
         )
     cfg: dict[str, Any] = {
@@ -438,7 +439,7 @@ def build_cron_card(
         "failed": "red",
         "warning": "orange",
     }.get(normalized, "blue")
-    ts = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = timestamp or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z").strip()
     return build_static_card(
         body_markdown,
         title=title or t("cron_default_title", lang),
@@ -517,7 +518,8 @@ def build_approval_card(
     )
     md_lines = [f"{t('approval_command_label', lang)}\n{cmd_block}"]
     if description:
-        md_lines.append(f"{t('approval_description_label', lang)} {description}")
+        safe_desc = prepare_card_markdown(str(description).replace("```", "'''").strip())
+        md_lines.append(f"{t('approval_description_label', lang)} {safe_desc}")
 
     columns: list[dict[str, Any]] = []
     for idx, (choice, label, btn_type) in enumerate(btn_specs):
@@ -582,7 +584,7 @@ def build_approval_resolved_card(
     lang: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build buttonless terminal Card 2.0 returned synchronously inside callback response."""
-    ts = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = timestamp or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z").strip()
     icon = "✅" if approved else "🚫"
     template = "green" if approved else "red"
     cmd_block = render_command_block(
@@ -844,21 +846,23 @@ def build_model_picker_card(
 
     if len(provider_objs) > 1:
         options: list[dict[str, Any]] = []
-        seen_slugs: set[str] = set()
+        seen_opt_vals: set[str] = set()
         for p in provider_objs[:50]:
             slug = str(_provider_attr(p, "slug", "") or _provider_attr(p, "id", "") or _provider_attr(p, "name", "")).strip()
-            if not slug or slug in seen_slugs:
+            opt_val = slug[:120]
+            if not opt_val or opt_val in seen_opt_vals:
                 continue
-            seen_slugs.add(slug)
+            seen_opt_vals.add(opt_val)
             label = str(_provider_attr(p, "label", "") or _provider_attr(p, "name", "") or slug).strip()
             options.append(
                 {
                     "text": {"tag": "plain_text", "content": label[:60]},
-                    "value": slug[:120],
+                    "value": opt_val,
                 }
             )
         if options:
-            initial_opt = active_provider if active_provider in seen_slugs else options[0]["value"]
+            active_opt_val = active_provider[:120]
+            initial_opt = active_opt_val if active_opt_val in seen_opt_vals else options[0]["value"]
             elements.append(
                 {
                     "tag": "select_static",
@@ -1114,6 +1118,7 @@ def build_slash_confirm_card(
     *,
     confirm_id: str,
     session_key: str,
+    chat_id: str = "",
     title: str,
     message: str,
     lang: Optional[str] = None,
@@ -1127,6 +1132,15 @@ def build_slash_confirm_card(
     )
     columns: list[dict[str, Any]] = []
     for idx, (choice, label, btn_type) in enumerate(btn_specs):
+        btn_val: dict[str, Any] = {
+            "hermes_route": "slash_confirm",
+            "confirm_id": confirm_id,
+            "session_key": session_key,
+            "choice": choice,
+            "title": resolved_title[:60],
+        }
+        if chat_id:
+            btn_val["chat_id"] = str(chat_id)
         columns.append(
             {
                 "tag": "column",
@@ -1139,13 +1153,7 @@ def build_slash_confirm_card(
                         "width": "fill",
                         "text": {"tag": "plain_text", "content": label[:24]},
                         "type": btn_type,
-                        "value": {
-                            "hermes_route": "slash_confirm",
-                            "confirm_id": confirm_id,
-                            "session_key": session_key,
-                            "choice": choice,
-                            "title": resolved_title[:60],
-                        },
+                        "value": btn_val,
                     }
                 ],
             }
@@ -1167,7 +1175,7 @@ def build_slash_confirm_card(
                 {
                     "tag": "column_set",
                     "element_id": validate_element_id("sc_actions"),
-                    "flex_mode": "flow",
+                    "flex_mode": "bisect",
                     "horizontal_spacing": "8px",
                     "columns": columns,
                 },
@@ -1248,6 +1256,8 @@ def build_vault_code_card(
                             "name": "vault_code_value",
                             "width": "fill",
                             "input_type": "password",
+                            "required": True,
+                            "max_length": 64,
                             "placeholder": {
                                 "tag": "plain_text",
                                 "content": t("vault_code_input_placeholder", lang),

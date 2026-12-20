@@ -20,7 +20,9 @@ from .config import MAX_CARD_BYTES, MAX_CARD_ELEMENTS, MAX_CARD_TABLES
 
 ELEMENT_ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,19}$")
 _FENCE_LINE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})([^\n]*)$")
-_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+# Match both multi-column (| a | b |) and single-column (| --- |) GFM pipe table separator rows,
+# requiring at least one pipe so plain horizontal rules (`---`) never match.
+_TABLE_SEP_RE = re.compile(r"^(?=.*\|)\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)*\|?\s*$")
 _TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
 _HEADING_RE = re.compile(r"^#{1,6}\s+")
 
@@ -68,12 +70,23 @@ def sanitize_code_fences(markdown_text: str) -> str:
 
 
 def _display_width(text: str) -> int:
-    """Compute monospace display width accounting for East Asian wide/fullwidth characters."""
+    """Compute monospace display width accounting for East Asian wide chars, ZWJ/VS, and emoji."""
     width = 0
+    skip_next = False
     for ch in text:
-        if unicodedata.combining(ch):
+        code = ord(ch)
+        if ch == "\u200d":  # ZWJ joins next emoji into current glyph cluster
+            skip_next = True
             continue
-        width += 2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1
+        if code in {0xFE0E, 0xFE0F} or unicodedata.combining(ch) or unicodedata.category(ch) == "Cf":
+            continue
+        if skip_next:
+            skip_next = False
+            continue
+        if unicodedata.east_asian_width(ch) in {"W", "F"} or code >= 0x1F300:
+            width += 2
+        else:
+            width += 1
     return width
 
 
@@ -82,40 +95,67 @@ def _pad_display_width(text: str, target_width: int) -> str:
     return f"{text}{' ' * pad}"
 
 
+def _split_table_row(line: str) -> list[str]:
+    """Split a Markdown pipe-table row on unescaped ``|`` delimiters."""
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|") and not stripped.endswith(r"\|"):
+        stripped = stripped[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in stripped:
+        if escaped:
+            if ch == "|":
+                buf.append("|")
+            else:
+                buf.append("\\")
+                buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == "|":
+            cells.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if escaped:
+        buf.append("\\")
+    cells.append("".join(buf).strip())
+    return cells
+
+
 def _format_table_as_code_block(table_lines: list[str]) -> list[str]:
-    """Convert raw Markdown pipe-table lines into an aligned ``text`` fenced code block."""
+    """Convert raw Markdown pipe-table lines into a breakout-proof aligned ``text`` fenced code block."""
     rows: list[list[str]] = []
     for idx, line in enumerate(table_lines):
         if idx == 1 and _TABLE_SEP_RE.match(line):
             continue
-        stripped = line.strip()
-        if stripped.startswith("|"):
-            stripped = stripped[1:]
-        if stripped.endswith("|"):
-            stripped = stripped[:-1]
-        cells = [cell.strip() for cell in stripped.split("|")]
-        rows.append(cells)
+        rows.append(_split_table_row(line))
 
     if not rows:
-        return ["```text", *table_lines, "```"]
+        body_lines = list(table_lines)
+    else:
+        col_count = max(len(r) for r in rows)
+        widths = [0] * col_count
+        for row in rows:
+            for col_idx, cell in enumerate(row):
+                widths[col_idx] = max(widths[col_idx], _display_width(cell))
 
-    col_count = max(len(r) for r in rows)
-    widths = [0] * col_count
-    for row in rows:
-        for col_idx, cell in enumerate(row):
-            widths[col_idx] = max(widths[col_idx], _display_width(cell))
+        body_lines = []
+        for r_idx, row in enumerate(rows):
+            padded = [
+                _pad_display_width(row[c] if c < len(row) else "", widths[c])
+                for c in range(col_count)
+            ]
+            body_lines.append(" | ".join(padded).rstrip())
+            if r_idx == 0 and len(rows) > 1:
+                body_lines.append("-+-".join("-" * max(widths[c], 3) for c in range(col_count)))
 
-    formatted: list[str] = ["```text"]
-    for r_idx, row in enumerate(rows):
-        padded = [
-            _pad_display_width(row[c] if c < len(row) else "", widths[c])
-            for c in range(col_count)
-        ]
-        formatted.append(" | ".join(padded).rstrip())
-        if r_idx == 0 and len(rows) > 1:
-            formatted.append("-+-".join("-" * max(widths[c], 3) for c in range(col_count)))
-    formatted.append("```")
-    return formatted
+    max_bt = max((len(m.group(0)) for ln in body_lines for m in re.finditer(r"`+", ln)), default=0)
+    fence = "`" * max(3, max_bt + 1)
+    return [f"{fence}text", *body_lines, fence]
 
 
 def _is_table_header_pair(lines: list[str], idx: int) -> bool:
@@ -356,10 +396,13 @@ def find_markdown_split_point(
         cut = max(1, int(cut * 0.85))
         head_raw = raw_segment[:cut]
         fence_state = _open_fence_state_at(head_raw)
-        carry_prefix = f"{fence_state[0]}{fence_state[1]}\n" if fence_state else ""
-        head_rendered = prepare_card_markdown(
-            f"{head_raw.rstrip()}\n{fence_state[0]}" if fence_state else head_raw.rstrip()
-        )
+        if fence_state is not None:
+            carry_prefix = f"{fence_state[0]}{fence_state[1]}\n"
+            head_rendered = prepare_card_markdown(f"{head_raw.rstrip()}\n{fence_state[0]}")
+        else:
+            table_hdr = _active_table_header_at(head_raw)
+            carry_prefix = f"{table_hdr}\n" if table_hdr is not None else ""
+            head_rendered = prepare_card_markdown(head_raw.rstrip())
 
     return cut, head_rendered, carry_prefix
 

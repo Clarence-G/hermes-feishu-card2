@@ -67,6 +67,7 @@ from .media import (
     check_outbound_file_size,
     download_remote_bytes,
     extract_video_thumbnail_bytes,
+    is_ogg_opus_file,
     map_feishu_file_type,
     prepare_opus_voice_file,
     probe_media_duration_ms,
@@ -243,12 +244,12 @@ def _is_working_heartbeat_text(content: str) -> bool:
 # ``" · "`` on a single line. Used only for the *unflagged* footer capture heuristic —
 # pre-flag Hermes cores (<= v1.0.6) send the footer as a plain trailing message.
 _RUNTIME_FOOTER_MAX_LEN = 120
-_MODEL_TOKEN = r"[A-Za-z0-9][A-Za-z0-9_.:+/-]*"
+_MODEL_TOKEN = r"(?=[A-Za-z0-9_.:+/-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_.:+/-]*"
 _RUNTIME_FOOTER_MODEL_RE = re.compile(_MODEL_TOKEN)
 _RUNTIME_FOOTER_SERVED_RE = re.compile(rf"{_MODEL_TOKEN} → {_MODEL_TOKEN}")
 _RUNTIME_FOOTER_TAIL_RES = (
     re.compile(r"\d{1,3}%"),  # context_pct
-    re.compile(r"(?:<1s|\d+s|\d+m\d{2}s)"),  # latency
+    re.compile(r"(?:[<≤]1s|\d+s|\d+m\d{2}s)"),  # latency
     _RUNTIME_FOOTER_SERVED_RE,  # served_model (X → Y)
     re.compile(r"[~/][^\s·]+"),  # cwd (~/... or /...)
     re.compile(r"↑[\d.]+[kKmM]? ↓[\d.]+[kKmM]?(?: 💭[\d.]+[kKmM]?)?"),  # tokens
@@ -303,7 +304,12 @@ def build_static_card_envelope(markdown_text: str, *, title: Optional[str] = Non
     return json.dumps(card, ensure_ascii=False)
 
 
-def parse_inbound_post_content(raw_content: str, mention_keys: Optional[dict[str, str]] = None) -> tuple[str, list[str]]:
+def parse_inbound_post_content(
+    raw_content: str,
+    mention_keys: Optional[dict[str, str]] = None,
+    *,
+    lang: Optional[str] = None,
+) -> tuple[str, list[str]]:
     """Extract clean readable text and image keys from a Feishu rich-text (`post`) payload."""
     try:
         payload = json.loads(raw_content) if isinstance(raw_content, str) else raw_content
@@ -312,7 +318,7 @@ def parse_inbound_post_content(raw_content: str, mention_keys: Optional[dict[str
     if not isinstance(payload, dict):
         return "", []
     # Feishu post payloads can be wrapped under locale key (`zh_cn`/`en_us`) or directly have `content`/`content_v2`.
-    body = resolve_post_body(payload)
+    body = resolve_post_body(payload, lang=lang)
 
     lines: list[str] = []
     image_keys: list[str] = []
@@ -398,6 +404,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         # preserves Feishu thread anchors even when the core stream consumer omits thread_id.
         self._message_threads: OrderedDict[str, str] = OrderedDict()
         self._max_thread_cache = 2048
+        # Bounded cache mapping inbound message_id -> sender open_id for Stop-button ownership in groups.
+        self._message_senders: OrderedDict[str, str] = OrderedDict()
+        self._max_sender_cache = 2048
         # Bounded LRU cache mapping chat_id -> normalized chat_type ("dm" | "group" | "forum").
         # Feishu DM and group chat_ids both start with "oc_", so prefix matching is invalid.
         self._chat_types: OrderedDict[str, str] = OrderedDict()
@@ -445,6 +454,21 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if not reply_to:
             return None
         return self._message_threads.get(reply_to.strip())
+
+    def remember_message_sender(self, message_id: Optional[str], sender_open_id: Optional[str]) -> None:
+        mid = str(message_id or "").strip()
+        sid = str(sender_open_id or "").strip()
+        if not mid or not sid:
+            return
+        self._message_senders[mid] = sid
+        self._message_senders.move_to_end(mid)
+        while len(self._message_senders) > self._max_sender_cache:
+            self._message_senders.popitem(last=False)
+
+    def lookup_sender_for_message(self, message_id: Optional[str]) -> Optional[str]:
+        if not message_id:
+            return None
+        return self._message_senders.get(message_id.strip())
 
     def remember_chat_type(self, chat_id: Optional[str], chat_type: Optional[str]) -> None:
         cid = str(chat_id or "").strip()
@@ -688,6 +712,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if (
             self.behavior_settings.footer_capture_unflagged
             and not meta.get("_interim_send")
+            and not meta.get("_skip_footer_capture")
+            and not meta.get("title")
+            and not meta.get("template")
             and not isinstance(meta.get("card_json"), str)
             and _looks_like_runtime_footer(content)
         ):
@@ -748,10 +775,12 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 thread_id=thread_id,
             )
 
-        if not reply_to and not meta.get("_interim_send"):
+        if not reply_to and not meta.get("_interim_send") and not meta.get("_skip_subagent_anchor"):
             anchored = get_turn_registry().pop_subagent_reply_anchor(chat_id, thread_id)
             if anchored:
                 reply_to = anchored
+                if not thread_id:
+                    thread_id = self.lookup_thread_for_reply(reply_to, meta.get("thread_id"))
 
         chunks = split_markdown_for_cards(content or "")
         sent_msg_ids: list[str] = []
@@ -820,11 +849,28 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if self.transport is None:
             return SendResult(success=False, error="Feishu transport is not connected")
 
-        card = build_static_card(
-            content or "",
-            summary=(content or "")[:60],
-        )
-        card_json = json.dumps(card, ensure_ascii=False)
+        meta = metadata if isinstance(metadata, dict) else {}
+        explicit_card = meta.get("card_json")
+        if isinstance(explicit_card, str):
+            card_json = explicit_card
+        else:
+            body_text = content or ""
+            footer = ""
+            if isinstance(content, str):
+                footer = str(getattr(content, "runtime_footer", "") or "")
+            if footer:
+                tail = "\n\n" + footer
+                if body_text.endswith(tail):
+                    body_text = body_text[: -len(tail)]
+            footer_note = footer or (str(meta.get("footer_note") or "").strip() or None)
+            card = build_static_card(
+                body_text,
+                title=meta.get("title"),
+                template=str(meta.get("template") or "blue"),
+                footer_note=footer_note,
+                summary=body_text[:60],
+            )
+            card_json = json.dumps(card, ensure_ascii=False)
         try:
             res = await self.transport.patch_message(message_id, card_json)
         except Exception as exc:
@@ -928,11 +974,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return
         start_reaction_id = self._pending_processing_reactions.get(message_id)
         if start_reaction_id:
-            if not await self._remove_reaction(chat_id, message_id, start_reaction_id):
-                # Don't stack a second badge on a Typing we couldn't remove; keep the handle
-                # so the LRU eventually evicts it.
-                return
-            self._pending_processing_reactions.pop(message_id, None)
+            if await self._remove_reaction(chat_id, message_id, start_reaction_id):
+                self._pending_processing_reactions.pop(message_id, None)
         is_failure = outcome is ProcessingOutcome.FAILURE or str(getattr(outcome, "value", outcome) or "").lower() == "failure"
         if is_failure:
             await self._add_reaction(chat_id, message_id, _REACTION_FAILURE)
@@ -1201,6 +1244,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if fetch_allowed:
             self.remember_chat_type(chat_id, chat_type)
             self.remember_message_thread(message_id, thread_id)
+            self.remember_message_sender(message_id, sender_open_id)
 
         reply_to_text: Optional[str] = None
         reply_to_author_id: Optional[str] = None
@@ -1241,8 +1285,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         """Fetch quoted parent message text and author metadata for authorized inbound replies."""
         if not parent_id or self.transport is None:
             return None, None, False
+        get_msg_fn = getattr(self.transport, "get_message", None)
+        if not callable(get_msg_fn):
+            return None, None, False
         try:
-            res = await self.transport.get_message(parent_id)
+            res = await get_msg_fn(parent_id)
         except Exception as exc:
             logger.debug("[feishu_card2] Quoted message fetch failed (%s): %s", parent_id, exc)
             return None, None, False
@@ -1325,8 +1372,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if file_key:
                 targets.append((file_key, msg_type, file_name))
         elif msg_type == "post":
+            post_lang = self._configured_post_locale()
             seen_post: set[tuple[str, str]] = set()
-            for kind, key, name in [("image", k, None) for k in post_image_keys] + _walk_post_resources(raw_content):
+            for kind, key, name in [("image", k, None) for k in post_image_keys] + _walk_post_resources(
+                raw_content, lang=post_lang
+            ):
                 if key and (kind, key) not in seen_post:
                     seen_post.add((kind, key))
                     targets.append((key, kind, name))
@@ -1382,6 +1432,16 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 media_types.append(item[1])
                 media_filenames.append(item[2])
         return media_urls, media_types, media_filenames
+
+    def _configured_post_locale(self) -> Optional[str]:
+        """Return explicit plugin language setting for bilingual ``post`` locale selection, or None for default."""
+        if not callable(self._get_plugin_config):
+            return None
+        try:
+            raw = self._get_plugin_config("language", None)
+        except Exception:
+            return None
+        return str(raw).strip() if raw else None
 
     def _bot_mentioned(self, mentions: list[Any]) -> bool:
         if not mentions:
@@ -1442,11 +1502,16 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return text, MessageType.TEXT, []
 
         if msg_type == "post":
-            text, img_keys = parse_inbound_post_content(raw_content, bot_mention_keys)
+            post_lang = self._configured_post_locale()
+            text, img_keys = parse_inbound_post_content(
+                raw_content,
+                bot_mention_keys,
+                lang=post_lang,
+            )
             for key in sorted(mention_replacements, key=len, reverse=True):
                 text = text.replace(key, mention_replacements[key])
             text = _MENTION_PLACEHOLDER_RE.sub("", text).strip()
-            resources = _walk_post_resources(raw_content)
+            resources = _walk_post_resources(raw_content, lang=post_lang)
             merged_imgs: list[str] = []
             seen_imgs: set[str] = set()
             for k in [str(x).strip() for x in img_keys] + [k for t, k, _n in resources if t == "image"]:
@@ -1460,7 +1525,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             for t, _k, n in resources:
                 if t == "file":
                     extra.append(f"[file: {n}]" if n else "[file]")
-            for folder_name in _extract_post_folders(raw_content):
+            for folder_name in _extract_post_folders(raw_content, lang=post_lang):
                 extra.append(f"[folder: {folder_name}]" if folder_name else "[folder]")
             if extra:
                 text = f"{text} {' '.join(extra)}".strip() if text else " ".join(extra)
@@ -1507,6 +1572,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if meta.get("chat_type"):
             self.remember_chat_type(prompt.chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
+        meta["_skip_subagent_anchor"] = True
         return await self.send(prompt.chat_id, prompt.text or command, metadata=meta)
 
     async def send_clarify(
@@ -1531,6 +1597,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             lang=self.behavior_settings.language,
         )
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
+        meta["_skip_subagent_anchor"] = True
         res = await self.send(chat_id, question, metadata=meta)
         if res.success and res.message_id:
             self._action_router.remember_clarify(clarify_id, res.message_id, question, chat_id=chat_id)
@@ -1589,6 +1656,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if meta.get("chat_type"):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
+        meta["_skip_subagent_anchor"] = True
         res = await self.send(chat_id, picker_title, metadata=meta)
         if res.success and res.message_id:
             state.message_id = res.message_id
@@ -1627,6 +1695,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if meta.get("chat_type"):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
+        meta["_skip_subagent_anchor"] = True
         res = await self.send(chat_id, resolved_title, metadata=meta)
         if res.success and res.message_id:
             state.message_id = res.message_id
@@ -1642,6 +1711,13 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         """Send three-button Card 2.0 confirmation prompt for sensitive slash commands."""
+        from . import card_actions as _card_actions
+
+        if not callable(getattr(_card_actions, "resolve_slash_confirm", None)):
+            return SendResult(
+                success=False,
+                error="approval.slash_confirm:resolve is unavailable in this Hermes version",
+            )
         lang = self.behavior_settings.language
         resolved_title = (title or "").strip() or t("slash_confirm_default_title", lang)
         state = ActiveSlashConfirmState(
@@ -1654,6 +1730,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         card = build_slash_confirm_card(
             confirm_id=confirm_id,
             session_key=session_key,
+            chat_id=chat_id,
             title=resolved_title,
             message=message,
             lang=lang,
@@ -1662,6 +1739,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if meta.get("chat_type"):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
+        meta["_skip_subagent_anchor"] = True
         res = await self.send(chat_id, message or resolved_title, metadata=meta)
         if res.success and res.message_id:
             state.message_id = res.message_id
@@ -1701,6 +1779,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if meta.get("chat_type"):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
+        meta["_skip_subagent_anchor"] = True
         res = await self.send(chat_id, t("vault_code_card_title", lang), metadata=meta)
         if res.success and res.message_id:
             state.message_id = res.message_id
@@ -1729,7 +1808,21 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if meta.get("chat_type"):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
+        meta["_skip_subagent_anchor"] = True
         return await self.send(chat_id, prompt or t("update_prompt_card_title", lang), metadata=meta)
+
+    @staticmethod
+    def _build_caption_metadata(meta: Optional[dict[str, Any]]) -> dict[str, Any]:
+        """Build a clean metadata dict for attachment captions (strips card_json/_runtime_footer/etc.)."""
+        clean: dict[str, Any] = {
+            "_skip_subagent_anchor": True,
+            "_skip_footer_capture": True,
+        }
+        if isinstance(meta, dict):
+            for key in ("thread_id", "chat_type"):
+                if meta.get(key) is not None:
+                    clean[key] = meta[key]
+        return clean
 
     async def send_image(
         self,
@@ -1744,7 +1837,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if self.transport is None:
             return SendResult(success=False, error="Feishu transport is not connected")
         try:
-            data, _mime = await download_remote_bytes(image_url)
+            data, _mime = await download_remote_bytes(image_url, max_bytes=MAX_FEISHU_IMAGE_BYTES)
             if len(data) > MAX_FEISHU_IMAGE_BYTES:
                 return _make_send_result(
                     success=False,
@@ -1877,7 +1970,12 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if not res.ok:
                 return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
             if caption and caption.strip():
-                await self.send(chat_id, caption.strip(), reply_to=reply_to, metadata=meta)
+                await self.send(
+                    chat_id,
+                    caption.strip(),
+                    reply_to=reply_to,
+                    metadata=self._build_caption_metadata(meta),
+                )
             return SendResult(success=True, message_id=str(res.data.get("message_id") or ""), raw_response=res.data)
         except Exception as exc:
             logger.warning("[feishu_card2] send_document failed: %s", exc)
@@ -1909,7 +2007,12 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 return _make_send_result(success=False, error=out_size_err, error_kind="too_long", retryable=False)
             duration_ms = await asyncio.to_thread(probe_media_duration_ms, send_path)
             data = await asyncio.to_thread(send_path.read_bytes)
-            file_type = map_feishu_file_type(send_path)
+            is_opus = (
+                cleanup_temp
+                or send_path.suffix.lower() == ".opus"
+                or (send_path.suffix.lower() == ".ogg" and is_ogg_opus_file(send_path))
+            )
+            file_type = "opus" if is_opus else "stream"
             upload_name = f"{path.stem}.opus" if file_type == "opus" else send_path.name
             file_key = await upload_file_bytes(
                 self.transport,
@@ -1954,7 +2057,12 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     retryable=retryable,
                 )
             if caption and caption.strip():
-                await self.send(chat_id, caption.strip(), reply_to=reply_to, metadata=meta)
+                await self.send(
+                    chat_id,
+                    caption.strip(),
+                    reply_to=reply_to,
+                    metadata=self._build_caption_metadata(meta),
+                )
             return SendResult(success=True, message_id=str(res.data.get("message_id") or ""), raw_response=res.data)
         except Exception as exc:
             logger.warning("[feishu_card2] send_voice failed: %s", exc)
@@ -1985,8 +2093,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         size_err = check_outbound_file_size(path, max_bytes=MAX_FEISHU_FILE_BYTES, label="video")
         if size_err:
             return _make_send_result(success=False, error=size_err, error_kind="too_long", retryable=False)
-        file_type = map_feishu_file_type(path)
-        if file_type != "mp4":
+        if path.suffix.lower() != ".mp4":
             return await self.send_document(
                 chat_id,
                 video_path,
@@ -2049,7 +2156,12 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     retryable=retryable,
                 )
             if caption and caption.strip():
-                await self.send(chat_id, caption.strip(), reply_to=reply_to, metadata=meta)
+                await self.send(
+                    chat_id,
+                    caption.strip(),
+                    reply_to=reply_to,
+                    metadata=self._build_caption_metadata(meta),
+                )
             return SendResult(success=True, message_id=str(res.data.get("message_id") or ""), raw_response=res.data)
         except Exception as exc:
             logger.warning("[feishu_card2] send_video failed: %s", exc)

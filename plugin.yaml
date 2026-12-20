@@ -3,7 +3,7 @@ label: Feishu Card 2.0
 kind: platform
 manifest_version: 2
 api_version: 1
-version: 0.1.8
+version: 0.2.0
 requires_hermes: ">=0.23.0"
 license: MIT
 description: Full Feishu/Lark Card JSON 2.0 & CardKit v1 streaming adapter for Hermes Agent
@@ -90,6 +90,7 @@ config_schema:
   language:
     type: str
     default: "en"
+    choices: ["en", "zh"]
     label: "Card & UI language"
     description: "Language for user-facing cards, buttons, toasts, and setup prompts ('en' or 'zh'; defaults to 'en')"
   tool_preview_chars:
@@ -115,6 +116,7 @@ config_schema:
   panel_streaming_mode:
     type: str
     default: "fixed-window"
+    choices: ["fixed-window", "compact"]
     label: "Live panel anti-jitter mode (fixed-window / compact)"
     description: "How reasoning and tool progress update during streaming: fixed-window shows a height-locked live preview inside the collapsible panel; compact shows a single-line live status bar and expands into the full panel once finished"
   panel_throttle_ms:

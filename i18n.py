@@ -450,6 +450,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Confirmed: {decision}",
         "zh": "已处理：{decision}",
     },
+    "slash_confirm_unavailable_toast": {
+        "en": "Slash confirmation handler is unavailable in this Hermes version.",
+        "zh": "当前 Hermes 版本不支持交互式斜杠命令确认，请在聊天中直接回复。",
+    },
     # Browser vault 2FA/OTP code prompt cards
     "vault_code_card_title": {
         "en": "🔐 Verification Code Required",
@@ -587,8 +591,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "zh": "2. 开启 WebSocket 长连接订阅：im.message.receive_v1 与 card.action.trigger",
     },
     "setup_step_3": {
-        "en": "3. Recommended scopes: im:message, im:message:send_as_bot, im:message:readonly, im:chat:readonly, cardkit:card:write, im:resource.",
-        "zh": "3. 权限建议：im:message、im:message:send_as_bot、im:message:readonly、im:chat:readonly、cardkit:card:write、im:resource",
+        "en": "3. Recommended scopes: im:message, im:message:send_as_bot, im:message:readonly, im:message.p2p_msg:readonly, im:message.group_at_msg:readonly, im:message.reactions:write_only, im:chat:readonly, cardkit:card:write, cardkit:card:read, im:resource.",
+        "zh": "3. 权限建议：im:message、im:message:send_as_bot、im:message:readonly、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:message.reactions:write_only、im:chat:readonly、cardkit:card:write、cardkit:card:read、im:resource",
     },
     "setup_prompt_app_id": {
         "en": "Feishu App ID (cli_...)",

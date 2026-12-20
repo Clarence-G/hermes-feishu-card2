@@ -14,12 +14,24 @@ from .card_budget import split_markdown_for_cards
 from .card_builder import build_cron_card
 from .config import DEFAULT_LANGUAGE, normalize_language, resolve_credentials
 from .i18n import t
-from .media import map_feishu_file_type, upload_file_bytes, upload_image_bytes
+from .media import (
+    MAX_FEISHU_FILE_BYTES,
+    MAX_FEISHU_IMAGE_BYTES,
+    check_outbound_file_size,
+    extract_video_thumbnail_bytes,
+    is_ogg_opus_file,
+    map_feishu_file_type,
+    prepare_opus_voice_file,
+    probe_media_duration_ms,
+    upload_file_bytes,
+    upload_image_bytes,
+)
 from .transport import FeishuTransport
 
 logger = logging.getLogger(__name__)
 
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+_AUDIO_EXTS = frozenset({".opus", ".ogg", ".oga", ".mp3", ".wav", ".m4a", ".aac", ".amr", ".flac", ".webm"})
 
 
 async def standalone_send(
@@ -109,9 +121,20 @@ async def standalone_send(
             path = Path(raw_path)
             if not path.is_file():
                 continue
+            suffix = path.suffix.lower()
+            is_image = not force_document and suffix in _IMAGE_EXTS
+            size_err = check_outbound_file_size(
+                path,
+                max_bytes=MAX_FEISHU_IMAGE_BYTES if is_image else MAX_FEISHU_FILE_BYTES,
+                label="image" if is_image else "file",
+            )
+            if size_err:
+                return outcome.failure(send_error(size_err, nothing_sent=not outcome.has_landed))
+            send_path = path
+            cleanup_temp = False
             try:
-                data = await asyncio.to_thread(path.read_bytes)
-                if not force_document and path.suffix.lower() in _IMAGE_EXTS:
+                if is_image:
+                    data = await asyncio.to_thread(path.read_bytes)
                     image_key = await upload_image_bytes(tr, data)
                     if image_key:
                         res = await _deliver_one(
@@ -121,6 +144,56 @@ async def standalone_send(
                         if res.ok:
                             outcome.landed(res.data.get("message_id"))
                             continue
+                if not force_document and suffix in _AUDIO_EXTS:
+                    send_path, cleanup_temp = await asyncio.to_thread(prepare_opus_voice_file, path)
+                    out_err = check_outbound_file_size(send_path, max_bytes=MAX_FEISHU_FILE_BYTES, label="audio")
+                    if out_err:
+                        return outcome.failure(send_error(out_err, nothing_sent=not outcome.has_landed))
+                    is_opus = (
+                        cleanup_temp
+                        or send_path.suffix.lower() == ".opus"
+                        or (send_path.suffix.lower() == ".ogg" and is_ogg_opus_file(send_path))
+                    )
+                    if is_opus:
+                        duration_ms = await asyncio.to_thread(probe_media_duration_ms, send_path)
+                        data = await asyncio.to_thread(send_path.read_bytes)
+                        file_key = await upload_file_bytes(
+                            tr,
+                            data,
+                            file_name=f"{path.stem}.opus",
+                            file_type="opus",
+                            duration_ms=duration_ms,
+                        )
+                        if file_key:
+                            res = await _deliver_one("audio", json.dumps({"file_key": file_key}, ensure_ascii=False))
+                            if not res.ok:
+                                res = await _deliver_one("file", json.dumps({"file_key": file_key}, ensure_ascii=False))
+                            if res.ok:
+                                outcome.landed(res.data.get("message_id"))
+                                continue
+                if not force_document and suffix == ".mp4":
+                    duration_ms = await asyncio.to_thread(probe_media_duration_ms, path)
+                    data = await asyncio.to_thread(path.read_bytes)
+                    file_key = await upload_file_bytes(
+                        tr,
+                        data,
+                        file_name=path.name,
+                        file_type="mp4",
+                        duration_ms=duration_ms,
+                    )
+                    if file_key:
+                        thumb_bytes = await asyncio.to_thread(extract_video_thumbnail_bytes, path)
+                        thumb_key = await upload_image_bytes(tr, thumb_bytes) if thumb_bytes else None
+                        media_payload: dict[str, Any] = {"file_key": file_key}
+                        if thumb_key:
+                            media_payload["image_key"] = thumb_key
+                        res = await _deliver_one("media", json.dumps(media_payload, ensure_ascii=False))
+                        if not res.ok:
+                            res = await _deliver_one("file", json.dumps({"file_key": file_key}, ensure_ascii=False))
+                        if res.ok:
+                            outcome.landed(res.data.get("message_id"))
+                            continue
+                data = await asyncio.to_thread(path.read_bytes)
                 file_type = map_feishu_file_type(path)
                 file_key = await upload_file_bytes(tr, data, file_name=path.name, file_type=file_type)
                 if file_key:
@@ -135,6 +208,12 @@ async def standalone_send(
                     send_error(exc, nothing_sent=request_never_left(exc)),
                     never_sent=request_never_left(exc),
                 )
+            finally:
+                if cleanup_temp and send_path != path:
+                    try:
+                        send_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
         if not outcome.has_landed:
             # Handle empty text + no media gracefully
