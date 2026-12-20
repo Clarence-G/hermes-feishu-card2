@@ -9,6 +9,7 @@ Correlates ``send_stream_frame`` sessions with Hermes global plugin hooks
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 import threading
 import time
@@ -20,7 +21,10 @@ from gateway.session_context import get_session_env
 
 from .config import PLATFORM_NAME
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_TURN_TTL_SECONDS = 30 * 60
+_PENDING_HOOK_TASKS: set[asyncio.Task[Any]] = set()
 
 
 def _normalize_platform_value(raw: Any) -> str:
@@ -180,17 +184,24 @@ class TurnContextRegistry:
         thread_id = str(get_session_env("HERMES_SESSION_THREAD_ID", "") or "").strip()
         msg_id = str(get_session_env("HERMES_SESSION_MESSAGE_ID", "") or "").strip()
 
+        def _is_isolated_child_sid_locked(sid: str) -> bool:
+            return bool(sid and sid in self._active_child_sessions and sid not in self._by_session_id)
+
         def _can_bind_fallback(candidate: Any) -> bool:
-            if not explicit_sid:
+            if not session_id:
                 return True
+            if _is_isolated_child_sid_locked(session_id):
+                return False
             bound_sids = [k for k, v in self._by_session_id.items() if v is candidate]
-            return not bound_sids or explicit_sid in bound_sids
+            return not bound_sids or session_id in bound_sids
 
         with self._lock:
             self._evict_expired_locked()
+            if _is_isolated_child_sid_locked(session_id):
+                return None
             if turn_id and turn_id in self._by_turn_id:
                 matched = self._by_turn_id[turn_id]
-                if session_id:
+                if session_id and not _is_isolated_child_sid_locked(session_id):
                     self._by_session_id[session_id] = matched
                 self._created_at[id(matched)] = time.monotonic()
                 return matched
@@ -200,7 +211,7 @@ class TurnContextRegistry:
                 return matched
             if old_session_id and old_session_id in self._by_session_id:
                 matched = self._by_session_id[old_session_id]
-                if session_id:
+                if session_id and not _is_isolated_child_sid_locked(session_id):
                     self._by_session_id[session_id] = matched
                 self._created_at[id(matched)] = time.monotonic()
                 return matched
@@ -209,13 +220,12 @@ class TurnContextRegistry:
                 self._created_at[id(matched)] = time.monotonic()
                 return matched
             if explicit_session_key and explicit_session_key in self._by_session_key:
-                if not explicit_platform or explicit_platform == PLATFORM_NAME:
-                    matched = self._by_session_key[explicit_session_key]
-                    if _can_bind_fallback(matched):
-                        if session_id:
-                            self._by_session_id[session_id] = matched
-                        self._created_at[id(matched)] = time.monotonic()
-                        return matched
+                matched = self._by_session_key[explicit_session_key]
+                if _can_bind_fallback(matched):
+                    if session_id:
+                        self._by_session_id[session_id] = matched
+                    self._created_at[id(matched)] = time.monotonic()
+                    return matched
 
             # Fall back to route/reply binding ONLY when Hermes SessionContext confirms feishu_card2.
             if env_platform != PLATFORM_NAME:
@@ -313,18 +323,27 @@ class TurnContextRegistry:
             oldest_key = min(self._active_child_sessions, key=lambda k: self._active_child_sessions[k][1])
             self._active_child_sessions.pop(oldest_key, None)
 
-    def _is_isolated_child_tool_event(self, kwargs: dict[str, Any]) -> bool:
-        """Return True if a tool hook belongs to a tracked child/grandchild subagent."""
+    def _is_isolated_child_event(self, kwargs: dict[str, Any]) -> bool:
+        """Return True if a lifecycle hook belongs to a tracked child/grandchild subagent."""
         sid = str(kwargs.get("session_id") or get_session_env("HERMES_SESSION_ID", "") or "").strip()
         if not sid:
             return False
         with self._lock:
             self._evict_expired_locked()
-            return sid in self._active_child_sessions and sid not in self._by_session_id
+            if sid in self._active_child_sessions and sid not in self._by_session_id:
+                # Refresh sliding TTL on active child activity so >30m subagents are not evicted mid-run.
+                parent_sess, _ts = self._active_child_sessions[sid]
+                self._active_child_sessions[sid] = (parent_sess, time.monotonic())
+                return True
+            return False
+
+    def _is_isolated_child_tool_event(self, kwargs: dict[str, Any]) -> bool:
+        """Backward-compatible alias for ``_is_isolated_child_event``."""
+        return self._is_isolated_child_event(kwargs)
 
     def dispatch_hook(self, hook_name: str, kwargs: dict[str, Any]) -> None:
         """Process Hermes plugin lifecycle hooks cleanly without side effects on other platforms."""
-        if hook_name in {"on_tool_start", "pre_tool_call", "post_tool_call"} and self._is_isolated_child_tool_event(kwargs):
+        if hook_name not in {"subagent_start", "subagent_stop"} and self._is_isolated_child_event(kwargs):
             return None
 
         if hook_name == "subagent_start":
@@ -357,7 +376,20 @@ class TurnContextRegistry:
             card_mid = str(getattr(session, "card_message_id", "") or "").strip()
             chat_id = str(getattr(session, "chat_id", "") or "").strip()
             thread_id = getattr(session, "thread_id", None)
-            if chat_id and card_mid:
+            with self._lock:
+                parent_still_indexed = any(v is session for v in self._by_route.values()) or any(
+                    v is session for v in self._by_session_id.values()
+                )
+            raw_state = getattr(session, "state", None)
+            state_val = str(getattr(raw_state, "value", raw_state) or "").strip().upper()
+            is_parent_closed = state_val in {"CLOSED", "FINALIZING"} or not parent_still_indexed
+            is_detached = bool(
+                kwargs.get("detached")
+                or kwargs.get("background")
+                or kwargs.get("is_background")
+                or kwargs.get("async_subagent")
+            )
+            if chat_id and card_mid and (is_parent_closed or is_detached):
                 self.record_subagent_reply_anchor(chat_id, thread_id, card_mid)
             tool_history = kwargs.get("tool_call_history")
             tool_count = len(tool_history) if isinstance(tool_history, (list, tuple)) else 0
@@ -455,10 +487,9 @@ class TurnContextRegistry:
             return None
 
         if hook_name == "on_stream_end":
-            # Do not close the CardKit stream here; send_stream_frame(finalize=True) flushes & closes.
-            if session_id:
-                with self._lock:
-                    self._by_session_id.pop(session_id, None)
+            # Do not close the CardKit stream or unbind _by_session_id here: on_stream_end fires
+            # at the end of every LLM response in multi-step tool turns, while unregister_stream()
+            # cleans up all session bindings deterministically when the turn finishes.
             return None
 
         return None
@@ -487,6 +518,29 @@ class TurnContextRegistry:
             self._by_turn_id.pop(key, None)
 
 
+def _on_scheduled_task_done(task: asyncio.Task[Any]) -> None:
+    _PENDING_HOOK_TASKS.discard(task)
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except Exception:
+        return
+    if exc is not None:
+        logger.debug("[feishu_card2] Lifecycle hook task failed: %s", exc)
+
+
+def _on_scheduled_future_done(fut: Any) -> None:
+    if fut.cancelled():
+        return
+    try:
+        exc = fut.exception()
+    except Exception:
+        return
+    if exc is not None:
+        logger.debug("[feishu_card2] Lifecycle hook cross-thread task failed: %s", exc)
+
+
 def _schedule_on_session_loop(session: Any, coro: Any) -> None:
     loop: Optional[asyncio.AbstractEventLoop] = getattr(session, "loop", None)
     if loop is None or loop.is_closed():
@@ -496,10 +550,16 @@ def _schedule_on_session_loop(session: Any, coro: Any) -> None:
         running = asyncio.get_running_loop()
     except RuntimeError:
         running = None
-    if running is loop:
-        loop.create_task(coro)
-    else:
-        asyncio.run_coroutine_threadsafe(coro, loop)
+    try:
+        if running is loop:
+            task = loop.create_task(coro)
+            _PENDING_HOOK_TASKS.add(task)
+            task.add_done_callback(_on_scheduled_task_done)
+        else:
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+            fut.add_done_callback(_on_scheduled_future_done)
+    except RuntimeError:
+        coro.close()
 
 
 _GLOBAL_REGISTRY = TurnContextRegistry(_state=_get_shared_global_state())

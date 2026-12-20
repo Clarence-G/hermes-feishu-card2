@@ -35,10 +35,12 @@ __all__ = ["register"]
 
 _PLUGIN_CONFIG_GETTER: Optional[Callable[[str, Any], Any]] = None
 _CONFIG_GETTERS_SLOTS_KEY = "_hermes_feishu_card2_config_getters"
+_CONFIG_GETTER_SLOT_KEY: tuple[str, str] = (__name__, str(Path(__file__).resolve()))
+_DISPATCH_LIFECYCLE_HOOK: Optional[Callable[[str, dict[str, Any]], Any]] = None
 
 
 def _config_getter_slot_key() -> tuple[str, str]:
-    return (__name__, str(Path(__file__).resolve()))
+    return _CONFIG_GETTER_SLOT_KEY
 
 
 def _get_config_getter_slot() -> dict[tuple[str, str], Optional[Callable[[str, Any], Any]]]:
@@ -61,7 +63,7 @@ _HOOK_NAMES = (
 )
 
 _TARGET_CHAT_RE = re.compile(r"^(?:oc|ou)_[a-zA-Z0-9_-]{4,120}$")
-_TARGET_THREAD_RE = re.compile(r"^(?:om|omt)_[a-zA-Z0-9_-]{4,120}$")
+_TARGET_THREAD_RE = re.compile(r"^om_[a-zA-Z0-9_-]{4,120}$")
 
 
 def _parse_target_ref(ref: str) -> Optional[tuple[str, Optional[str]]]:
@@ -88,13 +90,16 @@ def _validate_target_ref(ref: str) -> bool | str:
         return True
     if _parse_target_ref(raw) is not None:
         return True
-    return f"Invalid Feishu target {ref!r}; expected chat_id (oc_...) or user open_id (ou_...)"
+    return (
+        f"Invalid Feishu target {ref!r}; expected chat_id (oc_...), user open_id (ou_...), "
+        "or thread root anchor (oc_...:om_...)"
+    )
 
 
 def get_plugin_config(key: str, default: Any = None) -> Any:
     """Read plugin settings via the active PluginContext getter when registered."""
     slots = sys.__dict__.get(_CONFIG_GETTERS_SLOTS_KEY)
-    getter = slots.get(_config_getter_slot_key()) if isinstance(slots, dict) else None
+    getter = slots.get(_CONFIG_GETTER_SLOT_KEY) if isinstance(slots, dict) else None
     if getter is None:
         getter = _PLUGIN_CONFIG_GETTER
     if getter is None:
@@ -102,7 +107,10 @@ def get_plugin_config(key: str, default: Any = None) -> Any:
     try:
         return getter(key, default)
     except TypeError:
-        return getter(key)
+        try:
+            return getter(key)
+        except Exception:
+            return default
     except Exception:
         return default
 
@@ -124,11 +132,15 @@ def _interactive_setup(*args: Any, **kwargs: Any) -> Any:
 
 def _make_hook_handler(hook_name: str) -> Callable[..., Any]:
     def _hook(**kwargs: Any) -> Any:
-        try:
-            from .turn_registry import dispatch_lifecycle_hook
-        except ImportError:
-            return None
-        return dispatch_lifecycle_hook(hook_name, kwargs)
+        global _DISPATCH_LIFECYCLE_HOOK
+        dispatch_fn = _DISPATCH_LIFECYCLE_HOOK
+        if dispatch_fn is None:
+            try:
+                from .turn_registry import dispatch_lifecycle_hook as dispatch_fn
+            except ImportError:
+                return None
+            _DISPATCH_LIFECYCLE_HOOK = dispatch_fn
+        return dispatch_fn(hook_name, kwargs)
 
     _hook.__name__ = f"_feishu_card2_{hook_name}"
     return _hook
@@ -176,7 +188,7 @@ def register(ctx: Any) -> None:
         check_fn=check_requirements,
         validate_config=validate_config,
         required_env=[ENV_APP_ID, ENV_APP_SECRET],
-        install_hint="Install dependency: pip install 'lark-oapi>=1.6.8,<2'",
+        install_hint="Install dependencies: pip install 'lark-oapi>=1.6.8,<2' 'httpx>=0.27,<1'",
         **filtered_kwargs,
     )
 

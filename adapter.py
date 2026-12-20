@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import sys
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -16,7 +17,7 @@ from typing import Any, Callable, Optional
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, ExecApprovalPrompt, SendResult
-from gateway.platforms.event import MessageEvent, MessageType, SessionSource
+from gateway.platforms.event import MessageEvent, MessageType
 try:
     from gateway.platforms.event import ProcessingOutcome
 except ImportError:  # pragma: no cover - backward compatibility with older Hermes versions
@@ -93,7 +94,6 @@ from .turn_registry import get_turn_registry
 
 logger = logging.getLogger(__name__)
 
-_FEISHU_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,128}$")
 _VALID_REPLY_MSG_RE = re.compile(r"^om_[a-zA-Z0-9_]+$")
 _MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+\s*")
 _QUOTED_TEXT_MAX_CHARS = 2000
@@ -122,6 +122,10 @@ def _classify_feishu_send_error(
             tok in lowered for tok in ("timeout", "timed out", "connection", "reset", "temporarily", "502", "503", "504")
         ):
             return "transient", True
+        if isinstance(exc, ValueError) and any(
+            tok in lowered for tok in ("exceed", "too large", "too long", "limit", "max_bytes")
+        ):
+            return "too_long", False
         return "unknown", False
     if code in {99991400, 429} or "rate limit" in lowered or "frequency" in lowered:
         return "rate_limited", True
@@ -140,6 +144,31 @@ def _classify_feishu_send_error(
     if code == -1 or code >= 500 or any(tok in lowered for tok in ("timeout", "server error", "internal error")):
         return "transient", True
     return "unknown", False
+
+
+def _make_send_error_result(
+    *,
+    code: int = 0,
+    msg: str = "",
+    exc: Optional[BaseException] = None,
+    error: Optional[str] = None,
+    error_kind_override: Optional[str] = None,
+    retryable_override: Optional[bool] = None,
+) -> SendResult:
+    """Build a classified failure ``SendResult`` across all outbound methods."""
+    err_kind, retryable = _classify_feishu_send_error(code, msg, exc=exc)
+    if error_kind_override is not None:
+        err_kind = error_kind_override
+    if retryable_override is not None:
+        retryable = retryable_override
+    if error is None:
+        error = str(exc) if exc is not None else f"Feishu error {code}: {msg}"
+    return _make_send_result(
+        success=False,
+        error=error,
+        error_kind=err_kind,
+        retryable=retryable,
+    )
 
 # Processing-status reactions (on by default; opt out via ``processing_reactions: false``). Feishu reactions render
 # as prominent badges, so only the start (Typing) and failure (CrossMark) are marked; the
@@ -278,32 +307,6 @@ def _looks_like_runtime_footer(text: Any) -> bool:
     return all(any(rx.fullmatch(seg) for rx in _RUNTIME_FOOTER_TAIL_RES) for seg in segments[1:])
 
 
-def build_static_card_envelope(markdown_text: str, *, title: Optional[str] = None, template: str = "blue") -> str:
-    """Build a minimal Schema 2.0 static interactive card JSON string."""
-    card: dict[str, Any] = {
-        "schema": "2.0",
-        "config": {
-            "width_mode": "fill",
-            "update_multi": True,
-        },
-        "body": {
-            "elements": [
-                {
-                    "tag": "markdown",
-                    "element_id": "md_body",
-                    "content": markdown_text or " ",
-                }
-            ]
-        },
-    }
-    if title:
-        card["header"] = {
-            "title": {"tag": "plain_text", "content": title[:100]},
-            "template": template,
-        }
-    return json.dumps(card, ensure_ascii=False)
-
-
 def parse_inbound_post_content(
     raw_content: str,
     mention_keys: Optional[dict[str, str]] = None,
@@ -400,6 +403,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         self._bot_name: str = ""
         self._lock_acquired: bool = False
         self._main_loop: Optional[asyncio.AbstractEventLoop] = None
+        # Thread-safe lock guarding cross-thread LRU caches read from the WS callback thread.
+        self._cache_lock = threading.RLock()
         # Bounded cache mapping inbound message_id -> thread_id so send_stream_frame(reply_to=...)
         # preserves Feishu thread anchors even when the core stream consumer omits thread_id.
         self._message_threads: OrderedDict[str, str] = OrderedDict()
@@ -413,6 +418,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         self._max_chat_type_cache = 2048
         # message_id -> reaction_id for the in-progress "Typing" badge (drained on completion).
         self._pending_processing_reactions: OrderedDict[str, str] = OrderedDict()
+        self._inflight_processing_reactions: set[str] = set()
+        self._completed_inflight_reactions: set[str] = set()
         self._stream_manager = CardStreamManager(self, get_turn_registry())
         self._action_router = CardActionRouter(self)
 
@@ -443,32 +450,40 @@ class FeishuCard2Adapter(BasePlatformAdapter):
     def remember_message_thread(self, message_id: Optional[str], thread_id: Optional[str]) -> None:
         if not message_id or not thread_id:
             return
-        self._message_threads[message_id] = thread_id
-        self._message_threads.move_to_end(message_id)
-        while len(self._message_threads) > self._max_thread_cache:
-            self._message_threads.popitem(last=False)
+        mid = message_id.strip()
+        tid = thread_id.strip()
+        if not mid or not tid:
+            return
+        with self._cache_lock:
+            self._message_threads[mid] = tid
+            self._message_threads.move_to_end(mid)
+            while len(self._message_threads) > self._max_thread_cache:
+                self._message_threads.popitem(last=False)
 
     def lookup_thread_for_reply(self, reply_to: Optional[str], explicit_thread_id: Optional[str] = None) -> Optional[str]:
         if explicit_thread_id:
             return explicit_thread_id
         if not reply_to:
             return None
-        return self._message_threads.get(reply_to.strip())
+        with self._cache_lock:
+            return self._message_threads.get(reply_to.strip())
 
     def remember_message_sender(self, message_id: Optional[str], sender_open_id: Optional[str]) -> None:
         mid = str(message_id or "").strip()
         sid = str(sender_open_id or "").strip()
         if not mid or not sid:
             return
-        self._message_senders[mid] = sid
-        self._message_senders.move_to_end(mid)
-        while len(self._message_senders) > self._max_sender_cache:
-            self._message_senders.popitem(last=False)
+        with self._cache_lock:
+            self._message_senders[mid] = sid
+            self._message_senders.move_to_end(mid)
+            while len(self._message_senders) > self._max_sender_cache:
+                self._message_senders.popitem(last=False)
 
     def lookup_sender_for_message(self, message_id: Optional[str]) -> Optional[str]:
         if not message_id:
             return None
-        return self._message_senders.get(message_id.strip())
+        with self._cache_lock:
+            return self._message_senders.get(message_id.strip())
 
     def remember_chat_type(self, chat_id: Optional[str], chat_type: Optional[str]) -> None:
         cid = str(chat_id or "").strip()
@@ -483,23 +498,30 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             normalized = "group"
         else:
             return
-        self._chat_types[cid] = normalized
-        self._chat_types.move_to_end(cid)
-        while len(self._chat_types) > self._max_chat_type_cache:
-            self._chat_types.popitem(last=False)
+        with self._cache_lock:
+            self._chat_types[cid] = normalized
+            self._chat_types.move_to_end(cid)
+            while len(self._chat_types) > self._max_chat_type_cache:
+                self._chat_types.popitem(last=False)
 
     def lookup_chat_type(self, chat_id: Optional[str], default: str = "group") -> str:
         cid = str(chat_id or "").strip()
         if cid.startswith("ou_"):
             return "dm"
-        if cid and cid in self._chat_types:
-            self._chat_types.move_to_end(cid)
-            return self._chat_types[cid]
+        if cid:
+            with self._cache_lock:
+                val = self._chat_types.get(cid)
+                if val is not None:
+                    self._chat_types.move_to_end(cid)
+                    return val
         return default
 
     def has_cached_chat_type(self, chat_id: Optional[str]) -> bool:
         cid = str(chat_id or "").strip()
-        return bool(cid and cid in self._chat_types)
+        if not cid:
+            return False
+        with self._cache_lock:
+            return cid in self._chat_types
 
     async def connect(self, *, is_reconnect: bool = False, **kwargs: Any) -> bool:
         self._creds = resolve_credentials(self.config)
@@ -517,6 +539,18 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if self._transport_override is not None:
                 self.transport = self._transport_override
             else:
+                prev_transport = self.transport
+                if prev_transport is not None:
+                    try:
+                        await asyncio.to_thread(prev_transport.stop_ws)
+                    except Exception as exc:
+                        logger.debug("[feishu_card2] Error stopping previous WS transport: %s", exc)
+                    prev_aclose = getattr(prev_transport, "aclose", None)
+                    if callable(prev_aclose):
+                        try:
+                            await prev_aclose()
+                        except Exception as exc:
+                            logger.debug("[feishu_card2] Error closing previous HTTP transport: %s", exc)
                 self.transport = FeishuTransport(
                     self._creds.app_id,
                     self._creds.app_secret,
@@ -585,12 +619,23 @@ class FeishuCard2Adapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         self._mark_disconnected()
-        if self.transport is not None:
+        close_all = getattr(self._stream_manager, "close_all", None)
+        if callable(close_all):
             try:
-                await asyncio.to_thread(self.transport.stop_ws)
+                await close_all()
+            except Exception as exc:
+                logger.debug("[feishu_card2] Error closing active stream sessions: %s", exc)
+        self._pending_processing_reactions.clear()
+        self._inflight_processing_reactions.clear()
+        self._completed_inflight_reactions.clear()
+        transport = self.transport
+        self.transport = None
+        if transport is not None:
+            try:
+                await asyncio.to_thread(transport.stop_ws)
             except Exception as exc:
                 logger.debug("[feishu_card2] Error stopping WS transport: %s", exc)
-            aclose_fn = getattr(self.transport, "aclose", None)
+            aclose_fn = getattr(transport, "aclose", None)
             if callable(aclose_fn):
                 try:
                     await aclose_fn()
@@ -633,12 +678,29 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         turn_id: Optional[str] = None,
         **kwargs: Any,
     ) -> bool:
+        meta = kwargs.get("metadata") if isinstance(kwargs.get("metadata"), dict) else {}
+        raw_thread_id = kwargs.get("thread_id") or meta.get("thread_id")
+        explicit_thread_id = str(raw_thread_id).strip() if raw_thread_id else None
+        if reply_to and explicit_thread_id:
+            self.remember_message_thread(reply_to, explicit_thread_id)
+        handle_kwargs: dict[str, Any] = {
+            "finalize": finalize,
+            "chat_id": chat_id,
+            "reply_to": reply_to,
+            "turn_id": turn_id,
+        }
+        if explicit_thread_id:
+            try:
+                return await self._stream_manager.handle_stream_frame(
+                    text,
+                    thread_id=explicit_thread_id,
+                    **handle_kwargs,
+                )
+            except TypeError:
+                pass
         return await self._stream_manager.handle_stream_frame(
             text,
-            finalize=finalize,
-            chat_id=chat_id,
-            reply_to=reply_to,
-            turn_id=turn_id,
+            **handle_kwargs,
         )
 
     async def interrupt_session_activity(
@@ -752,6 +814,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if (
             not isinstance(explicit_card, str)
             and not meta.get("_interim_send")
+            and not meta.get("_skip_adopt")
+            and not meta.get("title")
+            and not meta.get("template")
             and (content or "").strip()
         ):
             adopted_id = await self._stream_manager.adopt_final_send(
@@ -801,15 +866,31 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 prepare_markdown=False,
             )
             card_json = json.dumps(card, ensure_ascii=False)
+            if idx == 0:
+                chunk_reply_to = reply_to
+            elif thread_id and not _is_valid_message_id(thread_id):
+                chunk_reply_to = sent_msg_ids[0] if sent_msg_ids else reply_to
+            else:
+                chunk_reply_to = None
             res = await self._send_one_card_or_text(
                 chat_id=chat_id,
                 card_json=card_json,
                 plain_fallback=chunk,
-                reply_to=reply_to if idx == 0 else None,
+                reply_to=chunk_reply_to,
                 reply_in_thread=bool(thread_id),
                 thread_id=thread_id,
             )
             if not res.success:
+                if sent_msg_ids:
+                    return _make_send_result(
+                        success=False,
+                        error=res.error,
+                        message_id=sent_msg_ids[-1],
+                        raw_response=res.raw_response,
+                        error_kind=getattr(res, "error_kind", None),
+                        retryable=False,
+                        continuation_message_ids=tuple(sent_msg_ids[:-1]),
+                    )
                 return res
             if res.message_id:
                 sent_msg_ids.append(res.message_id)
@@ -875,9 +956,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             res = await self.transport.patch_message(message_id, card_json)
         except Exception as exc:
             logger.warning("[feishu_card2] edit_message(%s) failed: %s", message_id, exc)
-            return SendResult(success=False, error=str(exc))
+            return _make_send_error_result(exc=exc)
         if not res.ok:
-            return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
+            return _make_send_error_result(code=res.code, msg=res.msg)
         return SendResult(success=True, message_id=message_id, raw_response=res.data)
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
@@ -951,31 +1032,56 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         return False
 
     async def on_processing_start(self, event: MessageEvent) -> None:
-        message_id = getattr(event, "message_id", None)
-        if not self._reactions_enabled() or not message_id or message_id in self._pending_processing_reactions:
+        message_id = str(getattr(event, "message_id", "") or "").strip()
+        if (
+            not self._reactions_enabled()
+            or not _is_valid_message_id(message_id)
+            or message_id in self._pending_processing_reactions
+            or message_id in self._inflight_processing_reactions
+        ):
             return
         chat_id = getattr(event.source, "chat_id", None)
         if not chat_id:
             return
-        reaction_id = await self._add_reaction(chat_id, message_id, _REACTION_IN_PROGRESS)
-        if reaction_id:
-            cache = self._pending_processing_reactions
-            cache[message_id] = reaction_id
-            cache.move_to_end(message_id)
-            while len(cache) > _PROCESSING_REACTION_CACHE_MAX:
-                cache.popitem(last=False)
+        self._inflight_processing_reactions.add(message_id)
+        self._completed_inflight_reactions.discard(message_id)
+        try:
+            reaction_id = await self._add_reaction(chat_id, message_id, _REACTION_IN_PROGRESS)
+        finally:
+            self._inflight_processing_reactions.discard(message_id)
+        if not reaction_id:
+            self._completed_inflight_reactions.discard(message_id)
+            return
+        if message_id in self._completed_inflight_reactions:
+            self._completed_inflight_reactions.discard(message_id)
+            if not await self._remove_reaction(chat_id, message_id, reaction_id):
+                cache = self._pending_processing_reactions
+                cache[message_id] = reaction_id
+                cache.move_to_end(message_id)
+                while len(cache) > _PROCESSING_REACTION_CACHE_MAX:
+                    cache.popitem(last=False)
+            return
+        cache = self._pending_processing_reactions
+        cache[message_id] = reaction_id
+        cache.move_to_end(message_id)
+        while len(cache) > _PROCESSING_REACTION_CACHE_MAX:
+            cache.popitem(last=False)
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
-        message_id = getattr(event, "message_id", None)
-        if not self._reactions_enabled() or not message_id:
+        message_id = str(getattr(event, "message_id", "") or "").strip()
+        if not _is_valid_message_id(message_id):
             return
         chat_id = getattr(event.source, "chat_id", None)
         if not chat_id:
             return
+        if message_id in self._inflight_processing_reactions:
+            self._completed_inflight_reactions.add(message_id)
         start_reaction_id = self._pending_processing_reactions.get(message_id)
         if start_reaction_id:
             if await self._remove_reaction(chat_id, message_id, start_reaction_id):
                 self._pending_processing_reactions.pop(message_id, None)
+        if not self._reactions_enabled():
+            return
         is_failure = outcome is ProcessingOutcome.FAILURE or str(getattr(outcome, "value", outcome) or "").lower() == "failure"
         if is_failure:
             await self._add_reaction(chat_id, message_id, _REACTION_FAILURE)
@@ -990,6 +1096,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         reply_in_thread: bool,
         thread_id: Optional[str] = None,
     ) -> SendResult:
+        effective_reply_to = reply_to
+        effective_thread_id = thread_id
+        effective_reply_in_thread = reply_in_thread
         try:
             res = await self._dispatch_outbound(
                 chat_id=chat_id,
@@ -1000,35 +1109,53 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 thread_id=thread_id,
             )
             if not res.ok:
-                logger.warning(
-                    "[feishu_card2] Interactive card send failed (code=%s msg=%s), falling back to plain text",
-                    res.code,
-                    res.msg,
-                )
-                text_payload = json.dumps({"text": plain_fallback or ""}, ensure_ascii=False)
-                res = await self._dispatch_outbound(
-                    chat_id=chat_id,
-                    msg_type="text",
-                    content=text_payload,
-                    reply_to=reply_to,
-                    reply_in_thread=reply_in_thread,
-                    thread_id=thread_id,
-                )
+                err_kind, _retryable = _classify_feishu_send_error(res.code, res.msg)
+                if err_kind == "not_found" and (_is_valid_message_id(reply_to) or _is_valid_message_id(thread_id)):
+                    logger.warning(
+                        "[feishu_card2] Reply anchor not found (code=%s msg=%s), falling back to direct send in chat=%s",
+                        res.code,
+                        res.msg,
+                        chat_id,
+                    )
+                    effective_reply_to = None
+                    effective_thread_id = None
+                    effective_reply_in_thread = False
+                    res = await self._dispatch_outbound(
+                        chat_id=chat_id,
+                        msg_type="interactive",
+                        content=card_json,
+                        reply_to=None,
+                        reply_in_thread=False,
+                        thread_id=None,
+                    )
+                    if not res.ok:
+                        err_kind, _retryable = _classify_feishu_send_error(res.code, res.msg)
+                if not res.ok and err_kind in {"bad_format", "too_long", "unknown"}:
+                    logger.warning(
+                        "[feishu_card2] Interactive card send failed (code=%s msg=%s), falling back to plain text",
+                        res.code,
+                        res.msg,
+                    )
+                    text_payload = json.dumps({"text": plain_fallback or ""}, ensure_ascii=False)
+                    res = await self._dispatch_outbound(
+                        chat_id=chat_id,
+                        msg_type="text",
+                        content=text_payload,
+                        reply_to=effective_reply_to,
+                        reply_in_thread=effective_reply_in_thread,
+                        thread_id=effective_thread_id,
+                    )
         except Exception as exc:
             logger.warning("[feishu_card2] Outbound message send error (chat=%s): %s", chat_id, exc)
-            err_kind, retryable = _classify_feishu_send_error(exc=exc)
-            return _make_send_result(success=False, error=str(exc), error_kind=err_kind, retryable=retryable)
+            return _make_send_error_result(exc=exc)
         if not res.ok:
-            err_kind, retryable = _classify_feishu_send_error(res.code, res.msg)
-            return _make_send_result(
-                success=False,
-                error=f"Feishu error {res.code}: {res.msg}",
-                error_kind=err_kind,
-                retryable=retryable,
-            )
+            return _make_send_error_result(code=res.code, msg=res.msg)
+        msg_id = str(res.data.get("message_id") or "")
+        if msg_id and effective_thread_id:
+            self.remember_message_thread(msg_id, effective_thread_id)
         return SendResult(
             success=True,
-            message_id=str(res.data.get("message_id") or ""),
+            message_id=msg_id,
             raw_response=res.data,
         )
 
@@ -1162,9 +1289,14 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return
 
         chat_id = str(getattr(message, "chat_id", "") or "").strip()
-        raw_chat_type = str(getattr(message, "chat_type", "") or "").lower()
-        is_group = raw_chat_type == "group"
-        chat_type = "group" if is_group else "dm"
+        raw_chat_type = str(getattr(message, "chat_type", "") or "").strip().lower()
+        if raw_chat_type in {"p2p", "dm"}:
+            chat_type = "dm"
+        elif any(tok in raw_chat_type for tok in ("topic", "thread", "forum")):
+            chat_type = "forum"
+        else:
+            chat_type = "group"
+        is_group = chat_type != "dm"
 
         parent_id = str(getattr(message, "parent_id", "") or "").strip() or None
         thread_id = _resolve_inbound_thread_id(message, is_group=is_group)
@@ -1211,7 +1343,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 refetched = await fetch_interactive_card_text(self.transport, message_id)
                 if refetched:
                     text = refetched
-        if not text and msg_kind == MessageType.TEXT and not post_img_keys:
+        if not text and msg_kind == MessageType.TEXT and not post_img_keys and not reply_to_message_id:
             return
 
         failed_downloads: list[str] = []
@@ -1313,9 +1445,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             author_id = str(raw_sid or "").strip() or None
         if not author_id and isinstance(sender.get("sender_id"), dict):
             author_id = str(sender["sender_id"].get("open_id") or "").strip() or None
+        own_app_id = str(getattr(self._creds, "app_id", "") or "").strip()
         is_own = bool(
-            sender_type == "app"
-            or (self._bot_open_id and author_id and author_id == self._bot_open_id)
+            (self._bot_open_id and author_id and author_id == self._bot_open_id)
+            or (own_app_id and author_id and author_id == own_app_id)
+            or (sender_type == "app" and not author_id)
         )
 
         if item.get("deleted"):
@@ -1452,7 +1586,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             m_name = str(getattr(m, "name", "") or "").strip()
             if self._bot_open_id and m_open_id == self._bot_open_id:
                 return True
-            if self._bot_name and m_name == self._bot_name:
+            if not self._bot_open_id and self._bot_name and m_name == self._bot_name:
                 return True
         return False
 
@@ -1462,6 +1596,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.transport,
             message_id,
             post_parser=parse_inbound_post_content,
+            lang=self._configured_post_locale(),
         )
         if expansion.transcript:
             return expansion.transcript, list(expansion.media)
@@ -1658,8 +1793,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
         res = await self.send(chat_id, picker_title, metadata=meta)
-        if res.success and res.message_id:
-            state.message_id = res.message_id
+        if res.success:
+            if res.message_id:
+                state.message_id = res.message_id
+        else:
+            self._rollback_router_entry("_pickers", picker_id, state)
         return res
 
     async def send_choice_picker(
@@ -1697,8 +1835,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
         res = await self.send(chat_id, resolved_title, metadata=meta)
-        if res.success and res.message_id:
-            state.message_id = res.message_id
+        if res.success:
+            if res.message_id:
+                state.message_id = res.message_id
+        else:
+            self._rollback_router_entry("_pickers", picker_id, state)
         return res
 
     async def send_slash_confirm(
@@ -1741,8 +1882,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
         res = await self.send(chat_id, message or resolved_title, metadata=meta)
-        if res.success and res.message_id:
-            state.message_id = res.message_id
+        if res.success:
+            if res.message_id:
+                state.message_id = res.message_id
+        else:
+            self._rollback_router_entry("_slash_confirms", confirm_id, state)
         return res
 
     async def send_vault_code_prompt(
@@ -1781,8 +1925,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
         res = await self.send(chat_id, t("vault_code_card_title", lang), metadata=meta)
-        if res.success and res.message_id:
-            state.message_id = res.message_id
+        if res.success:
+            if res.message_id:
+                state.message_id = res.message_id
+        else:
+            self._rollback_router_entry("_vault_codes", prompt_id, state)
         return res
 
     async def send_update_prompt(
@@ -1797,6 +1944,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         del session_key  # tracked by single active prompt_id + chat_id
         lang = self.behavior_settings.language
         prompt_id = f"upd_{uuid.uuid4().hex[:12]}"
+        prev_prompt = self._snapshot_active_update_prompt()
         self._action_router.register_update_prompt(prompt_id, chat_id)
         card = build_update_prompt_card(
             prompt_id=prompt_id,
@@ -1809,7 +1957,39 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
-        return await self.send(chat_id, prompt or t("update_prompt_card_title", lang), metadata=meta)
+        res = await self.send(chat_id, prompt or t("update_prompt_card_title", lang), metadata=meta)
+        if not res.success:
+            self._restore_active_update_prompt(prompt_id, chat_id, prev_prompt)
+        return res
+
+    def _rollback_router_entry(self, store_attr: str, key: str, expected: Any) -> None:
+        lock = getattr(self._action_router, "_lock", None)
+        store = getattr(self._action_router, store_attr, None)
+        if not isinstance(store, dict):
+            return
+        if lock is not None:
+            with lock:
+                if store.get(key) is expected:
+                    store.pop(key, None)
+        elif store.get(key) is expected:
+            store.pop(key, None)
+
+    def _snapshot_active_update_prompt(self) -> Any:
+        lock = getattr(self._action_router, "_lock", None)
+        if lock is not None:
+            with lock:
+                return getattr(self._action_router, "_active_update_prompt", None)
+        return getattr(self._action_router, "_active_update_prompt", None)
+
+    def _restore_active_update_prompt(self, prompt_id: str, chat_id: str, prev_prompt: Any) -> None:
+        expected = (prompt_id, str(chat_id or "").strip())
+        lock = getattr(self._action_router, "_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(self._action_router, "_active_update_prompt", None) == expected:
+                    self._action_router._active_update_prompt = prev_prompt
+        elif getattr(self._action_router, "_active_update_prompt", None) == expected:
+            self._action_router._active_update_prompt = prev_prompt
 
     @staticmethod
     def _build_caption_metadata(meta: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -1817,6 +1997,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         clean: dict[str, Any] = {
             "_skip_subagent_anchor": True,
             "_skip_footer_capture": True,
+            "_skip_adopt": True,
         }
         if isinstance(meta, dict):
             for key in ("thread_id", "chat_type"):
@@ -1851,7 +2032,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return await self._send_uploaded_image(chat_id, image_key, caption=caption, reply_to=reply_to, metadata=metadata)
         except Exception as exc:
             logger.warning("[feishu_card2] send_image failed: %s", exc)
-            return SendResult(success=False, error=str(exc))
+            return _make_send_error_result(exc=exc)
 
     async def send_image_file(
         self,
@@ -1880,7 +2061,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return await self._send_uploaded_image(chat_id, image_key, caption=caption, reply_to=reply_to, metadata=metadata)
         except Exception as exc:
             logger.warning("[feishu_card2] send_image_file failed: %s", exc)
-            return SendResult(success=False, error=str(exc))
+            return _make_send_error_result(exc=exc)
 
     async def _send_uploaded_image(
         self,
@@ -1923,7 +2104,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             thread_id=thread_id,
         )
         if not res.ok:
-            return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
+            return _make_send_error_result(code=res.code, msg=res.msg)
         return SendResult(success=True, message_id=str(res.data.get("message_id") or ""), raw_response=res.data)
 
     async def send_document(
@@ -1968,7 +2149,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 thread_id=thread_id,
             )
             if not res.ok:
-                return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
+                return _make_send_error_result(code=res.code, msg=res.msg)
             if caption and caption.strip():
                 await self.send(
                     chat_id,
@@ -1979,7 +2160,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return SendResult(success=True, message_id=str(res.data.get("message_id") or ""), raw_response=res.data)
         except Exception as exc:
             logger.warning("[feishu_card2] send_document failed: %s", exc)
-            return SendResult(success=False, error=str(exc))
+            return _make_send_error_result(exc=exc)
 
     async def send_voice(
         self,
@@ -2010,7 +2191,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             is_opus = (
                 cleanup_temp
                 or send_path.suffix.lower() == ".opus"
-                or (send_path.suffix.lower() == ".ogg" and is_ogg_opus_file(send_path))
+                or (send_path.suffix.lower() == ".ogg" and await asyncio.to_thread(is_ogg_opus_file, send_path))
             )
             file_type = "opus" if is_opus else "stream"
             upload_name = f"{path.stem}.opus" if file_type == "opus" else send_path.name
@@ -2066,7 +2247,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return SendResult(success=True, message_id=str(res.data.get("message_id") or ""), raw_response=res.data)
         except Exception as exc:
             logger.warning("[feishu_card2] send_voice failed: %s", exc)
-            return SendResult(success=False, error=str(exc))
+            return _make_send_error_result(exc=exc)
         finally:
             if cleanup_temp and send_path != path:
                 try:
@@ -2165,14 +2346,24 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return SendResult(success=True, message_id=str(res.data.get("message_id") or ""), raw_response=res.data)
         except Exception as exc:
             logger.warning("[feishu_card2] send_video failed: %s", exc)
-            return SendResult(success=False, error=str(exc))
+            return _make_send_error_result(exc=exc)
 
     def _on_card_action(self, data: Any) -> Any:
         resp = self._action_router.handle_action_sync(data)
         try:
             event = getattr(data, "event", None)
             action = getattr(event, "action", None)
-            val = getattr(action, "value", None)
+            raw_val = getattr(action, "value", None)
+            if isinstance(raw_val, str):
+                try:
+                    parsed_val = json.loads(raw_val)
+                    val = parsed_val if isinstance(parsed_val, dict) else None
+                except ValueError:
+                    val = None
+            elif isinstance(raw_val, dict):
+                val = raw_val
+            else:
+                val = None
             if (
                 isinstance(val, dict)
                 and val.get("hermes_route") == "approval"
@@ -2180,6 +2371,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             ):
                 ctx = getattr(event, "context", None)
                 chat_id = str(getattr(ctx, "open_chat_id", "") or "").strip()
+                open_message_id = str(getattr(ctx, "open_message_id", "") or "").strip()
+                thread_id = self.lookup_thread_for_reply(open_message_id) if open_message_id else None
                 loop = self._main_loop
                 try:
                     running = asyncio.get_running_loop()
@@ -2188,11 +2381,15 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 if loop is None:
                     loop = running
                 if chat_id and loop is not None and not loop.is_closed():
-                    coro = self._stream_manager.clear_approval_waiting_notice(chat_id)
-                    if running is loop:
-                        loop.create_task(coro)
-                    else:
-                        asyncio.run_coroutine_threadsafe(coro, loop)
-        except Exception:
-            pass
+                    coro = self._stream_manager.clear_approval_waiting_notice(chat_id, thread_id=thread_id)
+                    try:
+                        if running is loop:
+                            loop.create_task(coro)
+                        else:
+                            asyncio.run_coroutine_threadsafe(coro, loop)
+                    except Exception as sched_exc:
+                        coro.close()
+                        logger.debug("[feishu_card2] Failed scheduling approval notice clear: %s", sched_exc)
+        except Exception as exc:
+            logger.debug("[feishu_card2] Post-action approval notice clear failed: %s", exc)
         return resp
