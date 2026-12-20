@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .card_budget import (
+    _open_fence_state_at,
+    measure_card_envelope_bytes,
     prepare_card_markdown,
     sanitize_card_schema2,
     validate_element_id,
 )
+from .config import MAX_CARD_BYTES
 from .i18n import get_approval_choice_label, t
 
 EL_STATUS_PLACEHOLDER = validate_element_id("status_placeholder")
@@ -168,7 +171,8 @@ def build_streaming_card(
     inserted on demand via ``POST .../elements`` only if reasoning or tool events arrive.
     """
     resolved_status = status_text if status_text else t("stream_status_thinking", lang)
-    resolved_summary = (summary_text or t("stream_summary_generating", lang)).strip()[:60]
+    clean_summary = _clean_summary_text(summary_text or "")
+    resolved_summary = (clean_summary or t("stream_summary_generating", lang))[:60]
     elements: list[dict[str, Any]] = [
         build_compact_status_div(resolved_status, element_id=EL_STATUS_PLACEHOLDER),
         {
@@ -228,11 +232,12 @@ def build_thinking_panel_element(
     show_thinking_block = bool(include_thinking and clean_thinking)
     show_tools_block = bool(include_tools and clean_tools)
     if show_thinking_block:
+        prepared_thinking = prepare_card_markdown(clean_thinking, max_tables=0) or " "
         inner_elements.append(
             {
                 "tag": "markdown",
                 "element_id": EL_THINKING_MD,
-                "content": clean_thinking,
+                "content": prepared_thinking,
             }
         )
     if show_thinking_block and show_tools_block:
@@ -243,11 +248,12 @@ def build_thinking_panel_element(
             }
         )
     if show_tools_block:
+        prepared_tools = prepare_card_markdown(clean_tools, max_tables=0) or " "
         inner_elements.append(
             {
                 "tag": "markdown",
                 "element_id": EL_TOOLS_MD,
-                "content": clean_tools,
+                "content": prepared_tools,
             }
         )
     if not inner_elements:
@@ -343,6 +349,61 @@ def _clean_summary_text(summary: str) -> str:
     return " ".join(text.split()).strip()
 
 
+def _sanitize_inline_code(value: str, *, max_len: int = 120) -> str:
+    """Sanitize untrusted text for safe interpolation inside single-backtick inline code."""
+    cleaned = " ".join(str(value or "").replace("`", "'").split())
+    return cleaned[:max_len]
+
+
+_UNTRUSTED_MD_ESCAPE_RE = re.compile(r"([\\`\[\]()*_~#|])")
+
+
+def _escape_untrusted_markdown(text: str, *, max_len: int = 300) -> str:
+    """Escape untrusted text so it cannot inject Markdown links, tags, or fences into a card."""
+    collapsed = " ".join(str(text or "").split())[:max_len]
+    escaped = collapsed.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return _UNTRUSTED_MD_ESCAPE_RE.sub(r"\\\1", escaped)
+
+
+def _close_open_fence(markdown_text: str) -> str:
+    """Append a matching closing fence if truncation sliced through a fenced code block."""
+    state = _open_fence_state_at(markdown_text)
+    if state is None:
+        return markdown_text
+    marker, _lang = state
+    return f"{markdown_text.rstrip()}\n{marker}"
+
+
+def _fit_markdown_element_to_budget(
+    card: dict[str, Any],
+    *,
+    element_idx: int,
+    max_source_len: int,
+    render_for_len: Callable[[int], str],
+    max_bytes: int = MAX_CARD_BYTES,
+) -> dict[str, Any]:
+    """Binary-search ``render_for_len(limit)`` so ``card`` stays within ``max_bytes``."""
+    if measure_card_envelope_bytes(card) <= max_bytes:
+        return card
+    elements = card.get("body", {}).get("elements")
+    if not isinstance(elements, list) or element_idx >= len(elements):
+        return card
+    target = elements[element_idx]
+    low = 0
+    high = max(0, max_source_len)
+    best = 0
+    while low <= high:
+        mid = (low + high) // 2
+        target["content"] = render_for_len(mid)
+        if measure_card_envelope_bytes(card) <= max_bytes:
+            best = mid
+            low = mid + 1
+        else:
+            high = mid - 1
+    target["content"] = render_for_len(best)
+    return card
+
+
 def build_settings_payload(
     *,
     streaming_mode: bool,
@@ -406,7 +467,9 @@ def build_static_card(
         "update_multi": True,
     }
     if summary:
-        cfg["summary"] = {"content": " ".join(summary.split())[:60]}
+        clean_summary = _clean_summary_text(summary)[:60]
+        if clean_summary:
+            cfg["summary"] = {"content": clean_summary}
     card: dict[str, Any] = {
         "schema": "2.0",
         "config": cfg,
@@ -440,12 +503,13 @@ def build_cron_card(
         "warning": "orange",
     }.get(normalized, "blue")
     ts = timestamp or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z").strip()
+    resolved_title = (title or "").strip() or t("cron_default_title", lang)
     return build_static_card(
         body_markdown,
-        title=title or t("cron_default_title", lang),
+        title=resolved_title,
         template=template,
         footer_note=t("cron_delivered_at", lang, ts=ts),
-        summary=body_markdown[:60] if body_markdown else title,
+        summary=_clean_summary_text(body_markdown) if body_markdown else resolved_title,
     )
 
 
@@ -511,15 +575,21 @@ def build_approval_card(
         if parsed:
             btn_specs = parsed
 
-    cmd_block = render_command_block(
-        command,
-        lang=lang,
-        empty_placeholder=t("approval_command_unknown", lang),
-    )
-    md_lines = [f"{t('approval_command_label', lang)}\n{cmd_block}"]
-    if description:
-        safe_desc = prepare_card_markdown(str(description).replace("```", "'''").strip())
-        md_lines.append(f"{t('approval_description_label', lang)} {safe_desc}")
+    trunc_notice = t("card_content_truncated_notice", lang)
+    raw_command = command or ""
+    raw_desc = str(description).replace("```", "'''").strip() if description else ""
+
+    def _render_approval_md(cmd_text: str, desc_text: str) -> str:
+        cmd_block = render_command_block(
+            cmd_text,
+            lang=lang,
+            empty_placeholder=t("approval_command_unknown", lang),
+        )
+        lines = [f"{t('approval_command_label', lang)}\n{cmd_block}"]
+        if desc_text:
+            safe_desc = prepare_card_markdown(desc_text)
+            lines.append(f"{t('approval_description_label', lang)} {safe_desc}")
+        return "\n\n".join(lines)
 
     columns: list[dict[str, Any]] = []
     for idx, (choice, label, btn_type) in enumerate(btn_specs):
@@ -540,7 +610,7 @@ def build_approval_card(
                             "request_id": request_id,
                             "session_key": session_key,
                             "choice": choice,
-                            "command": (command or "")[:120],
+                            "command": raw_command[:120],
                         },
                     }
                 ],
@@ -559,7 +629,7 @@ def build_approval_card(
                 {
                     "tag": "markdown",
                     "element_id": validate_element_id("apr_body"),
-                    "content": "\n\n".join(md_lines),
+                    "content": _render_approval_md(raw_command, raw_desc),
                 },
                 {
                     "tag": "column_set",
@@ -571,7 +641,21 @@ def build_approval_card(
             ]
         },
     }
-    return sanitize_card_schema2(card)
+    card = sanitize_card_schema2(card)
+    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
+        capped_desc = f"{raw_desc[:1000]}\n{trunc_notice}" if len(raw_desc) > 1000 else raw_desc
+        card["body"]["elements"][0]["content"] = _render_approval_md(raw_command, capped_desc)
+        if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
+            _fit_markdown_element_to_budget(
+                card,
+                element_idx=0,
+                max_source_len=len(raw_command),
+                render_for_len=lambda n: _render_approval_md(
+                    f"{raw_command[:n].rstrip()}\n{trunc_notice}" if n < len(raw_command) else raw_command,
+                    capped_desc,
+                ),
+            )
+    return card
 
 
 def build_approval_resolved_card(
@@ -587,24 +671,40 @@ def build_approval_resolved_card(
     ts = timestamp or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z").strip()
     icon = "✅" if approved else "🚫"
     template = "green" if approved else "red"
-    cmd_block = render_command_block(
-        command,
-        lang=lang,
-        empty_placeholder=t("approval_command_placeholder", lang),
-    )
-    content = (
-        f"{t('approval_decision_label', lang)} {icon} {decision_label}\n"
-        f"{t('approval_approver_label', lang)} `{actor_id or 'unknown'}`\n"
-        f"{t('approval_time_label', lang)} {ts}\n\n"
-        f"{cmd_block}"
-    )
-    return build_static_card(
-        content,
+    actor_display = _sanitize_inline_code(actor_id) if actor_id else t("actor_default_user", lang)
+    raw_command = command or ""
+    trunc_notice = t("card_content_truncated_notice", lang)
+
+    def _render_resolved_md(cmd_text: str) -> str:
+        cmd_block = render_command_block(
+            cmd_text,
+            lang=lang,
+            empty_placeholder=t("approval_command_placeholder", lang),
+        )
+        return (
+            f"{t('approval_decision_label', lang)} {icon} {decision_label}\n"
+            f"{t('approval_approver_label', lang)} `{actor_display}`\n"
+            f"{t('approval_time_label', lang)} {ts}\n\n"
+            f"{cmd_block}"
+        )
+
+    card = build_static_card(
+        _render_resolved_md(raw_command),
         title=t("approval_resolved_title", lang, icon=icon, decision=decision_label),
         template=template,
-        summary=f"{decision_label}: {command[:40]}",
+        summary=f"{decision_label}: {raw_command[:40]}",
         prepare_markdown=False,
     )
+    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
+        _fit_markdown_element_to_budget(
+            card,
+            element_idx=0,
+            max_source_len=len(raw_command),
+            render_for_len=lambda n: _render_resolved_md(
+                f"{raw_command[:n].rstrip()}\n{trunc_notice}" if n < len(raw_command) else raw_command
+            ),
+        )
+    return card
 
 
 def build_clarify_card(
@@ -627,19 +727,41 @@ def build_clarify_card(
         if label:
             normalized_choices.append((label, val))
 
+    raw_question = question or t("clarify_default_question", lang)
+    trunc_notice = t("card_content_truncated_notice", lang)
     elements: list[dict[str, Any]] = [
         {
             "tag": "markdown",
             "element_id": validate_element_id("clr_question"),
-            "content": prepare_card_markdown(question or t("clarify_default_question", lang)),
+            "content": prepare_card_markdown(raw_question),
         }
     ]
 
     if multi_select and normalized_choices:
-        options = [
-            {"text": {"tag": "plain_text", "content": label[:60]}, "value": val[:120]}
-            for label, val in normalized_choices[:20]
-        ]
+        options: list[dict[str, Any]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        seen_opt_vals: set[str] = set()
+        for idx, (label, val) in enumerate(normalized_choices[:20]):
+            pair = (label, val)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            opt_val = val[:120]
+            if opt_val in seen_opt_vals:
+                suffix = f"#{idx}"
+                opt_val = f"{val[: 120 - len(suffix)]}{suffix}"
+                counter = 1
+                while opt_val in seen_opt_vals:
+                    suffix = f"#{idx}_{counter}"
+                    opt_val = f"{val[: 120 - len(suffix)]}{suffix}"
+                    counter += 1
+            seen_opt_vals.add(opt_val)
+            options.append(
+                {
+                    "text": {"tag": "plain_text", "content": label[:60]},
+                    "value": opt_val,
+                }
+            )
         # Card 2.0 requirement: `form` MUST live at body top-level (never inside collapsible_panel).
         elements.append(
             {
@@ -668,7 +790,6 @@ def build_clarify_card(
                         "name": "clarify_submit",
                         "width": "fill",
                         "form_action_type": "submit",
-                        "action_type": "form_submit",
                         "text": {"tag": "plain_text", "content": t("clarify_submit_button", lang)},
                         "type": "primary",
                         "value": {
@@ -695,8 +816,8 @@ def build_clarify_card(
                         "clarify_id": clarify_id,
                         "mode": "single",
                         "choice_index": idx,
-                        "choice_label": label,
-                        "choice_value": val,
+                        "choice_label": label[:120],
+                        "choice_value": val[:240],
                     },
                 }
             )
@@ -725,7 +846,20 @@ def build_clarify_card(
         },
         "body": {"elements": elements},
     }
-    return sanitize_card_schema2(card)
+    card = sanitize_card_schema2(card)
+    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
+        _fit_markdown_element_to_budget(
+            card,
+            element_idx=0,
+            max_source_len=len(raw_question),
+            render_for_len=lambda n: prepare_card_markdown(
+                f"{_close_open_fence(raw_question[:n].rstrip())}\n\n{trunc_notice}"
+                if n < len(raw_question)
+                else raw_question
+            )
+            or " ",
+        )
+    return card
 
 
 def build_clarify_resolved_card(
@@ -735,18 +869,41 @@ def build_clarify_resolved_card(
     *,
     lang: Optional[str] = None,
 ) -> dict[str, Any]:
-    content = (
-        f"{t('clarify_question_label', lang)} {question}\n\n"
-        f"{t('clarify_answer_label', lang)} {answer_text}\n"
-        f"{t('actor_label', lang)} `{actor_id or 'unknown'}`"
-    )
-    return build_static_card(
-        content,
+    actor_display = _sanitize_inline_code(actor_id) if actor_id else t("actor_default_user", lang)
+    trunc_notice = t("card_content_truncated_notice", lang)
+    raw_q = str(question or "")
+    raw_a = str(answer_text or "")
+
+    def _render_clarify_resolved(q_txt: str, a_txt: str) -> str:
+        safe_q = prepare_card_markdown(q_txt, max_tables=2)
+        safe_a = prepare_card_markdown(a_txt, max_tables=2)
+        return (
+            f"{t('clarify_question_label', lang)} {safe_q}\n\n"
+            f"{t('clarify_answer_label', lang)} {safe_a}\n"
+            f"{t('actor_label', lang)} `{actor_display}`"
+        )
+
+    card = build_static_card(
+        _render_clarify_resolved(raw_q, raw_a),
         title=t("clarify_resolved_title", lang),
         template="green",
-        summary=t("clarify_resolved_summary", lang, answer=answer_text[:40]),
+        summary=t("clarify_resolved_summary", lang, answer=raw_a[:40]),
         prepare_markdown=False,
     )
+    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
+        capped_q = f"{_close_open_fence(raw_q[:1500].rstrip())}\n{trunc_notice}" if len(raw_q) > 1500 else raw_q
+        card["body"]["elements"][0]["content"] = _render_clarify_resolved(capped_q, raw_a)
+        if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
+            _fit_markdown_element_to_budget(
+                card,
+                element_idx=0,
+                max_source_len=len(raw_a),
+                render_for_len=lambda n: _render_clarify_resolved(
+                    capped_q,
+                    f"{_close_open_fence(raw_a[:n].rstrip())}\n{trunc_notice}" if n < len(raw_a) else raw_a,
+                ),
+            )
+    return card
 
 
 def build_clarify_retired_card(notice: str, *, lang: Optional[str] = None) -> dict[str, Any]:
@@ -789,6 +946,82 @@ def _build_two_col_button_grid(
     return rows
 
 
+def _build_pagination_nav(
+    *,
+    prefix: str,
+    picker_id: str,
+    clamped_page: int,
+    total_pages: int,
+    provider: Optional[str] = None,
+    lang: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Build responsive Prev/Next pagination ``column_set`` for picker cards."""
+    if total_pages <= 1:
+        return None
+    nav_cols: list[dict[str, Any]] = []
+    if clamped_page > 0:
+        prev_val: dict[str, Any] = {
+            "hermes_route": "picker",
+            "picker_id": picker_id,
+            "action_kind": "page",
+            "page": clamped_page - 1,
+        }
+        if provider is not None:
+            prev_val["provider"] = provider
+        nav_cols.append(
+            {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [
+                    {
+                        "tag": "button",
+                        "element_id": validate_element_id(f"{prefix}_prev"),
+                        "width": "fill",
+                        "text": {"tag": "plain_text", "content": t("picker_prev_page", lang)},
+                        "type": "default",
+                        "value": prev_val,
+                    }
+                ],
+            }
+        )
+    if clamped_page + 1 < total_pages:
+        next_val: dict[str, Any] = {
+            "hermes_route": "picker",
+            "picker_id": picker_id,
+            "action_kind": "page",
+            "page": clamped_page + 1,
+        }
+        if provider is not None:
+            next_val["provider"] = provider
+        nav_cols.append(
+            {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [
+                    {
+                        "tag": "button",
+                        "element_id": validate_element_id(f"{prefix}_next"),
+                        "width": "fill",
+                        "text": {"tag": "plain_text", "content": t("picker_next_page", lang)},
+                        "type": "default",
+                        "value": next_val,
+                    }
+                ],
+            }
+        )
+    if not nav_cols:
+        return None
+    return {
+        "tag": "column_set",
+        "element_id": validate_element_id(f"{prefix}_nav"),
+        "flex_mode": "bisect",
+        "horizontal_spacing": "8px",
+        "columns": nav_cols,
+    }
+
+
 def _provider_attr(provider: Any, name: str, default: Any = "") -> Any:
     if isinstance(provider, dict):
         return provider.get(name, default)
@@ -807,11 +1040,11 @@ def build_model_picker_card(
     lang: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build paginated Card 2.0 model picker card."""
-    active_provider = selected_provider or current_provider
+    active_provider = str(selected_provider or current_provider or "").strip()
     provider_objs = list(providers or ())
     selected_obj = None
     for p in provider_objs:
-        slug = str(_provider_attr(p, "slug", "") or _provider_attr(p, "id", "") or _provider_attr(p, "name", ""))
+        slug = str(_provider_attr(p, "slug", "") or _provider_attr(p, "id", "") or _provider_attr(p, "name", "")).strip()
         if slug == active_provider:
             selected_obj = p
             break
@@ -821,12 +1054,13 @@ def build_model_picker_card(
             _provider_attr(selected_obj, "slug", "")
             or _provider_attr(selected_obj, "id", "")
             or _provider_attr(selected_obj, "name", "")
-        )
+        ).strip()
 
+    safe_page_size = max(1, int(page_size or 8))
     models_raw = list(_provider_attr(selected_obj, "models", []) or ()) if selected_obj else []
-    total_pages = max(1, (len(models_raw) + page_size - 1) // page_size)
+    total_pages = max(1, (len(models_raw) + safe_page_size - 1) // safe_page_size)
     clamped_page = max(0, min(int(page), total_pages - 1))
-    page_models = models_raw[clamped_page * page_size : (clamped_page + 1) * page_size]
+    page_models = models_raw[clamped_page * safe_page_size : (clamped_page + 1) * safe_page_size]
 
     elements: list[dict[str, Any]] = [
         {
@@ -856,7 +1090,7 @@ def build_model_picker_card(
             label = str(_provider_attr(p, "label", "") or _provider_attr(p, "name", "") or slug).strip()
             options.append(
                 {
-                    "text": {"tag": "plain_text", "content": label[:60]},
+                    "text": {"tag": "plain_text", "content": label[:60] or opt_val[:60]},
                     "value": opt_val,
                 }
             )
@@ -885,8 +1119,8 @@ def build_model_picker_card(
 
     model_buttons: list[dict[str, Any]] = []
     for idx, m in enumerate(page_models):
-        m_id = str(_provider_attr(m, "id", "") or _provider_attr(m, "model", "") or m)
-        m_label = str(_provider_attr(m, "label", "") or m_id)
+        m_id = str(_provider_attr(m, "id", "") or _provider_attr(m, "model", "") or m).strip()
+        m_label = str(_provider_attr(m, "label", "") or m_id).strip() or f"#{idx + 1}"
         is_current = m_id == current_model and active_provider == current_provider
         model_buttons.append(
             {
@@ -908,66 +1142,16 @@ def build_model_picker_card(
         )
     elements.extend(_build_two_col_button_grid(model_buttons, row_prefix="mp_row"))
 
-    if total_pages > 1:
-        nav_cols: list[dict[str, Any]] = []
-        if clamped_page > 0:
-            nav_cols.append(
-                {
-                    "tag": "column",
-                    "width": "weighted",
-                    "weight": 1,
-                    "elements": [
-                        {
-                            "tag": "button",
-                            "element_id": validate_element_id("mp_prev"),
-                            "width": "fill",
-                            "text": {"tag": "plain_text", "content": t("picker_prev_page", lang)},
-                            "type": "default",
-                            "value": {
-                                "hermes_route": "picker",
-                                "picker_id": picker_id,
-                                "action_kind": "page",
-                                "provider": active_provider,
-                                "page": clamped_page - 1,
-                            },
-                        }
-                    ],
-                }
-            )
-        if clamped_page + 1 < total_pages:
-            nav_cols.append(
-                {
-                    "tag": "column",
-                    "width": "weighted",
-                    "weight": 1,
-                    "elements": [
-                        {
-                            "tag": "button",
-                            "element_id": validate_element_id("mp_next"),
-                            "width": "fill",
-                            "text": {"tag": "plain_text", "content": t("picker_next_page", lang)},
-                            "type": "default",
-                            "value": {
-                                "hermes_route": "picker",
-                                "picker_id": picker_id,
-                                "action_kind": "page",
-                                "provider": active_provider,
-                                "page": clamped_page + 1,
-                            },
-                        }
-                    ],
-                }
-            )
-        if nav_cols:
-            elements.append(
-                {
-                    "tag": "column_set",
-                    "element_id": validate_element_id("mp_nav"),
-                    "flex_mode": "bisect",
-                    "horizontal_spacing": "8px",
-                    "columns": nav_cols,
-                }
-            )
+    nav = _build_pagination_nav(
+        prefix="mp",
+        picker_id=picker_id,
+        clamped_page=clamped_page,
+        total_pages=total_pages,
+        provider=active_provider,
+        lang=lang,
+    )
+    if nav is not None:
+        elements.append(nav)
 
     card: dict[str, Any] = {
         "schema": "2.0",
@@ -990,24 +1174,26 @@ def build_choice_picker_card(
     page_size: int = 8,
     lang: Optional[str] = None,
 ) -> dict[str, Any]:
+    resolved_title = (title or "").strip() or t("picker_default_title", lang)
+    safe_page_size = max(1, int(page_size or 8))
     items = list(choices or ())
-    total_pages = max(1, (len(items) + page_size - 1) // page_size)
+    total_pages = max(1, (len(items) + safe_page_size - 1) // safe_page_size)
     clamped_page = max(0, min(int(page), total_pages - 1))
-    page_items = items[clamped_page * page_size : (clamped_page + 1) * page_size]
+    page_items = items[clamped_page * safe_page_size : (clamped_page + 1) * safe_page_size]
 
     elements: list[dict[str, Any]] = [
         {
             "tag": "markdown",
             "element_id": validate_element_id("cp_info"),
-            "content": t("picker_page_info", lang, title=title, page=clamped_page + 1, total_pages=total_pages)
+            "content": t("picker_page_info", lang, title=resolved_title, page=clamped_page + 1, total_pages=total_pages)
             if total_pages > 1
-            else title,
+            else resolved_title,
         }
     ]
     choice_buttons: list[dict[str, Any]] = []
     for idx, item in enumerate(page_items):
         val = str(item.get("value") or "")
-        label = str(item.get("label") or val)
+        label = str(item.get("label") or val).strip() or f"#{idx + 1}"
         is_current = bool(item.get("is_current"))
         choice_buttons.append(
             {
@@ -1027,70 +1213,21 @@ def build_choice_picker_card(
         )
     elements.extend(_build_two_col_button_grid(choice_buttons, row_prefix="cp_row"))
 
-    if total_pages > 1:
-        nav_cols: list[dict[str, Any]] = []
-        if clamped_page > 0:
-            nav_cols.append(
-                {
-                    "tag": "column",
-                    "width": "weighted",
-                    "weight": 1,
-                    "elements": [
-                        {
-                            "tag": "button",
-                            "element_id": validate_element_id("cp_prev"),
-                            "width": "fill",
-                            "text": {"tag": "plain_text", "content": t("picker_prev_page", lang)},
-                            "type": "default",
-                            "value": {
-                                "hermes_route": "picker",
-                                "picker_id": picker_id,
-                                "action_kind": "page",
-                                "page": clamped_page - 1,
-                            },
-                        }
-                    ],
-                }
-            )
-        if clamped_page + 1 < total_pages:
-            nav_cols.append(
-                {
-                    "tag": "column",
-                    "width": "weighted",
-                    "weight": 1,
-                    "elements": [
-                        {
-                            "tag": "button",
-                            "element_id": validate_element_id("cp_next"),
-                            "width": "fill",
-                            "text": {"tag": "plain_text", "content": t("picker_next_page", lang)},
-                            "type": "default",
-                            "value": {
-                                "hermes_route": "picker",
-                                "picker_id": picker_id,
-                                "action_kind": "page",
-                                "page": clamped_page + 1,
-                            },
-                        }
-                    ],
-                }
-            )
-        if nav_cols:
-            elements.append(
-                {
-                    "tag": "column_set",
-                    "element_id": validate_element_id("cp_nav"),
-                    "flex_mode": "bisect",
-                    "horizontal_spacing": "8px",
-                    "columns": nav_cols,
-                }
-            )
+    nav = _build_pagination_nav(
+        prefix="cp",
+        picker_id=picker_id,
+        clamped_page=clamped_page,
+        total_pages=total_pages,
+        lang=lang,
+    )
+    if nav is not None:
+        elements.append(nav)
 
     card: dict[str, Any] = {
         "schema": "2.0",
         "config": {"width_mode": "fill", "update_multi": True},
         "header": {
-            "title": {"tag": "plain_text", "content": title[:60] or t("picker_default_title", lang)},
+            "title": {"tag": "plain_text", "content": resolved_title[:60]},
             "template": "indigo",
         },
         "body": {"elements": elements},
@@ -1105,11 +1242,13 @@ def build_picker_resolved_card(
     *,
     lang: Optional[str] = None,
 ) -> dict[str, Any]:
+    actor_display = _sanitize_inline_code(actor_id) if actor_id else t("actor_default_user", lang)
+    safe_label = prepare_card_markdown(str(chosen_label or ""), max_tables=2)
     return build_static_card(
-        f"{t('picker_option_label', lang)} {chosen_label}\n{t('actor_label', lang)} `{actor_id or 'unknown'}`",
-        title=f"✅ {title or t('picker_resolved_default_title', lang)}",
+        f"{t('picker_option_label', lang)} {safe_label}\n{t('actor_label', lang)} `{actor_display}`",
+        title=f"✅ {(title or '').strip() or t('picker_resolved_default_title', lang)}",
         template="green",
-        summary=t("picker_selected_summary", lang, label=chosen_label[:40]),
+        summary=t("picker_selected_summary", lang, label=str(chosen_label or "")[:40]),
         prepare_markdown=False,
     )
 
@@ -1158,6 +1297,8 @@ def build_slash_confirm_card(
                 ],
             }
         )
+    raw_message = message or resolved_title
+    trunc_notice = t("card_content_truncated_notice", lang)
     card: dict[str, Any] = {
         "schema": "2.0",
         "config": {"width_mode": "fill", "update_multi": True},
@@ -1170,7 +1311,7 @@ def build_slash_confirm_card(
                 {
                     "tag": "markdown",
                     "element_id": validate_element_id("sc_body"),
-                    "content": prepare_card_markdown(message or resolved_title),
+                    "content": prepare_card_markdown(raw_message),
                 },
                 {
                     "tag": "column_set",
@@ -1182,7 +1323,20 @@ def build_slash_confirm_card(
             ]
         },
     }
-    return sanitize_card_schema2(card)
+    card = sanitize_card_schema2(card)
+    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
+        _fit_markdown_element_to_budget(
+            card,
+            element_idx=0,
+            max_source_len=len(raw_message),
+            render_for_len=lambda n: prepare_card_markdown(
+                f"{_close_open_fence(raw_message[:n].rstrip())}\n\n{trunc_notice}"
+                if n < len(raw_message)
+                else raw_message
+            )
+            or " ",
+        )
+    return card
 
 
 def build_slash_confirm_resolved_card(
@@ -1197,25 +1351,44 @@ def build_slash_confirm_resolved_card(
     """Build buttonless terminal Card 2.0 for a settled slash confirmation."""
     icon = "🚫" if cancelled else "✅"
     template = "grey" if cancelled else "green"
-    lines = [
-        f"{t('approval_decision_label', lang)} {icon} {decision_label}",
-        f"{t('actor_label', lang)} `{actor_id or 'unknown'}`",
-    ]
-    if result_text and result_text.strip():
-        lines.append("")
-        lines.append(prepare_card_markdown(result_text.strip()))
+    actor_display = _sanitize_inline_code(actor_id) if actor_id else t("actor_default_user", lang)
+    trunc_notice = t("card_content_truncated_notice", lang)
+    clean_result = result_text.strip() if result_text else ""
+
+    def _render_sc_resolved(res_txt: str) -> str:
+        lines = [
+            f"{t('approval_decision_label', lang)} {icon} {decision_label}",
+            f"{t('actor_label', lang)} `{actor_display}`",
+        ]
+        if res_txt:
+            lines.append("")
+            lines.append(prepare_card_markdown(res_txt))
+        return "\n".join(lines)
+
     resolved_title = t("slash_confirm_resolved_title", lang, icon=icon, decision=decision_label)
     if title:
         summary = f"{title[:30]}: {decision_label}"
     else:
         summary = decision_label
-    return build_static_card(
-        "\n".join(lines),
+    card = build_static_card(
+        _render_sc_resolved(clean_result),
         title=resolved_title,
         template=template,
         summary=summary[:60],
         prepare_markdown=False,
     )
+    if clean_result and measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
+        _fit_markdown_element_to_budget(
+            card,
+            element_idx=0,
+            max_source_len=len(clean_result),
+            render_for_len=lambda n: _render_sc_resolved(
+                f"{_close_open_fence(clean_result[:n].rstrip())}\n\n{trunc_notice}"
+                if n < len(clean_result)
+                else clean_result
+            ),
+        )
+    return card
 
 
 def build_vault_code_card(
@@ -1226,9 +1399,11 @@ def build_vault_code_card(
     lang: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a top-level Card 2.0 form prompt for one-time 2FA/OTP entry."""
-    body_lines = [t("vault_code_site_label", lang, site=(site or "unknown")[:120])]
+    safe_site = _sanitize_inline_code(site, max_len=120) or t("vault_code_site_unknown", lang)
+    body_lines = [t("vault_code_site_label", lang, site=safe_site)]
     if hint and hint.strip():
-        body_lines.append(t("vault_code_hint_label", lang, hint=hint.strip()[:300]))
+        safe_hint = _escape_untrusted_markdown(hint.strip(), max_len=300)
+        body_lines.append(t("vault_code_hint_label", lang, hint=safe_hint))
     body_lines.append(f"<font color='grey'>{t('vault_code_security_note', lang)}</font>")
 
     card: dict[str, Any] = {
@@ -1269,7 +1444,6 @@ def build_vault_code_card(
                             "name": "vault_code_submit",
                             "width": "fill",
                             "form_action_type": "submit",
-                            "action_type": "form_submit",
                             "text": {"tag": "plain_text", "content": t("vault_code_submit_button", lang)},
                             "type": "primary",
                             "value": {
@@ -1293,8 +1467,9 @@ def build_vault_code_resolved_card(
 ) -> dict[str, Any]:
     """Build buttonless terminal Card 2.0 for a completed/expired vault code prompt (never echoes code)."""
     if accepted:
+        safe_site = _sanitize_inline_code(site, max_len=120) or t("vault_code_site_unknown", lang)
         return build_static_card(
-            t("vault_code_submitted_body", lang, site=(site or "unknown")[:120]),
+            t("vault_code_submitted_body", lang, site=safe_site),
             title=t("vault_code_submitted_title", lang),
             template="green",
             summary=t("vault_code_submitted_title", lang)[:60],
@@ -1311,8 +1486,11 @@ def build_update_prompt_card(
     lang: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a Yes/No Card 2.0 prompt for ``hermes update --gateway``."""
-    hint = t("update_prompt_default_hint", lang, default=default.strip()) if (default and default.strip()) else ""
-    body_md = f"{prepare_card_markdown(prompt_text or '')}{hint}".strip() or " "
+    safe_default = _sanitize_inline_code(default, max_len=60) if (default and default.strip()) else ""
+    hint = t("update_prompt_default_hint", lang, default=safe_default) if safe_default else ""
+    raw_prompt = prompt_text or ""
+    trunc_notice = t("card_content_truncated_notice", lang)
+    body_md = f"{prepare_card_markdown(raw_prompt)}{hint}".strip() or " "
     columns = [
         {
             "tag": "column",
@@ -1377,7 +1555,23 @@ def build_update_prompt_card(
             ]
         },
     }
-    return sanitize_card_schema2(card)
+    card = sanitize_card_schema2(card)
+    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
+        def _render_update_md(n: int) -> str:
+            seg = (
+                f"{_close_open_fence(raw_prompt[:n].rstrip())}\n\n{trunc_notice}"
+                if n < len(raw_prompt)
+                else raw_prompt
+            )
+            return f"{prepare_card_markdown(seg)}{hint}".strip() or " "
+
+        _fit_markdown_element_to_budget(
+            card,
+            element_idx=0,
+            max_source_len=len(raw_prompt),
+            render_for_len=_render_update_md,
+        )
+    return card
 
 
 def build_update_prompt_resolved_card(
@@ -1388,8 +1582,9 @@ def build_update_prompt_resolved_card(
 ) -> dict[str, Any]:
     """Build buttonless terminal Card 2.0 for an answered gateway update prompt."""
     label = t("update_prompt_yes", lang) if answer == "y" else t("update_prompt_no", lang)
+    actor_display = _sanitize_inline_code(actor_id) if actor_id else t("actor_default_user", lang)
     return build_static_card(
-        t("update_prompt_answered_body", lang, answer=label, actor=actor_id or "unknown"),
+        t("update_prompt_answered_body", lang, answer=label, actor=actor_display),
         title=t("update_prompt_answered_title", lang, answer=label),
         template="green" if answer == "y" else "grey",
         summary=t("update_prompt_answered_title", lang, answer=label)[:60],

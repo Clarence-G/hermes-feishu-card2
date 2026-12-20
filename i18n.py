@@ -184,11 +184,15 @@ MESSAGES: dict[str, dict[str, str]] = {
     },
     "approval_command_unknown": {
         "en": "(unknown)",
-        "zh": "(unknown)",
+        "zh": "(未知命令)",
     },
     "approval_command_placeholder": {
         "en": "(command)",
-        "zh": "(command)",
+        "zh": "(命令)",
+    },
+    "approval_invalid_choice_toast": {
+        "en": "Invalid approval action.",
+        "zh": "无效的审批操作。",
     },
     "approval_multiline_notice": {
         "en": "⚠️ Multi-line command ({count} lines)",
@@ -295,6 +299,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Please select at least one option or enter custom text.",
         "zh": "请至少选择一项或输入自定义内容",
     },
+    "clarify_empty_choice_toast": {
+        "en": "Invalid choice payload.",
+        "zh": "选项内容无效。",
+    },
     "clarify_cancelled_notice": {
         "en": "This prompt has already been handled or cancelled.",
         "zh": "该提问已被处理或取消",
@@ -364,6 +372,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Selected: {label}",
         "zh": "已选择：{label}",
     },
+    "picker_invalid_selection_toast": {
+        "en": "Invalid selection. Please pick an option from the card.",
+        "zh": "无效选项，请从卡片中选择有效项。",
+    },
+    "picker_callback_failed_notice": {
+        "en": "Failed to apply selection. Please try again.",
+        "zh": "应用选择失败，请稍后重试。",
+    },
     # Custom card actions & general labels/toasts
     "actor_label": {
         "en": "**Operator:**",
@@ -417,6 +433,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "You are not authorized to perform this action.",
         "zh": "您无权执行此操作。",
     },
+    "card_action_unavailable_toast": {
+        "en": "Gateway is not ready to process this action.",
+        "zh": "网关尚未就绪，暂无法处理此操作。",
+    },
+    "card_content_truncated_notice": {
+        "en": "... (truncated due to Feishu card size limit)",
+        "zh": "…（因飞书卡片体积限制已截断）",
+    },
     # Slash-command confirmation cards
     "slash_confirm_default_title": {
         "en": "⚠️ Confirm Command",
@@ -454,6 +478,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Slash confirmation handler is unavailable in this Hermes version.",
         "zh": "当前 Hermes 版本不支持交互式斜杠命令确认，请在聊天中直接回复。",
     },
+    "slash_confirm_failed_notice": {
+        "en": "Failed to execute confirmation. Please try again.",
+        "zh": "执行确认失败，请稍后重试。",
+    },
     # Browser vault 2FA/OTP code prompt cards
     "vault_code_card_title": {
         "en": "🔐 Verification Code Required",
@@ -462,6 +490,10 @@ MESSAGES: dict[str, dict[str, str]] = {
     "vault_code_site_label": {
         "en": "**Site:** `{site}`",
         "zh": "**站点：** `{site}`",
+    },
+    "vault_code_site_unknown": {
+        "en": "unknown",
+        "zh": "未知站点",
     },
     "vault_code_hint_label": {
         "en": "**Prompt:** {hint}",
@@ -638,10 +670,6 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Pairing approval only (recommended)",
         "zh": "仅配对审批（推荐）",
     },
-    "setup_dm_deny": {
-        "en": "Deny non-allowlisted users",
-        "zh": "拒绝非白名单用户",
-    },
     "setup_dm_allow_all": {
         "en": "Allow all DM users (development only)",
         "zh": "允许所有私聊用户（仅开发环境推荐）",
@@ -680,13 +708,21 @@ def t(key: str, lang: Optional[str] = None, **kwargs: Any) -> str:
         return key
     template = entry.get(resolved) or entry.get(DEFAULT_LANGUAGE) or key
     if kwargs:
-        return template.format(**kwargs)
+        try:
+            return template.format(**kwargs)
+        except (KeyError, ValueError, IndexError):
+            fallback = entry.get(DEFAULT_LANGUAGE) or template
+            try:
+                return fallback.format(**kwargs)
+            except (KeyError, ValueError, IndexError):
+                return template
     return template
 
 
 def get_approval_choice_label(choice: str, lang: Optional[str] = None) -> str:
     """Return localized label for an approval action choice."""
-    msg_key = _APPROVAL_CHOICE_KEYS.get(choice)
+    normalized = str(choice or "").strip().lower()
+    msg_key = _APPROVAL_CHOICE_KEYS.get(normalized)
     if msg_key is None:
-        return choice
+        return str(choice or "")
     return t(msg_key, lang)
