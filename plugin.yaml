@@ -35,7 +35,7 @@ requires_env:
 
 optional_env:
   - name: FEISHU_CARD2_DOMAIN
-    description: "Open platform region: feishu (open.feishu.cn) or lark (open.larksuite.com); defaults to feishu"
+    description: "Open platform region: feishu (open.feishu.cn), lark (open.larksuite.com), or an explicit https:// base URL; defaults to feishu"
     prompt: "Domain (feishu/lark)"
     password: false
   - name: FEISHU_CARD2_HOME_CHANNEL
@@ -83,6 +83,7 @@ config_schema:
     type: int
     default: 200
     label: "Streaming text flush throttle (ms)"
+    description: "Minimum interval in milliseconds between streaming body flushes (50-2000)"
   require_mention_in_group:
     type: bool
     default: true

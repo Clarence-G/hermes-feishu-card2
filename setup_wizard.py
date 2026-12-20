@@ -53,11 +53,11 @@ def interactive_setup(
     print_info(t("setup_step_2", lang))
     print_info(t("setup_step_3", lang))
 
-    app_id = prompt(t("setup_prompt_app_id", lang), password=False).strip()
+    app_id = (prompt(t("setup_prompt_app_id", lang), password=False) or "").strip()
     if not app_id:
         print_warning(t("setup_skipped_app_id", lang))
         return
-    app_secret = prompt(t("setup_prompt_app_secret", lang), password=True).strip()
+    app_secret = (prompt(t("setup_prompt_app_secret", lang), password=True) or "").strip()
     if not app_secret:
         print_warning(t("setup_skipped_app_secret", lang))
         return
@@ -75,24 +75,25 @@ def interactive_setup(
         ENV_DOMAIN: domain,
     }
 
-    allowed_users = prompt_csv(t("setup_prompt_allowed_users", lang), "")
+    allowed_users = (prompt_csv(t("setup_prompt_allowed_users", lang), "") or "").strip()
     if allowed_users:
         env_updates[ENV_ALLOWED_USERS] = allowed_users
         env_updates[ENV_ALLOW_ALL_USERS] = "false"
         print_success(t("setup_allowlist_saved", lang))
     else:
+        # Clear any previously saved allowlist so re-runs do not silently override the chosen DM policy.
+        env_updates[ENV_ALLOWED_USERS] = ""
         allow_all_idx = prompt_choice(
             t("setup_prompt_dm_policy", lang),
             [
                 t("setup_dm_pairing", lang),
-                t("setup_dm_deny", lang),
                 t("setup_dm_allow_all", lang),
             ],
             0,
         )
-        env_updates[ENV_ALLOW_ALL_USERS] = "true" if allow_all_idx == 2 else "false"
+        env_updates[ENV_ALLOW_ALL_USERS] = "true" if allow_all_idx == 1 else "false"
 
-    group_chats = prompt_csv(t("setup_prompt_group_chats", lang), "")
+    group_chats = (prompt_csv(t("setup_prompt_group_chats", lang), "") or "").strip()
     if group_chats:
         env_updates[ENV_GROUP_ALLOWED_CHATS] = group_chats
 

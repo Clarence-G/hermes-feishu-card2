@@ -66,7 +66,6 @@ async def standalone_send(
 
     owns_transport = transport is None
     tr = transport or FeishuTransport(creds.app_id, creds.app_secret, creds.domain)
-    tr.ensure_client()
     outcome = DeliveryOutcome()
 
     title = str(kwargs.get("title") or t("standalone_default_title", lang))
@@ -91,7 +90,11 @@ async def standalone_send(
 
     try:
         if message and message.strip():
-            chunks = split_markdown_for_cards(message)
+            def _cron_card_factory(chunk_md: str) -> dict[str, Any]:
+                probe_title = t("standalone_cont_title", lang, title=title, idx=99, total=99)
+                return build_cron_card(probe_title, chunk_md, status=status, lang=lang)
+
+            chunks = split_markdown_for_cards(message, card_factory=_cron_card_factory)
             for idx, chunk in enumerate(chunks):
                 chunk_title = (
                     title
@@ -117,10 +120,16 @@ async def standalone_send(
                         never_sent=request_never_left(exc),
                     )
 
-        for raw_path in media_files or ():
-            path = Path(raw_path)
-            if not path.is_file():
-                continue
+        media_list = list(media_files or ())
+        if media_list:
+            tr.ensure_client()
+        for raw_path in media_list:
+            raw_str = str(raw_path or "").strip()
+            path = Path(raw_str) if raw_str else Path("")
+            if not raw_str or not path.is_file():
+                return outcome.failure(
+                    send_error(f"Media file not found: {raw_path}", nothing_sent=False)
+                )
             suffix = path.suffix.lower()
             is_image = not force_document and suffix in _IMAGE_EXTS
             size_err = check_outbound_file_size(
@@ -129,7 +138,7 @@ async def standalone_send(
                 label="image" if is_image else "file",
             )
             if size_err:
-                return outcome.failure(send_error(size_err, nothing_sent=not outcome.has_landed))
+                return outcome.failure(send_error(size_err, nothing_sent=False))
             send_path = path
             cleanup_temp = False
             try:
@@ -148,11 +157,14 @@ async def standalone_send(
                     send_path, cleanup_temp = await asyncio.to_thread(prepare_opus_voice_file, path)
                     out_err = check_outbound_file_size(send_path, max_bytes=MAX_FEISHU_FILE_BYTES, label="audio")
                     if out_err:
-                        return outcome.failure(send_error(out_err, nothing_sent=not outcome.has_landed))
+                        return outcome.failure(send_error(out_err, nothing_sent=False))
                     is_opus = (
                         cleanup_temp
                         or send_path.suffix.lower() == ".opus"
-                        or (send_path.suffix.lower() == ".ogg" and is_ogg_opus_file(send_path))
+                        or (
+                            send_path.suffix.lower() == ".ogg"
+                            and await asyncio.to_thread(is_ogg_opus_file, send_path)
+                        )
                     )
                     if is_opus:
                         duration_ms = await asyncio.to_thread(probe_media_duration_ms, send_path)
@@ -196,13 +208,19 @@ async def standalone_send(
                 data = await asyncio.to_thread(path.read_bytes)
                 file_type = map_feishu_file_type(path)
                 file_key = await upload_file_bytes(tr, data, file_name=path.name, file_type=file_type)
-                if file_key:
-                    res = await _deliver_one(
-                        "file",
-                        json.dumps({"file_key": file_key}, ensure_ascii=False),
+                if not file_key:
+                    return outcome.failure(
+                        send_error(f"Failed to upload media file to Feishu: {path.name}", nothing_sent=False)
                     )
-                    if res.ok:
-                        outcome.landed(res.data.get("message_id"))
+                res = await _deliver_one(
+                    "file",
+                    json.dumps({"file_key": file_key}, ensure_ascii=False),
+                )
+                if not res.ok:
+                    return outcome.failure(
+                        send_error(f"Feishu error {res.code}: {res.msg}", nothing_sent=False)
+                    )
+                outcome.landed(res.data.get("message_id"))
             except Exception as exc:
                 return outcome.failure(
                     send_error(exc, nothing_sent=request_never_left(exc)),
@@ -215,7 +233,7 @@ async def standalone_send(
                     except OSError:
                         pass
 
-        if not outcome.has_landed:
+        if not outcome.has_landed and not media_list:
             # Handle empty text + no media gracefully
             card = build_cron_card(title, t("standalone_empty_message", lang), status=status, lang=lang)
             res = await _deliver_one(
@@ -223,7 +241,9 @@ async def standalone_send(
                 json.dumps(card, ensure_ascii=False),
             )
             if not res.ok:
-                return outcome.failure(send_error(f"Feishu error {res.code}: {res.msg}"))
+                return outcome.failure(
+                    send_error(f"Feishu error {res.code}: {res.msg}", nothing_sent=False)
+                )
             outcome.landed(res.data.get("message_id"))
 
         return {

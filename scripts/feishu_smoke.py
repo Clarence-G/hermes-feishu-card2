@@ -14,19 +14,55 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import importlib.util
 import json
 import os
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load_plugin_pkg() -> Any:
+def _install_dry_run_gateway_stubs() -> None:
+    """Install minimal ``gateway.*`` stubs when running ``--dry-run`` outside a Hermes venv."""
+    if importlib.util.find_spec("gateway") is not None:
+        return
+
+    gateway_mod = sys.modules.setdefault("gateway", types.ModuleType("gateway"))
+    platforms_mod = sys.modules.setdefault("gateway.platforms", types.ModuleType("gateway.platforms"))
+    setattr(gateway_mod, "platforms", platforms_mod)
+
+    registry_mod = sys.modules.get("gateway.platform_registry")
+    if registry_mod is None:
+        registry_mod = types.ModuleType("gateway.platform_registry")
+
+        @dataclasses.dataclass
+        class PlatformEntry:
+            name: str = ""
+
+        setattr(registry_mod, "PlatformEntry", PlatformEntry)
+        sys.modules["gateway.platform_registry"] = registry_mod
+        setattr(gateway_mod, "platform_registry", registry_mod)
+
+    shared_mod = sys.modules.get("gateway.platforms._shared")
+    if shared_mod is None:
+        shared_mod = types.ModuleType("gateway.platforms._shared")
+        setattr(shared_mod, "apply_yaml_bridge", lambda *_a, **_kw: None)
+        setattr(shared_mod, "decode_json_list_literal", lambda v: v)
+        setattr(shared_mod, "extra_or_secret", lambda extra, key, _env, default="": (extra or {}).get(key, default))
+        setattr(shared_mod, "seed_extra_from_env", lambda *_a, **_kw: {})
+        sys.modules["gateway.platforms._shared"] = shared_mod
+        setattr(platforms_mod, "_shared", shared_mod)
+
+
+def _load_plugin_pkg(*, allow_gateway_stubs: bool = False) -> Any:
     if "hermes_feishu_card2" in sys.modules:
         return sys.modules["hermes_feishu_card2"]
+    if allow_gateway_stubs:
+        _install_dry_run_gateway_stubs()
     spec = importlib.util.spec_from_file_location(
         "hermes_feishu_card2",
         REPO_ROOT / "__init__.py",
@@ -41,7 +77,7 @@ def _load_plugin_pkg() -> Any:
 
 def run_dry_run() -> dict[str, Any]:
     """Validate Card JSON 2.0 schemas, budget limits, table cap, and rollover offline."""
-    _load_plugin_pkg()
+    _load_plugin_pkg(allow_gateway_stubs=True)
     from hermes_feishu_card2.card_budget import (
         count_card_elements,
         degrade_excess_tables,
@@ -163,50 +199,69 @@ async def run_live_scenarios(scenario: str) -> None:
     try:
         transport.ensure_client()
         bot = await transport.probe_bot_info_raw()
+        if not bot:
+            raise RuntimeError(
+                "Bot identity probe failed (probe_bot_info_raw returned None); check credentials, domain, and network."
+            )
         print(f"Bot probed: {bot}")
 
         scenarios = ["stream", "thinking", "tables", "rollover", "interactive", "cron"] if scenario == "all" else [scenario]
 
         if "stream" in scenarios:
             sess = CardStreamSession(transport=transport, chat_id=chat_id, throttle_ms=150)
-            await sess.handle_frame("", finalize=False)
+            if not await sess.handle_frame("", finalize=False):
+                raise RuntimeError("Scenario stream failed: initial handle_frame returned False")
             for chunk in ("Checking Feishu CardKit v1 ", "Checking Feishu CardKit v1 typewriter stream... ", "Checking Feishu CardKit v1 typewriter stream... Done!"):
-                await sess.handle_frame(chunk, finalize=False)
+                if not await sess.handle_frame(chunk, finalize=False):
+                    raise RuntimeError("Scenario stream failed: intermediate handle_frame returned False")
                 await asyncio.sleep(0.25)
-            await sess.handle_frame("Checking Feishu CardKit v1 typewriter stream... Done!", finalize=True)
+            if not await sess.handle_frame("Checking Feishu CardKit v1 typewriter stream... Done!", finalize=True):
+                raise RuntimeError("Scenario stream failed: finalize handle_frame returned False")
             print("Scenario stream: OK")
 
         if "thinking" in scenarios:
             sess = CardStreamSession(transport=transport, chat_id=chat_id, throttle_ms=150, thinking_throttle_ms=200)
-            await sess.handle_frame("", finalize=False)
+            if not await sess.handle_frame("", finalize=False):
+                raise RuntimeError("Scenario thinking failed: initial handle_frame returned False")
             await sess.append_thinking_delta("1. Inspecting CardKit v1 element insertion...\n")
             await sess.record_tool_start("read_file", {"path": "docs/card-protocol-spec.md"})
             await asyncio.sleep(0.3)
             await sess.record_tool_end("read_file")
-            await sess.handle_frame("Thinking panel + tool timeline test passed.", finalize=True)
+            if not await sess.handle_frame("Thinking panel + tool timeline test passed.", finalize=True):
+                raise RuntimeError("Scenario thinking failed: finalize handle_frame returned False")
             print("Scenario thinking: OK")
 
         if "tables" in scenarios:
             six_tables = "\n\n".join(
                 f"#### Table {i}\n| Item | Status |\n| --- | --- |\n| Row {i} | OK |" for i in range(1, 7)
             )
-            await standalone_send({}, chat_id, six_tables, transport=transport, title="6-Table Degradation Check", status="success")
+            res = await standalone_send({}, chat_id, six_tables, transport=transport, title="6-Table Degradation Check", status="success")
+            if not isinstance(res, dict) or res.get("error") or not res.get("message_id"):
+                raise RuntimeError(f"Scenario tables failed: {res}")
             print("Scenario tables: OK")
 
         if "rollover" in scenarios:
             sess = CardStreamSession(transport=transport, chat_id=chat_id, throttle_ms=150, max_card_bytes=4096)
-            await sess.handle_frame("", finalize=False)
+            if not await sess.handle_frame("", finalize=False):
+                raise RuntimeError("Scenario rollover failed: initial handle_frame returned False")
             long_text = "\n\n".join(f"Section {i}: " + ("abcdefg " * 40) for i in range(25))
-            await sess.handle_frame(long_text, finalize=True)
+            if not await sess.handle_frame(long_text, finalize=True):
+                raise RuntimeError("Scenario rollover failed: finalize handle_frame returned False")
             print("Scenario rollover: OK")
 
         if "interactive" in scenarios:
             card = build_approval_card("echo 'smoke ok'", "Smoke approval button check", session_key="smoke", request_id="req_smoke")
             res = await transport.send_message(chat_id, "interactive", json.dumps(card, ensure_ascii=False))
+            if not getattr(res, "ok", False):
+                raise RuntimeError(
+                    f"Scenario interactive failed: code={getattr(res, 'code', None)} msg={getattr(res, 'msg', '')}"
+                )
             print(f"Scenario interactive send ok={res.ok} msg_id={res.data.get('message_id')}")
 
         if "cron" in scenarios:
             res = await standalone_send({}, chat_id, "## Cron Smoke Report\n\nAll checks nominal.", transport=transport, title="Cron Smoke", status="success")
+            if not isinstance(res, dict) or res.get("error") or not res.get("message_id"):
+                raise RuntimeError(f"Scenario cron failed: {res}")
             print(f"Scenario cron: {res}")
     finally:
         await transport.aclose()
@@ -229,7 +284,11 @@ def main() -> int:
     if args.dry_run:
         run_dry_run()
         return 0
-    asyncio.run(run_live_scenarios(args.scenario))
+    try:
+        asyncio.run(run_live_scenarios(args.scenario))
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
