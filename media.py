@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import math
 import mimetypes
+import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from gateway.platforms.base import (
     cache_audio_from_bytes_async,
@@ -41,7 +44,6 @@ _OPUS_NATIVE_EXTS = frozenset({".opus", ".ogg"})
 
 _FEISHU_FILE_TYPE_MAP = {
     ".opus": "opus",
-    ".ogg": "opus",
     ".mp4": "mp4",
     ".pdf": "pdf",
     ".doc": "doc",
@@ -51,6 +53,10 @@ _FEISHU_FILE_TYPE_MAP = {
     ".ppt": "ppt",
     ".pptx": "ppt",
 }
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
+_MAX_FILENAME_CHARS = 240
 
 
 _AUDIO_EXT_MIME_MAP = {
@@ -112,18 +118,40 @@ def _sniff_audio_ext_and_mime(data: bytes) -> Optional[tuple[str, str]]:
     return None
 
 
-def _safe_filename(file_name: Optional[str], fallback: str) -> str:
-    """Return a sanitized single-segment filename, falling back on empty/traversal names."""
-    cleaned = (file_name or "").strip()
-    name = Path(cleaned).name if cleaned else ""
-    return fallback if name in {"", ".", ".."} else name
+def _safe_filename(file_name: Optional[str], fallback: str, *, max_len: int = _MAX_FILENAME_CHARS) -> str:
+    """Return a sanitized single-segment filename, stripping traversal/control chars and capping length."""
+    cleaned = _CONTROL_CHARS_RE.sub("", str(file_name or "")).strip()
+    if not cleaned:
+        return fallback
+    cleaned = cleaned.replace("\\", "/")
+    name = Path(cleaned).name.strip()
+    if name in {"", ".", ".."}:
+        return fallback
+    if max_len > 0 and len(name) > max_len:
+        suffix = Path(name).suffix
+        if suffix and len(suffix) < max_len:
+            stem = name[: max_len - len(suffix)]
+            name = f"{stem}{suffix}" if stem else name[:max_len]
+        else:
+            name = name[:max_len]
+    return name
+
+
+def _sanitize_ext(file_name: Optional[str], default: str) -> str:
+    """Extract a validated lowercase extension from an untrusted filename, else ``default``."""
+    safe = _safe_filename(file_name, "")
+    ext = Path(safe).suffix.lower() if safe else ""
+    return ext if _SAFE_EXT_RE.fullmatch(ext) else default
 
 
 def map_feishu_file_type(file_path: Path, explicit: Optional[str] = None) -> str:
     """Map local file extension to Feishu im.v1.file file_type enum."""
     if explicit:
         return explicit
-    return _FEISHU_FILE_TYPE_MAP.get(file_path.suffix.lower(), "stream")
+    suffix = file_path.suffix.lower()
+    if suffix == ".ogg":
+        return "opus" if is_ogg_opus_file(file_path) else "stream"
+    return _FEISHU_FILE_TYPE_MAP.get(suffix, "stream")
 
 
 def check_outbound_file_size(
@@ -170,9 +198,36 @@ def prepare_opus_voice_file(path: Path) -> tuple[Path, bool]:
     except Exception as exc:
         logger.debug("[feishu_card2] Opus transcode failed for %s: %s", path.name, exc)
         return path, False
-    if converted and Path(converted).is_file():
-        return Path(converted), True
-    return path, False
+    if not converted:
+        return path, False
+    converted_path = Path(converted)
+    if not converted_path.is_file():
+        return path, False
+    try:
+        is_same_file = converted_path.resolve() == path.resolve()
+    except OSError:
+        is_same_file = converted_path == path
+    try:
+        out_size = converted_path.stat().st_size
+    except OSError:
+        out_size = 0
+    if out_size <= 0:
+        if not is_same_file:
+            try:
+                converted_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return path, False
+    if is_same_file:
+        return path, False
+    return converted_path, True
+
+
+def _resolve_subprocess_path(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path)
 
 
 def probe_media_duration_ms(path: Path) -> Optional[int]:
@@ -180,6 +235,7 @@ def probe_media_duration_ms(path: Path) -> Optional[int]:
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         return None
+    abs_path = _resolve_subprocess_path(path)
     try:
         proc = subprocess.run(
             [
@@ -190,8 +246,10 @@ def probe_media_duration_ms(path: Path) -> Optional[int]:
                 "format=duration",
                 "-of",
                 "default=noprint_wrappers=1:nokey=1",
-                str(path),
+                "--",
+                abs_path,
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=8,
@@ -203,7 +261,7 @@ def probe_media_duration_ms(path: Path) -> Optional[int]:
         if not raw:
             return None
         seconds = float(raw)
-        if seconds > 0:
+        if math.isfinite(seconds) and seconds > 0:
             return max(100, int(round(seconds * 1000)))
     except Exception:
         return None
@@ -215,17 +273,21 @@ def extract_video_thumbnail_bytes(path: Path) -> Optional[bytes]:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return None
+    abs_path = _resolve_subprocess_path(path)
     for seek in ("0.5", "0"):
         try:
             proc = subprocess.run(
                 [
                     ffmpeg,
+                    "-nostdin",
                     "-v",
                     "error",
+                    "-protocol_whitelist",
+                    "file",
                     "-ss",
                     seek,
                     "-i",
-                    str(path),
+                    abs_path,
                     "-frames:v",
                     "1",
                     "-f",
@@ -234,6 +296,7 @@ def extract_video_thumbnail_bytes(path: Path) -> Optional[bytes]:
                     "mjpeg",
                     "pipe:1",
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=10,
                 check=False,
@@ -281,13 +344,17 @@ async def download_remote_bytes(url: str, *, max_bytes: Optional[int] = None) ->
                     if declared > 0:
                         _check_stream_size(declared, media_type="remote media", max_bytes=max_bytes)
                 buf = bytearray()
-                limit = _resolve_stream_byte_limit(max_bytes)
+                limit = _resolve_stream_byte_limit(max_bytes) or MAX_FEISHU_FILE_BYTES
                 async for chunk in resp.aiter_bytes():
                     if not chunk:
                         continue
                     buf.extend(chunk)
                     if limit > 0 and len(buf) > limit:
                         _check_stream_size(len(buf), media_type="remote media", max_bytes=max_bytes)
+                        if max_bytes is None and len(buf) > MAX_FEISHU_FILE_BYTES:
+                            raise ValueError(
+                                f"Remote media exceeds {MAX_FEISHU_FILE_BYTES / (1024 * 1024):.0f} MB fallback limit"
+                            )
                 data = bytes(buf)
                 _check_stream_size(len(data), media_type="remote media", max_bytes=max_bytes)
                 content_type = str(resp.headers.get("content-type") or "").split(";")[0].strip()
@@ -298,9 +365,39 @@ async def download_remote_bytes(url: str, *, max_bytes: Optional[int] = None) ->
             _check_stream_size(len(data), media_type="remote media", max_bytes=max_bytes)
             content_type = str(resp.headers.get("content-type") or "").split(";")[0].strip()
         if not content_type:
-            guessed, _ = mimetypes.guess_type(url)
+            url_path = urlparse(url).path or url
+            guessed, _ = mimetypes.guess_type(url_path)
             content_type = guessed or "application/octet-stream"
         return data, content_type
+
+
+def _read_raw_file_bounded(raw_file: Any, limit: int, resource_type: str) -> bytes:
+    """Read a synchronous file-like object with byte cap and guaranteed close."""
+    try:
+        if hasattr(raw_file, "read"):
+            if limit > 0:
+                buf = bytearray()
+                chunk_size = 65536
+                try:
+                    while True:
+                        chunk = raw_file.read(chunk_size)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        if len(buf) > limit:
+                            validate_inbound_media_size(len(buf), media_type=resource_type)
+                    return bytes(buf)
+                except TypeError:
+                    return raw_file.read()
+            return raw_file.read()
+        return bytes(raw_file)
+    finally:
+        close_fn = getattr(raw_file, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
 
 async def download_message_resource(
@@ -313,6 +410,19 @@ async def download_message_resource(
     """Download an inbound Feishu image/file/audio attachment via im.v1.message_resource.get."""
     if transport is None or not message_id or not file_key:
         return None
+    limit = _resolve_stream_byte_limit()
+    if (
+        getattr(transport, "supports_pooled_http", False) is True
+        and callable(getattr(transport, "stream_message_resource", None))
+    ):
+        return await transport.stream_message_resource(
+            message_id,
+            file_key,
+            resource_type=resource_type,
+            max_bytes=limit or MAX_FEISHU_FILE_BYTES,
+            on_size_check=lambda n: validate_inbound_media_size(n, media_type=resource_type),
+        )
+
     from lark_oapi.api.im.v1 import GetMessageResourceRequest
 
     client = transport.ensure_client()
@@ -339,26 +449,7 @@ async def download_message_resource(
     raw_file = getattr(resp, "file", None)
     if raw_file is None:
         return None
-    if hasattr(raw_file, "read"):
-        limit = _resolve_stream_byte_limit()
-        if limit > 0:
-            buf = bytearray()
-            chunk_size = 65536
-            try:
-                while True:
-                    chunk = raw_file.read(chunk_size)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    if len(buf) > limit:
-                        validate_inbound_media_size(len(buf), media_type=resource_type)
-                data = bytes(buf)
-            except TypeError:
-                data = raw_file.read()
-        else:
-            data = raw_file.read()
-    else:
-        data = bytes(raw_file)
+    data = await asyncio.to_thread(_read_raw_file_bounded, raw_file, limit, resource_type)
     validate_inbound_media_size(len(data), media_type=resource_type)
     return data
 
@@ -388,7 +479,7 @@ async def cache_inbound_resource(
         return path, mime
     if msg_type == "audio":
         sniffed = _sniff_audio_ext_and_mime(data)
-        ext = (sniffed[0] if sniffed else "") or (Path(file_name).suffix.lower() if file_name else "") or ".ogg"
+        ext = (sniffed[0] if sniffed else "") or _sanitize_ext(file_name, ".ogg")
         path = await cache_audio_from_bytes_async(data, ext=ext)
         mime = (
             _AUDIO_EXT_MIME_MAP.get(Path(path).suffix.lower())
@@ -399,7 +490,7 @@ async def cache_inbound_resource(
             mime = "audio/ogg"
         return path, mime
     if msg_type == "media":
-        ext = (Path(file_name).suffix.lower() if file_name else "") or ".mp4"
+        ext = _sanitize_ext(file_name, ".mp4")
         if cache_video_from_bytes_async is not None:
             path = await cache_video_from_bytes_async(data, ext=ext)
         else:
@@ -460,7 +551,7 @@ async def upload_file_bytes(
     builder = (
         CreateFileRequestBody.builder()
         .file_type(file_type)
-        .file_name(Path(file_name).name[:240])
+        .file_name(_safe_filename(file_name, "attachment.bin", max_len=_MAX_FILENAME_CHARS))
         .file(io.BytesIO(data))
     )
     if duration_ms is not None and duration_ms > 0:

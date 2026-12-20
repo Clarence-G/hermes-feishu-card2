@@ -53,7 +53,7 @@ MAX_CARD_TABLES = 5
 YAML_BRIDGE_SPEC: tuple[tuple[str, str, str], ...] = (
     ("app_id", ENV_APP_ID, "str"),
     ("app_secret", ENV_APP_SECRET, "str"),
-    ("domain", ENV_DOMAIN, "lower"),
+    ("domain", ENV_DOMAIN, "str"),
     ("home_channel", ENV_HOME_CHANNEL, "str"),
     ("allowed_users", ENV_ALLOWED_USERS, "csv"),
     ("allow_all_users", ENV_ALLOW_ALL_USERS, "lower"),
@@ -89,11 +89,17 @@ def parse_bool(value: Any, default: bool = False) -> bool:
 
 def parse_csv_list(value: Any) -> list[str]:
     """Parse list, JSON array string, or comma-separated string into unique stripped items."""
-    if value is None:
+    if value is None or isinstance(value, (bool, dict)):
         return []
     decoded = decode_json_list_literal(value)
+    if decoded is None or isinstance(decoded, (bool, dict)):
+        return []
     if isinstance(decoded, (list, tuple, set)):
-        raw_items = [str(item).strip() for item in decoded]
+        raw_items = [
+            str(item).strip()
+            for item in decoded
+            if item is not None and not isinstance(item, (bool, dict, list, tuple, set))
+        ]
     else:
         raw_items = [part.strip() for part in str(decoded).split(",")]
     seen: set[str] = set()
@@ -144,10 +150,18 @@ def normalize_panel_streaming_mode(value: Any) -> str:
 
 def is_allowed_domain_url(url: str) -> bool:
     """Return True if ``url`` uses HTTPS or is an explicit local loopback HTTP endpoint."""
-    parsed = urlparse(str(url or "").strip())
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
+    try:
+        parsed = urlparse(str(url or "").strip())
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        _ = parsed.port  # Validates numeric port in 0..65535
+    except ValueError:
+        return False
     if not host:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.query or parsed.fragment:
         return False
     if scheme == "https":
         return True
@@ -158,7 +172,9 @@ def is_allowed_domain_url(url: str) -> bool:
 
 def normalize_domain(value: Any) -> str:
     """Normalize domain to 'feishu', 'lark', or an explicit HTTPS (or loopback HTTP) base URL."""
-    token = str(value or DEFAULT_DOMAIN).strip()
+    if value is None:
+        return DEFAULT_DOMAIN
+    token = str(value).strip()
     if not token:
         return DEFAULT_DOMAIN
     lowered = token.lower()
@@ -170,11 +186,16 @@ def normalize_domain(value: Any) -> str:
         if is_allowed_domain_url(token):
             return token.rstrip("/")
         logger.warning(
-            "[feishu_card2] Rejecting non-HTTPS remote domain %r; falling back to %r",
+            "[feishu_card2] Rejecting invalid or non-HTTPS remote domain %r; falling back to %r",
             token,
             DEFAULT_DOMAIN,
         )
         return DEFAULT_DOMAIN
+    logger.warning(
+        "[feishu_card2] Unrecognized domain %r; falling back to %r",
+        token,
+        DEFAULT_DOMAIN,
+    )
     return DEFAULT_DOMAIN
 
 
@@ -183,7 +204,7 @@ class FeishuCard2Credentials:
     """Connection credentials and access-control inputs resolved per profile."""
 
     app_id: str = ""
-    app_secret: str = ""
+    app_secret: str = field(default="", repr=False)
     domain: str = DEFAULT_DOMAIN
     home_channel: str = ""
     allowed_users: list[str] = field(default_factory=list)

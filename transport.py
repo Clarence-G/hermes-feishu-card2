@@ -11,6 +11,7 @@ import http
 import inspect
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -18,14 +19,79 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, quote, urlparse
 
-from .config import DEFAULT_LANGUAGE, is_allowed_domain_url
+from .config import DEFAULT_LANGUAGE, is_allowed_domain_url, normalize_domain
 from .i18n import t
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_WS_ENDPOINT_TIMEOUT: tuple[float, float] = (10.0, 30.0)
+DEFAULT_SDK_TIMEOUT_S: float = 30.0
 _RATE_LIMIT_MAX_RETRIES = 2
 _RATE_LIMIT_MAX_DELAY_S = 2.0
+_TOKEN_INVALID_CODES = frozenset({99991663, 99991668, 99991661})
+_URI_PARAM_RE = re.compile(r":([a-zA-Z_][a-zA-Z0-9_]*)")
+
+
+def _coerce_int_code(raw: Any, fallback: int) -> int:
+    """Safely coerce an API/HTTP code to int without crashing or masking None/bool."""
+    if raw is None or isinstance(raw, bool):
+        return fallback
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+
+
+def _parse_retry_after_delay(headers: Any, rate_retries: int) -> float:
+    retry_after_hdr = str(headers.get("retry-after") or "").strip() if headers is not None else ""
+    delay_s = 0.5 * rate_retries
+    if retry_after_hdr:
+        try:
+            parsed = float(retry_after_hdr)
+            if parsed == parsed:  # guard NaN
+                delay_s = max(0.05, min(parsed, _RATE_LIMIT_MAX_DELAY_S))
+        except ValueError:
+            pass
+    return delay_s
+
+
+def _is_remote_protocol_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` is an ``httpx.RemoteProtocolError`` (stale keep-alive connection)."""
+    cls = type(exc)
+    if cls.__name__ == "RemoteProtocolError" and cls.__module__.startswith(("httpx", "httpcore")):
+        return True
+    try:
+        import httpx
+
+        return isinstance(exc, httpx.RemoteProtocolError)
+    except Exception:
+        return False
+
+
+def _schedule_threadsafe_coro(coro: Any, loop: asyncio.AbstractEventLoop, label: str) -> None:
+    """Schedule ``coro`` onto ``loop`` from a worker thread with exception logging and close guard."""
+    if loop.is_closed():
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        return
+    try:
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+    except RuntimeError:
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        return
+
+    def _on_done(done_fut: Any) -> None:
+        if done_fut.cancelled():
+            return
+        try:
+            exc = done_fut.exception()
+        except Exception:
+            return
+        if exc is not None:
+            logger.warning("[feishu_card2] Unhandled exception in %s: %s", label, exc, exc_info=exc)
+
+    fut.add_done_callback(_on_done)
 
 
 def _call_ws_connect_kwargs(ws_connect_kwargs_fn: Any, conn_headers: Any) -> dict[str, Any]:
@@ -65,6 +131,7 @@ def _build_isolated_ws_client(
     domain: str,
     auto_reconnect: bool = True,
     endpoint_timeout: tuple[float, float] = DEFAULT_WS_ENDPOINT_TIMEOUT,
+    stop_event: Optional[threading.Event] = None,
 ) -> Any:
     """Create a per-instance ``lark.ws.Client`` subclass with isolated loop and HTTP timeout.
 
@@ -106,9 +173,47 @@ def _build_isolated_ws_client(
             self._endpoint_timeout: tuple[float, float] = endpoint_timeout
             self._fatal_event: Optional[asyncio.Event] = None
             self._fatal_exc: Optional[BaseException] = None
+            self._stop_event: Optional[threading.Event] = stop_event
+            self._stopped_cleanly: bool = False
+            self._bg_tasks: set[asyncio.Task[Any]] = set()
 
         def bind_loop(self, ws_loop: asyncio.AbstractEventLoop) -> None:
             self._own_loop = ws_loop
+
+        def _is_stopping(self) -> bool:
+            return self._stopped_cleanly or (self._stop_event is not None and self._stop_event.is_set())
+
+        def _track_task(
+            self,
+            coro: Any,
+            *,
+            loop: Optional[asyncio.AbstractEventLoop] = None,
+            label: str = "ws_task",
+        ) -> asyncio.Task[Any]:
+            target_loop = loop or asyncio.get_running_loop()
+            task = target_loop.create_task(coro)
+            self._bg_tasks.add(task)
+
+            def _on_done(done_task: asyncio.Task[Any]) -> None:
+                self._bg_tasks.discard(done_task)
+                if done_task.cancelled():
+                    return
+                try:
+                    exc = done_task.exception()
+                except Exception:
+                    return
+                if exc is not None:
+                    logger.debug("[feishu_card2] WS task %s exited with error: %s", label, exc)
+
+            task.add_done_callback(_on_done)
+            return task
+
+        def request_stop(self) -> None:
+            self._stopped_cleanly = True
+            self._auto_reconnect = False
+            ev = self._fatal_event
+            if ev is not None and not ev.is_set():
+                ev.set()
 
         def _signal_fatal(self, exc: BaseException) -> None:
             if self._fatal_exc is None:
@@ -135,7 +240,10 @@ def _build_isolated_ws_client(
                 asyncio.set_event_loop(ws_loop)
                 self._own_loop = ws_loop
             self._fatal_exc = None
+            self._stopped_cleanly = False
             self._fatal_event = asyncio.Event()
+            if self._is_stopping():
+                return
             try:
                 ws_loop.run_until_complete(self._connect())
             except ClientException as exc:
@@ -144,23 +252,29 @@ def _build_isolated_ws_client(
             except Exception as exc:
                 logger.error("[feishu_card2] WS connect failed: %s", exc)
                 ws_loop.run_until_complete(self._disconnect())
-                if self._auto_reconnect:
+                if self._auto_reconnect and not self._is_stopping():
                     ws_loop.run_until_complete(self._reconnect())
-                else:
+                elif not self._is_stopping():
                     raise
+                else:
+                    return
 
-            ws_loop.create_task(self._ping_loop())
+            if self._is_stopping():
+                return
+            self._track_task(self._ping_loop(), loop=ws_loop, label="ping_loop")
             ws_loop.run_until_complete(self._idle_forever())
-            if self._fatal_exc is not None:
+            if self._fatal_exc is not None and not self._stopped_cleanly:
                 raise self._fatal_exc
 
         async def _connect(self) -> None:
             await self._lock.acquire()
-            if self._conn is not None:
+            if self._conn is not None or self._is_stopping():
                 self._lock.release()
                 return
             try:
                 raw_url = await asyncio.to_thread(self._get_conn_url)
+                if self._is_stopping():
+                    return
                 conn_host = getattr(self, "_connection_host", None)
                 conn_url = build_conn_url(raw_url, conn_host) if callable(build_conn_url) else raw_url
                 parsed = urlparse(conn_url)
@@ -171,6 +285,12 @@ def _build_isolated_ws_client(
                 conn_headers = getattr(self, "_connection_headers", None)
                 connect_kwargs = _call_ws_connect_kwargs(ws_connect_kwargs_fn, conn_headers)
                 conn = await websockets.connect(conn_url, **connect_kwargs)
+                if self._is_stopping():
+                    try:
+                        await conn.close()
+                    except Exception:
+                        pass
+                    return
                 self._conn = conn
                 self._conn_url = conn_url
                 self._conn_id = conn_id
@@ -183,12 +303,11 @@ def _build_isolated_ws_client(
                     parsed.path,
                     service_id,
                 )
-                asyncio.get_running_loop().create_task(self._receive_message_loop())
+                self._track_task(self._receive_message_loop(), label="receive_loop")
             except invalid_handshake_exc as exc:
                 if callable(parse_conn_exc):
                     parse_conn_exc(exc)
-                else:
-                    raise
+                raise
             finally:
                 self._lock.release()
 
@@ -198,19 +317,23 @@ def _build_isolated_ws_client(
                     if self._conn is None:
                         raise ConnectionClosedException("connection is closed")
                     msg = await self._conn.recv()
-                    asyncio.get_running_loop().create_task(self._handle_message(msg))
+                    self._track_task(self._handle_message(msg), label="handle_message")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if self._is_stopping():
+                    await self._disconnect()
+                    return
                 logger.error("[feishu_card2] WS receive loop exited: %s", exc)
                 await self._disconnect()
-                if self._auto_reconnect:
+                if self._auto_reconnect and not self._is_stopping():
                     try:
                         await self._reconnect()
                     except Exception as rec_exc:
-                        logger.error("[feishu_card2] WS reconnect failed permanently: %s", rec_exc)
-                        self._signal_fatal(rec_exc)
-                else:
+                        if not self._is_stopping():
+                            logger.error("[feishu_card2] WS reconnect failed permanently: %s", rec_exc)
+                            self._signal_fatal(rec_exc)
+                elif not self._is_stopping():
                     self._signal_fatal(exc)
 
         def _get_conn_url(self) -> str:
@@ -249,6 +372,7 @@ def _build_isolated_ws_client(
                 headers=headers,
                 json=body,
                 timeout=self._endpoint_timeout,
+                allow_redirects=False,
             )
             if response.status_code != http.HTTPStatus.OK:
                 msg = "system busy"
@@ -302,14 +426,12 @@ def _import_lark() -> Any:
 
 def resolve_lark_domain(domain: str, lark_mod: Any) -> str:
     """Map logical domain token ('feishu' | 'lark') or HTTPS URL to lark_oapi domain."""
-    normalized = str(domain or "feishu").strip().lower()
+    normalized = normalize_domain(domain)
     if normalized == "lark":
         return str(getattr(lark_mod, "LARK_DOMAIN", "https://open.larksuite.com"))
     if normalized == "feishu":
         return str(getattr(lark_mod, "FEISHU_DOMAIN", "https://open.feishu.cn"))
-    if normalized.startswith(("https://", "http://")) and is_allowed_domain_url(str(domain)):
-        return str(domain).rstrip("/")
-    return str(getattr(lark_mod, "FEISHU_DOMAIN", "https://open.feishu.cn"))
+    return normalized
 
 
 def parse_raw_response_payload(resp: Any) -> dict[str, Any]:
@@ -332,10 +454,19 @@ def parse_raw_response_payload(resp: Any) -> dict[str, Any]:
 def normalize_base_response(resp: Any) -> FeishuApiResult:
     """Convert any lark_oapi BaseResponse into FeishuApiResult."""
     payload = parse_raw_response_payload(resp)
+    raw_code = getattr(resp, "code", None)
+    if raw_code is None:
+        raw_code = payload.get("code")
     success_fn = getattr(resp, "success", None)
-    ok = bool(success_fn()) if callable(success_fn) else int(getattr(resp, "code", -1) or 0) == 0
-    code = int(getattr(resp, "code", payload.get("code", 0 if ok else -1)) or 0)
-    msg = str(getattr(resp, "msg", payload.get("msg", "")) or "")
+    if callable(success_fn):
+        ok = bool(success_fn())
+    else:
+        ok = _coerce_int_code(raw_code, -1) == 0
+    code = _coerce_int_code(raw_code, 0 if ok else -1)
+    if not ok and code == 0:
+        code = -1
+    raw_msg = getattr(resp, "msg", None)
+    msg = str(raw_msg if raw_msg is not None else (payload.get("msg", "") or ""))
     data = payload.get("data")
     if not isinstance(data, dict):
         data = {}
@@ -374,6 +505,7 @@ class FeishuTransport:
         self._custom_client = client
         self._client = client
         self._http_client = http_client
+        self._http_client_loop: Optional[asyncio.AbstractEventLoop] = None
         self._custom_http_client = http_client is not None
         self._language_getter = language_getter
         self._tenant_token: str = ""
@@ -386,40 +518,57 @@ class FeishuTransport:
         self._ws_stop_event = threading.Event()
         self._lock = threading.Lock()
 
+    @property
+    def supports_pooled_http(self) -> bool:
+        return self._custom_client is None
+
     def _resolve_base_url(self) -> str:
-        normalized = str(self.domain or "feishu").strip().lower()
+        normalized = normalize_domain(self.domain)
         if normalized == "lark":
             return "https://open.larksuite.com"
         if normalized == "feishu":
             return "https://open.feishu.cn"
-        if normalized.startswith(("https://", "http://")) and is_allowed_domain_url(str(self.domain)):
-            return str(self.domain).rstrip("/")
-        return "https://open.feishu.cn"
+        return normalized
 
     def ensure_client(self) -> Any:
-        if self._client is not None:
+        with self._lock:
+            if self._client is not None:
+                return self._client
+            lark = _import_lark()
+            domain_url = resolve_lark_domain(self.domain, lark)
+            builder = (
+                lark.Client.builder()
+                .app_id(self.app_id)
+                .app_secret(self.app_secret)
+                .domain(domain_url)
+                .log_level(lark.LogLevel.WARNING)
+            )
+            timeout_fn = getattr(builder, "timeout", None)
+            if callable(timeout_fn):
+                builder = timeout_fn(DEFAULT_SDK_TIMEOUT_S)
+            self._client = builder.build()
             return self._client
-        lark = _import_lark()
-        domain_url = resolve_lark_domain(self.domain, lark)
-        self._client = (
-            lark.Client.builder()
-            .app_id(self.app_id)
-            .app_secret(self.app_secret)
-            .domain(domain_url)
-            .log_level(lark.LogLevel.WARNING)
-            .build()
-        )
-        return self._client
 
     def _ensure_http_client(self) -> Any:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
         if self._http_client is not None and not getattr(self._http_client, "is_closed", False):
-            return self._http_client
+            if self._custom_http_client or self._http_client_loop is None or self._http_client_loop is loop:
+                if not self._custom_http_client and self._http_client_loop is None:
+                    self._http_client_loop = loop
+                return self._http_client
+            # Event loop changed; discard stale client bound to a previous loop.
+            self._http_client = None
+            self._http_client_loop = None
         import httpx
 
         self._http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(12.0, connect=5.0),
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         )
+        self._http_client_loop = loop
         return self._http_client
 
     def _get_token_lock(self) -> asyncio.Lock:
@@ -432,12 +581,32 @@ class FeishuTransport:
             self._token_lock_loop = loop
         return self._token_lock
 
-    async def _get_tenant_access_token(self, *, force_refresh: bool = False) -> str:
-        if not force_refresh and self._tenant_token and time.monotonic() < self._token_expires_at:
+    async def _get_tenant_access_token(
+        self,
+        *,
+        force_refresh: bool = False,
+        stale_token: Optional[str] = None,
+    ) -> str:
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and stale_token is None
+            and self._tenant_token
+            and now < self._token_expires_at
+        ):
             return self._tenant_token
         async with self._get_token_lock():
-            if not force_refresh and self._tenant_token and time.monotonic() < self._token_expires_at:
+            now = time.monotonic()
+            if (
+                not force_refresh
+                and self._tenant_token
+                and self._tenant_token != stale_token
+                and now < self._token_expires_at
+            ):
                 return self._tenant_token
+            if force_refresh or (stale_token is not None and self._tenant_token == stale_token):
+                self._tenant_token = ""
+                self._token_expires_at = 0.0
             http = self._ensure_http_client()
             url = f"{self._resolve_base_url()}/open-apis/auth/v3/tenant_access_token/internal"
             resp = await http.post(
@@ -453,7 +622,9 @@ class FeishuTransport:
                 code = payload.get("code", resp.status_code) if isinstance(payload, dict) else resp.status_code
                 msg = payload.get("msg", "failed to obtain tenant_access_token") if isinstance(payload, dict) else "auth error"
                 raise RuntimeError(f"Feishu tenant_access_token error {code}: {msg}")
-            expire_s = int(payload.get("expire", 7200) or 7200)
+            expire_s = _coerce_int_code(payload.get("expire") if isinstance(payload, dict) else None, 7200)
+            if expire_s <= 0:
+                expire_s = 7200
             self._tenant_token = token
             self._token_expires_at = time.monotonic() + max(60, expire_s - 300)
             return token
@@ -462,6 +633,7 @@ class FeishuTransport:
         """Close the persistent httpx AsyncClient pool."""
         http = self._http_client
         self._http_client = None
+        self._http_client_loop = None
         if http is not None and not self._custom_http_client and not getattr(http, "is_closed", False):
             try:
                 await http.aclose()
@@ -470,11 +642,12 @@ class FeishuTransport:
 
     @staticmethod
     def _format_uri(uri: str, paths: Optional[dict[str, str]]) -> str:
-        resolved = uri
-        if paths:
-            for k, v in paths.items():
-                resolved = resolved.replace(f":{k}", quote(str(v), safe=""))
-        return resolved
+        if not paths:
+            return uri
+        return _URI_PARAM_RE.sub(
+            lambda m: quote(str(paths[m.group(1)]), safe="") if m.group(1) in paths else m.group(0),
+            uri,
+        )
 
     async def _request_json_pooled(
         self,
@@ -486,41 +659,48 @@ class FeishuTransport:
         queries: Optional[list[tuple[str, str]]] = None,
     ) -> FeishuApiResult:
         url = f"{self._resolve_base_url()}{self._format_uri(uri, paths)}"
+        method_upper = method.upper()
         http = self._ensure_http_client()
-        token_refreshed = False
+        did_refresh_token = False
+        stale_token: Optional[str] = None
         rate_retries = 0
+        protocol_retried = False
         while True:
-            token = await self._get_tenant_access_token(force_refresh=token_refreshed)
-            resp = await http.request(
-                method.upper(),
-                url,
-                headers={"Authorization": f"Bearer {token}"},
-                params=queries or None,
-                json=body,
-            )
+            token = await self._get_tenant_access_token(stale_token=stale_token)
+            stale_token = None
+            try:
+                resp = await http.request(
+                    method_upper,
+                    url,
+                    headers={"Authorization": f"Bearer {token}"},
+                    params=queries or None,
+                    json=body,
+                )
+            except Exception as exc:
+                if method_upper == "GET" and not protocol_retried and _is_remote_protocol_error(exc):
+                    protocol_retried = True
+                    continue
+                raise
             try:
                 payload = resp.json() if resp.content else {}
             except (TypeError, ValueError):
                 payload = {}
             if not isinstance(payload, dict):
                 payload = {}
-            code = int(payload.get("code", 0 if 200 <= resp.status_code < 300 else resp.status_code) or 0)
+            http_ok = 200 <= resp.status_code < 300
+            code = _coerce_int_code(payload.get("code"), 0 if http_ok else resp.status_code)
+            if not http_ok and code == 0:
+                code = resp.status_code
             msg = str(payload.get("msg") or "")
             # Refresh expired/invalid tenant token once automatically.
-            if not token_refreshed and code in {99991663, 99991668, 99991661}:
-                token_refreshed = True
+            if not did_refresh_token and code in _TOKEN_INVALID_CODES:
+                did_refresh_token = True
+                stale_token = token
                 continue
             # Bounded backoff retry on HTTP 429 or Feishu frequency limit 99991400.
             if (resp.status_code == 429 or code == 99991400) and rate_retries < _RATE_LIMIT_MAX_RETRIES:
                 rate_retries += 1
-                retry_after_hdr = str(resp.headers.get("retry-after") or "").strip()
-                delay_s = 0.5 * rate_retries
-                if retry_after_hdr:
-                    try:
-                        delay_s = max(0.05, min(float(retry_after_hdr), _RATE_LIMIT_MAX_DELAY_S))
-                    except ValueError:
-                        pass
-                await asyncio.sleep(delay_s)
+                await asyncio.sleep(_parse_retry_after_delay(resp.headers, rate_retries))
                 continue
             data = payload.get("data")
             if not isinstance(data, dict):
@@ -528,8 +708,137 @@ class FeishuTransport:
             if "bot" in payload and isinstance(payload["bot"], dict) and "bot" not in data:
                 data["bot"] = payload["bot"]
             log_id = str(resp.headers.get("x-tt-logid") or "")
-            ok = code == 0 and 200 <= resp.status_code < 300
+            ok = code == 0 and http_ok
             return FeishuApiResult(ok=ok, code=code, msg=msg, data=data, log_id=log_id)
+
+    async def stream_message_resource(
+        self,
+        message_id: str,
+        file_key: str,
+        *,
+        resource_type: str = "image",
+        max_bytes: int = 0,
+        on_size_check: Optional[Callable[[int], None]] = None,
+    ) -> Optional[bytes]:
+        """Stream GET /open-apis/im/v1/messages/:message_id/resources/:file_key with bounded memory."""
+        url = (
+            f"{self._resolve_base_url()}"
+            f"{self._format_uri('/open-apis/im/v1/messages/:message_id/resources/:file_key', {'message_id': message_id, 'file_key': file_key})}"
+        )
+        http = self._ensure_http_client()
+        did_refresh_token = False
+        stale_token: Optional[str] = None
+        rate_retries = 0
+        protocol_retried = False
+        stream_kwargs: dict[str, Any] = {}
+        if not self._custom_http_client:
+            import httpx
+
+            stream_kwargs["timeout"] = httpx.Timeout(DEFAULT_SDK_TIMEOUT_S, connect=5.0)
+        while True:
+            token = await self._get_tenant_access_token(stale_token=stale_token)
+            stale_token = None
+            try:
+                async with http.stream(
+                    "GET",
+                    url,
+                    headers={"Authorization": f"Bearer {token}"},
+                    params={"type": resource_type},
+                    **stream_kwargs,
+                ) as resp:
+                    status = resp.status_code
+                    if status == 429 and rate_retries < _RATE_LIMIT_MAX_RETRIES:
+                        rate_retries += 1
+                        await asyncio.sleep(_parse_retry_after_delay(resp.headers, rate_retries))
+                        continue
+                    if status < 200 or status >= 300:
+                        raw_err = await resp.aread()
+                        try:
+                            err_payload = json.loads(raw_err.decode("utf-8", errors="replace")) if raw_err else {}
+                        except (TypeError, ValueError):
+                            err_payload = {}
+                        if not isinstance(err_payload, dict):
+                            err_payload = {}
+                        err_code = _coerce_int_code(err_payload.get("code"), status)
+                        if err_code == 0:
+                            err_code = status
+                        if not did_refresh_token and err_code in _TOKEN_INVALID_CODES:
+                            did_refresh_token = True
+                            stale_token = token
+                            continue
+                        if err_code == 99991400 and rate_retries < _RATE_LIMIT_MAX_RETRIES:
+                            rate_retries += 1
+                            await asyncio.sleep(_parse_retry_after_delay(resp.headers, rate_retries))
+                            continue
+                        logger.warning(
+                            "[feishu_card2] Failed to download resource %s (%s): code=%s msg=%s",
+                            file_key,
+                            resource_type,
+                            err_code,
+                            err_payload.get("msg"),
+                        )
+                        return None
+
+                    cl_hdr = str(resp.headers.get("content-length") or "").strip()
+                    if cl_hdr:
+                        try:
+                            declared = int(cl_hdr)
+                        except ValueError:
+                            declared = 0
+                        if declared > 0:
+                            if on_size_check is not None:
+                                on_size_check(declared)
+                            if max_bytes > 0 and declared > max_bytes:
+                                raise ValueError(
+                                    f"Inbound {resource_type} exceeds {max_bytes} byte limit ({declared} bytes)"
+                                )
+
+                    ctype = str(resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    has_disposition = bool(resp.headers.get("content-disposition"))
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if max_bytes > 0 and len(buf) > max_bytes:
+                            if on_size_check is not None:
+                                on_size_check(len(buf))
+                            raise ValueError(
+                                f"Inbound {resource_type} exceeds {max_bytes} byte limit ({len(buf)} bytes)"
+                            )
+                    data = bytes(buf)
+                    if ctype == "application/json" and not has_disposition and data.startswith(b"{"):
+                        try:
+                            err_payload = json.loads(data.decode("utf-8", errors="replace"))
+                        except (TypeError, ValueError):
+                            err_payload = None
+                        if isinstance(err_payload, dict) and "code" in err_payload:
+                            err_code = _coerce_int_code(err_payload.get("code"), 0)
+                            if err_code != 0:
+                                if not did_refresh_token and err_code in _TOKEN_INVALID_CODES:
+                                    did_refresh_token = True
+                                    stale_token = token
+                                    continue
+                                if err_code == 99991400 and rate_retries < _RATE_LIMIT_MAX_RETRIES:
+                                    rate_retries += 1
+                                    await asyncio.sleep(_parse_retry_after_delay(resp.headers, rate_retries))
+                                    continue
+                                logger.warning(
+                                    "[feishu_card2] Failed to download resource %s (%s): code=%s msg=%s",
+                                    file_key,
+                                    resource_type,
+                                    err_code,
+                                    err_payload.get("msg"),
+                                )
+                                return None
+                    if on_size_check is not None:
+                        on_size_check(len(data))
+                    return data
+            except Exception as exc:
+                if not protocol_retried and _is_remote_protocol_error(exc):
+                    protocol_retried = True
+                    continue
+                raise
 
     async def request_json(
         self,
@@ -715,7 +1024,6 @@ class FeishuTransport:
         with self._lock:
             if self._ws_thread is not None and self._ws_thread.is_alive():
                 return
-            self._ws_stop_event.clear()
 
         lark = _import_lark()
         domain_url = resolve_lark_domain(self.domain, lark)
@@ -723,7 +1031,7 @@ class FeishuTransport:
         def _handle_msg_sync(data: Any) -> None:
             if main_loop.is_closed():
                 return
-            asyncio.run_coroutine_threadsafe(on_message(data), main_loop)
+            _schedule_threadsafe_coro(on_message(data), main_loop, "on_message")
 
         def _handle_card_sync(data: Any) -> Any:
             from lark_oapi.event.callback.model.p2_card_action_trigger import (
@@ -758,64 +1066,86 @@ class FeishuTransport:
             builder = builder.register_p2_card_action_trigger(_handle_card_sync)
         handler = builder.build()
 
-        ws_client = _build_isolated_ws_client(
-            lark,
-            app_id=self.app_id,
-            app_secret=self.app_secret,
-            event_handler=handler,
-            log_level=lark.LogLevel.WARNING,
-            domain=domain_url,
-            auto_reconnect=True,
-        )
-        self._ws_client = ws_client
+        with self._lock:
+            if self._ws_thread is not None and self._ws_thread.is_alive():
+                return
+            stop_event = threading.Event()
+            self._ws_stop_event = stop_event
+            ws_client = _build_isolated_ws_client(
+                lark,
+                app_id=self.app_id,
+                app_secret=self.app_secret,
+                event_handler=handler,
+                log_level=lark.LogLevel.WARNING,
+                domain=domain_url,
+                auto_reconnect=True,
+                stop_event=stop_event,
+            )
+            self._ws_client = ws_client
 
-        def _run_ws() -> None:
-            ws_loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(ws_loop)
-            self._ws_loop = ws_loop
-            ws_client.bind_loop(ws_loop)
-            exit_exc: Optional[BaseException] = None
-            try:
-                ws_client.start()
-            except Exception as exc:
-                exit_exc = exc
-                if not self._ws_stop_event.is_set():
-                    logger.warning("Feishu WS client stopped with error: %s", exc)
-            finally:
+            def _run_ws() -> None:
+                if stop_event.is_set():
+                    return
+                ws_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(ws_loop)
+                with self._lock:
+                    if stop_event.is_set() or self._ws_client is not ws_client:
+                        ws_loop.close()
+                        return
+                    self._ws_loop = ws_loop
+                ws_client.bind_loop(ws_loop)
+                exit_exc: Optional[BaseException] = None
                 try:
-                    pending = [t for t in asyncio.all_tasks(ws_loop) if not t.done()]
-                    for task in pending:
-                        task.cancel()
-                    if pending and not ws_loop.is_closed():
-                        ws_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-                except Exception:
-                    pass
-                try:
-                    ws_loop.close()
-                except Exception:
-                    pass
-                if not self._ws_stop_event.is_set() and on_ws_exit is not None and not main_loop.is_closed():
+                    ws_client.start()
+                except Exception as exc:
+                    exit_exc = exc
+                    if not stop_event.is_set():
+                        logger.warning("Feishu WS client stopped with error: %s", exc)
+                finally:
                     try:
-                        if asyncio.iscoroutinefunction(on_ws_exit):
-                            asyncio.run_coroutine_threadsafe(on_ws_exit(exit_exc), main_loop)
-                        else:
-                            def _dispatch_exit() -> None:
-                                res = on_ws_exit(exit_exc)
-                                if asyncio.iscoroutine(res):
-                                    main_loop.create_task(res)
-                            main_loop.call_soon_threadsafe(_dispatch_exit)
-                    except Exception as cb_exc:
-                        logger.debug("Failed dispatching on_ws_exit callback: %s", cb_exc)
+                        pending = [t for t in asyncio.all_tasks(ws_loop) if not t.done()]
+                        for task in pending:
+                            task.cancel()
+                        if pending and not ws_loop.is_closed():
+                            ws_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                    except Exception:
+                        pass
+                    try:
+                        ws_loop.close()
+                    except Exception:
+                        pass
+                    with self._lock:
+                        if self._ws_loop is ws_loop:
+                            self._ws_loop = None
+                        if self._ws_client is ws_client:
+                            self._ws_client = None
+                    if not stop_event.is_set() and on_ws_exit is not None and not main_loop.is_closed():
+                        try:
+                            if asyncio.iscoroutinefunction(on_ws_exit):
+                                _schedule_threadsafe_coro(on_ws_exit(exit_exc), main_loop, "on_ws_exit")
+                            else:
+                                def _dispatch_exit() -> None:
+                                    res = on_ws_exit(exit_exc)
+                                    if asyncio.iscoroutine(res):
+                                        main_loop.create_task(res)
+                                main_loop.call_soon_threadsafe(_dispatch_exit)
+                        except Exception as cb_exc:
+                            logger.debug("Failed dispatching on_ws_exit callback: %s", cb_exc)
 
-        thread = threading.Thread(target=_run_ws, name=f"feishu-card2-ws-{self.app_id[:8]}", daemon=True)
-        self._ws_thread = thread
-        thread.start()
+            thread = threading.Thread(target=_run_ws, name=f"feishu-card2-ws-{self.app_id[:8]}", daemon=True)
+            self._ws_thread = thread
+            thread.start()
 
     def stop_ws(self) -> None:
         """Signal the background WS client to stop cleanly."""
-        self._ws_stop_event.set()
-        ws_client = self._ws_client
-        ws_loop = self._ws_loop
+        with self._lock:
+            self._ws_stop_event.set()
+            ws_client = self._ws_client
+            ws_loop = self._ws_loop
+            ws_thread = self._ws_thread
+            self._ws_thread = None
+            self._ws_client = None
+            self._ws_loop = None
         if ws_client is not None:
             try:
                 setattr(ws_client, "_auto_reconnect", False)
@@ -829,12 +1159,19 @@ class FeishuTransport:
                 except Exception:
                     pass
         if ws_loop is not None and not ws_loop.is_closed():
+            request_stop_fn = getattr(ws_client, "request_stop", None) if ws_client is not None else None
             try:
-                ws_loop.call_soon_threadsafe(ws_loop.stop)
+                if callable(request_stop_fn):
+                    ws_loop.call_soon_threadsafe(request_stop_fn)
+                else:
+                    ws_loop.call_soon_threadsafe(ws_loop.stop)
             except Exception:
                 pass
-        if self._ws_thread is not None and self._ws_thread.is_alive():
-            self._ws_thread.join(timeout=2.0)
-        self._ws_thread = None
-        self._ws_client = None
-        self._ws_loop = None
+        if ws_thread is not None and ws_thread.is_alive():
+            ws_thread.join(timeout=2.0)
+            if ws_thread.is_alive() and ws_loop is not None and not ws_loop.is_closed():
+                try:
+                    ws_loop.call_soon_threadsafe(ws_loop.stop)
+                except Exception:
+                    pass
+                ws_thread.join(timeout=0.5)

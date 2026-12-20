@@ -22,7 +22,7 @@ MERGE_FORWARD_FALLBACK_TEXT = (
 INTERACTIVE_CARD_GENERIC_TEXT = "[interactive card]"
 INTERACTIVE_CARD_UNAVAILABLE_TEXT = "[interactive card (content unavailable)]"
 
-_MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+\s*")
+_MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+[ \t]*")
 _CARD_MAX_DEPTH = 6
 
 
@@ -99,23 +99,37 @@ def _build_mention_replacements(mentions: Any) -> dict[str, str]:
 
 
 def _replace_mentions(text: str, mention_map: dict[str, str]) -> str:
-    out = text
-    for key in sorted(mention_map, key=len, reverse=True):
-        out = out.replace(key, mention_map[key])
-    return _MENTION_PLACEHOLDER_RE.sub("", out).strip()
+    if not text:
+        return ""
+    if mention_map:
+        keys_pattern = "|".join(re.escape(key) for key in sorted(mention_map, key=len, reverse=True))
+        pattern = re.compile(f"{keys_pattern}|@_user_\\d+[ \\t]*")
+        return pattern.sub(lambda m: mention_map.get(m.group(0), ""), text).strip()
+    return _MENTION_PLACEHOLDER_RE.sub("", text).strip()
 
 
-def _extract_text_obj(val: Any) -> str:
+def _extract_text_obj(val: Any, depth: int = 0) -> str:
+    if depth > 6 or val is None or isinstance(val, bool):
+        return ""
     if isinstance(val, str):
         return val.strip()
+    if isinstance(val, (int, float)):
+        return str(val).strip()
     if isinstance(val, dict):
-        return str(val.get("content") or val.get("text") or "").strip()
+        for key in ("content", "text"):
+            inner = val.get(key)
+            if inner is not None:
+                extracted = _extract_text_obj(inner, depth + 1)
+                if extracted:
+                    return extracted
     return ""
 
 
 _AST_BLOCK_TAGS = frozenset(
     {"p", "paragraph", "ul", "ol", "li", "blockquote", "heading", "h1", "h2", "h3", "h4", "h5", "h6", "code_block", "hr", "table", "div"}
 )
+_AST_INLINE_CONTAINER_TAGS = frozenset({"markdown"}) | _AST_BLOCK_TAGS
+_AST_INLINE_WRAPPER_TAGS = frozenset({"strong", "em", "b", "i", "span", "del", "s", "u"})
 
 
 def _extract_inline_row_text(row: list[Any], *, include_images: bool = True) -> str:
@@ -218,7 +232,7 @@ def _extract_raw_card_ast_node(node: Any, depth: int = 0) -> str:
         content = str(prop.get("content") or prop.get("text") or "")
         return f"`{content}`" if content else ""
     if tag in {"plain_text", "lark_md", "text"}:
-        return str(prop.get("content") or prop.get("text") or node.get("content") or "")
+        return str(prop.get("content") or prop.get("text") or node.get("content") or node.get("text") or "")
     if tag in {"a", "link"}:
         label = str(prop.get("content") or prop.get("text") or "").strip()
         href = str(prop.get("href") or prop.get("url") or "").strip()
@@ -244,13 +258,23 @@ def _extract_raw_card_ast_node(node: Any, depth: int = 0) -> str:
             code = "".join(_extract_raw_card_ast_node(sub, depth + 1) for sub in sub_elements)
         return f"\n```{lang}\n{code}\n```\n" if code else ""
 
-    if tag == "markdown" and isinstance(sub_elements, list):
+    if tag in _AST_INLINE_WRAPPER_TAGS and isinstance(sub_elements, list):
+        return "".join(_extract_raw_card_ast_node(sub, depth + 1) for sub in sub_elements)
+
+    if tag in _AST_INLINE_CONTAINER_TAGS and isinstance(sub_elements, list):
+        container_parts: list[str] = []
+        prop_text = _extract_text_obj(prop.get("text")) or _extract_text_obj(prop.get("content"))
+        if prop_text:
+            container_parts.append(prop_text)
         has_block = any(
             isinstance(sub, dict) and str(sub.get("tag") or "").lower() in _AST_BLOCK_TAGS
             for sub in sub_elements
         )
         if not has_block:
-            return "".join(_extract_raw_card_ast_node(sub, depth + 1) for sub in sub_elements).strip()
+            rendered_inline = "".join(_extract_raw_card_ast_node(sub, depth + 1) for sub in sub_elements).strip()
+            if rendered_inline:
+                container_parts.append(rendered_inline)
+            return "\n".join(container_parts).strip()
         chunks: list[str] = []
         inline_buf: list[str] = []
         for sub in sub_elements:
@@ -271,7 +295,9 @@ def _extract_raw_card_ast_node(node: Any, depth: int = 0) -> str:
             inline_text = "".join(inline_buf).strip()
             if inline_text:
                 chunks.append(inline_text)
-        return "\n".join(chunks).strip()
+        if chunks:
+            container_parts.append("\n".join(chunks).strip())
+        return "\n".join(container_parts).strip()
 
     parts: list[str] = []
     if tag == "collapsible_panel":
@@ -281,7 +307,7 @@ def _extract_raw_card_ast_node(node: Any, depth: int = 0) -> str:
             if ht:
                 parts.append(ht)
 
-    prop_text = _extract_text_obj(prop.get("text")) or str(prop.get("content") or "").strip()
+    prop_text = _extract_text_obj(prop.get("text")) or _extract_text_obj(prop.get("content"))
     if prop_text:
         parts.append(prop_text)
 
@@ -479,10 +505,24 @@ def extract_interactive_card_text(raw_content: str) -> str:
 _extract_interactive_card_text = extract_interactive_card_text
 
 
+def _call_post_parser(
+    post_parser: Callable[..., tuple[str, list[str]]],
+    raw_content: str,
+    lang: Optional[str] = None,
+) -> tuple[str, list[str]]:
+    if lang is not None:
+        try:
+            return post_parser(raw_content, lang=lang)
+        except TypeError:
+            pass
+    return post_parser(raw_content)
+
+
 def _extract_child_text(
     item: Any,
     *,
     post_parser: Callable[[str], tuple[str, list[str]]],
+    lang: Optional[str] = None,
 ) -> str:
     if bool(_field(item, "deleted")):
         return "[deleted message]"
@@ -516,9 +556,9 @@ def _extract_child_text(
         return _replace_mentions(raw_text, mention_map).strip()
 
     if msg_type == "post":
-        text, img_keys = post_parser(raw_content)
+        text, img_keys = _call_post_parser(post_parser, raw_content, lang=lang)
         text = _replace_mentions(text, mention_map) if text else ""
-        resources = _walk_post_resources(raw_content)
+        resources = _walk_post_resources(raw_content, lang=lang)
         unique_imgs: list[str] = []
         seen_imgs: set[str] = set()
         for k in [str(x).strip() for x in img_keys] + [k for t, k, _n in resources if t == "image"]:
@@ -534,7 +574,7 @@ def _extract_child_text(
         for t, _k, fname in resources:
             if t == "file":
                 markers.append(f"[file: {fname}]" if fname else "[file]")
-        for folder_name in _extract_post_folders(raw_content):
+        for folder_name in _extract_post_folders(raw_content, lang=lang):
             markers.append(f"[folder: {folder_name}]" if folder_name else "[folder]")
         if markers:
             marker = " ".join(markers)
@@ -584,7 +624,7 @@ def _fmt_ms(val: Any) -> str:
         return ""
     try:
         ts = int(val) if isinstance(val, (int, float)) else int(str(val).strip())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return ""
     if ts <= 0:
         return ""
@@ -619,8 +659,10 @@ def describe_other_message(msg_type: str, raw_content: str) -> str:
             place = f"{loc_name}, {address}"
         else:
             place = loc_name or address
-        lat = str(p.get("latitude") or "").strip()
-        lng = str(p.get("longitude") or "").strip()
+        raw_lat = p.get("latitude")
+        raw_lng = p.get("longitude")
+        lat = "" if raw_lat is None or isinstance(raw_lat, bool) else str(raw_lat).strip()
+        lng = "" if raw_lng is None or isinstance(raw_lng, bool) else str(raw_lng).strip()
         coords = f"{lat}, {lng}" if lat and lng else ""
         if place and coords:
             return f"[location: {place} ({coords})]"
@@ -634,8 +676,8 @@ def describe_other_message(msg_type: str, raw_content: str) -> str:
         if template:
             def _join_names(val: Any) -> str:
                 if isinstance(val, list):
-                    return ", ".join(str(x).strip() for x in val if str(x).strip())
-                return str(val or "").strip()
+                    return ", ".join(str(x).strip() for x in val if x is not None and str(x).strip())
+                return "" if val is None else str(val).strip()
 
             rendered = template
             rendered = rendered.replace("{from_user}", _join_names(p.get("from_user")))
@@ -722,6 +764,18 @@ def describe_other_message(msg_type: str, raw_content: str) -> str:
     return f"[{t} message]"
 
 
+def _has_post_body_content(obj: dict[str, Any]) -> bool:
+    if not obj:
+        return False
+    for key in ("title", "content", "content_v2", "files"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+        if isinstance(val, (list, dict)) and len(val) > 0:
+            return True
+    return False
+
+
 def resolve_post_body(payload: dict[str, Any], *, lang: Optional[str] = None) -> dict[str, Any]:
     """Select the primary locale body of a Feishu ``post`` payload."""
     if isinstance(payload.get("content"), list):
@@ -731,17 +785,29 @@ def resolve_post_body(payload: dict[str, Any], *, lang: Optional[str] = None) ->
         locale_order = ("en_us", "zh_cn", "ja_jp")
     else:
         locale_order = ("zh_cn", "en_us", "ja_jp")
+    first_empty_dict: Optional[dict[str, Any]] = None
     for locale_key in locale_order:
         candidate = payload.get(locale_key)
         if isinstance(candidate, dict):
-            return candidate
+            if _has_post_body_content(candidate):
+                return candidate
+            if first_empty_dict is None:
+                first_empty_dict = candidate
     if isinstance(payload.get("content_v2"), list):
         return payload
+    first_populated = next(
+        (v for v in payload.values() if isinstance(v, dict) and _has_post_body_content(v)),
+        None,
+    )
+    if first_populated is not None:
+        return first_populated
     first_dict = next(
         (v for v in payload.values() if isinstance(v, dict) and any(k in v for k in ("content", "content_v2", "files"))),
         None,
     )
-    return first_dict if first_dict is not None else payload
+    if first_dict is not None:
+        return first_dict
+    return first_empty_dict if first_empty_dict is not None else payload
 
 
 def _walk_post_scope(
@@ -843,6 +909,7 @@ def _extract_child_media(
     item: Any,
     *,
     post_parser: Callable[[str], tuple[str, list[str]]],
+    lang: Optional[str] = None,
 ) -> list[MergeForwardMediaItem]:
     """Downloadable resources (image/file/audio/video) of a child; deleted/other types yield none."""
     if bool(_field(item, "deleted")):
@@ -858,9 +925,9 @@ def _extract_child_media(
     cid = str(_field(item, "message_id") or "").strip()
     out: list[MergeForwardMediaItem] = []
     if msg_type == "post":
-        _t, img_keys = post_parser(raw)
+        _t, img_keys = _call_post_parser(post_parser, raw, lang=lang)
         seen: set[tuple[str, str]] = set()
-        resources = [("image", str(k).strip(), None) for k in img_keys] + _walk_post_resources(raw)
+        resources = [("image", str(k).strip(), None) for k in img_keys] + _walk_post_resources(raw, lang=lang)
         for kind, k, name in resources:
             if k and (kind, k) not in seen:
                 seen.add((kind, k))
@@ -898,11 +965,12 @@ def format_merge_forward_items(
     post_parser: Callable[[str], tuple[str, list[str]]],
     max_chars: int = MERGE_FORWARD_MAX_CHARS,
     max_depth: int = MERGE_FORWARD_MAX_DEPTH,
+    lang: Optional[str] = None,
 ) -> Optional[str]:
     """Build an indented plain-text transcript from ``im.v1.message.get`` items."""
     return expand_merge_forward_items(
         items, root_message_id, post_parser=post_parser,
-        max_chars=max_chars, max_depth=max_depth, max_media=0,
+        max_chars=max_chars, max_depth=max_depth, max_media=0, lang=lang,
     ).transcript
 
 
@@ -914,6 +982,7 @@ def expand_merge_forward_items(
     max_chars: int = MERGE_FORWARD_MAX_CHARS,
     max_depth: int = MERGE_FORWARD_MAX_DEPTH,
     max_media: int = MERGE_FORWARD_MAX_MEDIA,
+    lang: Optional[str] = None,
 ) -> MergeForwardExpansion:
     """Transcript plus downloadable media (capped by ``max_media``; 0 = don't collect)."""
     empty = MergeForwardExpansion(None, [])
@@ -923,7 +992,8 @@ def expand_merge_forward_items(
     children_by_parent: dict[str, list[Any]] = {}
     for item in items:
         parent_id = str(_field(item, "upper_message_id") or "").strip()
-        if parent_id:
+        item_id = str(_field(item, "message_id") or "").strip()
+        if parent_id and parent_id != item_id:
             children_by_parent.setdefault(parent_id, []).append(item)
 
     if root_message_id not in children_by_parent:
@@ -940,23 +1010,33 @@ def expand_merge_forward_items(
     media: list[MergeForwardMediaItem] = []
     seen_media: set[tuple[str, str]] = set()
     omitted = 0
-    transcript = ""
+    parts: list[str] = []
+    transcript_len = 0
     truncated = False
+    truncated_text: Optional[str] = None
 
     def _append_entry(raw_entry: str, depth: int) -> bool:
-        nonlocal transcript, truncated
+        nonlocal transcript_len, truncated, truncated_text
         indent = "  " * depth
         formatted = indent + raw_entry.replace("\n", f"\n{indent}") if indent else raw_entry
-        candidate = f"{transcript}\n{formatted}" if transcript else f"{MERGE_FORWARD_HEADER}\n{formatted}"
-        if len(candidate) > max_chars:
+        if not parts:
+            projected = len(MERGE_FORWARD_HEADER) + 1 + len(formatted)
+        else:
+            projected = transcript_len + 1 + len(formatted)
+        if projected > max_chars:
+            candidate = f"{MERGE_FORWARD_HEADER}\n{formatted}" if not parts else ("\n".join(parts) + "\n" + formatted)
             if max_chars >= len(MERGE_FORWARD_TRUNCATION_MARKER):
                 cutoff = max_chars - len(MERGE_FORWARD_TRUNCATION_MARKER)
-                transcript = candidate[:cutoff].rstrip() + MERGE_FORWARD_TRUNCATION_MARKER
+                truncated_text = candidate[:cutoff].rstrip() + MERGE_FORWARD_TRUNCATION_MARKER
             else:
-                transcript = candidate[:max_chars]
+                truncated_text = candidate[:max_chars]
             truncated = True
             return False
-        transcript = candidate
+        if not parts:
+            parts.append(MERGE_FORWARD_HEADER)
+            transcript_len = len(MERGE_FORWARD_HEADER)
+        parts.append(formatted)
+        transcript_len += 1 + len(formatted)
         return True
 
     def _walk(parent_id: str, depth: int) -> None:
@@ -986,24 +1066,25 @@ def expand_merge_forward_items(
                 _walk(child_id, depth + 1)
                 continue
 
-            body_text = _extract_child_text(item, post_parser=post_parser)
+            body_text = _extract_child_text(item, post_parser=post_parser, lang=lang)
             if not body_text:
                 continue
             entry = f"[{sender}] {body_text}" if sender else body_text
             if not _append_entry(entry, depth):
                 return
             if max_media > 0:
-                for m in _extract_child_media(item, post_parser=post_parser):
+                for m in _extract_child_media(item, post_parser=post_parser, lang=lang):
                     mk = (m.msg_type, m.file_key)
                     if mk in seen_media:
                         continue
+                    seen_media.add(mk)
                     if len(media) >= max_media:
                         omitted += 1
                         continue
-                    seen_media.add(mk)
                     media.append(m)
 
     _walk(root_message_id, 0)
+    transcript = truncated_text if truncated_text is not None else ("\n".join(parts) if parts else "")
     if omitted:
         logger.info(
             "[feishu_card2] Capped merge_forward media for %s at %d (omitted %d)",
@@ -1080,6 +1161,7 @@ async def fetch_merge_forward_expansion(
     post_parser: Callable[[str], tuple[str, list[str]]],
     max_chars: int = MERGE_FORWARD_MAX_CHARS,
     max_media: int = MERGE_FORWARD_MAX_MEDIA,
+    lang: Optional[str] = None,
 ) -> MergeForwardExpansion:
     """Fetch a ``merge_forward`` via REST; returns transcript and downloadable media."""
     empty = MergeForwardExpansion(None, [])
@@ -1087,7 +1169,7 @@ async def fetch_merge_forward_expansion(
     if not items:
         return empty
     return expand_merge_forward_items(
-        items, message_id, post_parser=post_parser, max_chars=max_chars, max_media=max_media,
+        items, message_id, post_parser=post_parser, max_chars=max_chars, max_media=max_media, lang=lang,
     )
 
 
@@ -1097,10 +1179,11 @@ async def fetch_merge_forward_text(
     *,
     post_parser: Callable[[str], tuple[str, list[str]]],
     max_chars: int = MERGE_FORWARD_MAX_CHARS,
+    lang: Optional[str] = None,
 ) -> Optional[str]:
     """Fetch and transcribe a ``merge_forward`` message via Feishu REST ``im.v1.message.get``."""
     return (
         await fetch_merge_forward_expansion(
-            transport, message_id, post_parser=post_parser, max_chars=max_chars, max_media=0
+            transport, message_id, post_parser=post_parser, max_chars=max_chars, max_media=0, lang=lang,
         )
     ).transcript
