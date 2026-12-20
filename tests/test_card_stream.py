@@ -28,10 +28,12 @@ from hermes_feishu_card2.card_stream import (  # noqa: E402
     ERR_CARD_PERMISSION_OR_LIMIT,
     ERR_SEQUENCE_CONFLICT,
     ERR_STREAM_TIMEOUT_CLOSED,
+    VIRTUAL_PROGRESS_MSG_PREFIX,
     CardStreamSession,
     StreamState,
     _apply_thinking_cap,
     _format_tool_preview,
+    _is_progress_overlay_block,
     _strip_tool_progress_overlay,
 )
 from hermes_feishu_card2.transport import FeishuApiResult  # noqa: E402
@@ -1535,6 +1537,162 @@ class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(batch_swaps[0][0]["action"], "delete_elements")
         self.assertEqual(batch_swaps[0][1]["action"], "add_elements")
         self.assertFalse(batch_swaps[0][1]["params"]["elements"][0]["expanded"])
+
+    async def test_progress_overlay_strips_repeat_counter_lines_and_bare_terminal_continuations(self) -> None:
+        # Repeat counter lines emitted by Hermes _append_progress_repeat_count after fenced terminal blocks
+        repeat_overlay = (
+            "💻 terminal\n"
+            "```\n"
+            "cd /home/ubuntu/.hermes/hermes-agent ...\n"
+            "```\n"
+            "```\n"
+            "cd /home/ubuntu/.hermes/hermes-agent ...\n"
+            "```\n"
+            "(×2)\n"
+            "```\n"
+            "cd /home/ubuntu/.hermes/hermes-agent ...\n"
+            "```\n"
+            "(×3)"
+        )
+        self.assertTrue(_is_progress_overlay_block(repeat_overlay))
+        self.assertEqual(_strip_tool_progress_overlay(repeat_overlay), "")
+        self.assertEqual(
+            _strip_tool_progress_overlay(f"正在排查更新状态\n\n---\n{repeat_overlay}"),
+            "正在排查更新状态",
+        )
+
+        # Standalone repeat counter without a preceding closed code block must NOT be mistaken for overlay
+        self.assertFalse(_is_progress_overlay_block("(×2)"))
+
+        # Headerless consecutive terminal blocks (emitted when Hermes last_was_terminal_block=True)
+        bare_terminal_blocks = (
+            "```\n"
+            "cd /home/ubuntu/.hermes/hermes-agent ...\n"
+            "```\n"
+            "(×4)\n"
+            "```\n"
+            "systemctl --user list-units 'hermes*'...\n"
+            "```"
+        )
+        # Without opt-in, ordinary bare code blocks are never stripped
+        self.assertFalse(_is_progress_overlay_block(bare_terminal_blocks))
+        # With opt-in (active terminal tool turn), bare headerless fences ARE stripped
+        self.assertTrue(_is_progress_overlay_block(bare_terminal_blocks, allow_bare_code_blocks=True))
+        self.assertEqual(_strip_tool_progress_overlay(bare_terminal_blocks, allow_bare_code_blocks=True), "")
+        # Language-tagged fences (e.g. ```python) are NOT Hermes terminal overlays and must stay untouched
+        tagged_code = "```python\nprint('hello')\n```"
+        self.assertFalse(_is_progress_overlay_block(tagged_code, allow_bare_code_blocks=True))
+        self.assertEqual(_strip_tool_progress_overlay(tagged_code, allow_bare_code_blocks=True), tagged_code)
+
+        # End-to-end streaming session: repeat-counted & bare terminal overlays stay out of md_body,
+        # while a real final answer (even a bare code block) is still delivered on finalize=True.
+        tr = FakeCardKitTransport()
+        session = CardStreamSession(
+            transport=tr,
+            chat_id="oc_repeat_overlay",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+        )
+        await session.record_tool_start("terminal", {"command": "cd /home/ubuntu/.hermes/hermes-agent && git status"})
+        await session.handle_frame(f"{repeat_overlay} ▉", finalize=False)
+        await session.handle_frame(f"{bare_terminal_blocks} ▉", finalize=False)
+        body_puts = [
+            c for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "md_body"
+        ]
+        self.assertEqual(body_puts, [])
+
+        final_code = "```\nv1.0.8\n```"
+        await session.handle_frame(final_code, finalize=True)
+        body_puts = [
+            c for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "md_body"
+        ]
+        self.assertEqual(body_puts[-1]["body"]["content"], final_code)
+
+        # Adapter.send() suppresses non-notify bare terminal progress while an active terminal stream runs,
+        # but never suppresses a notify=True final send.
+        tr_adapter = FakeCardKitTransport()
+        cfg = PlatformConfig(enabled=True, extra={"app_id": "cli_ov", "app_secret": "sec_ov"})
+        adapter = FeishuCard2Adapter(cfg, get_plugin_config=lambda _k, d=None: d, transport=tr_adapter)
+        await adapter.send_stream_frame("", finalize=False, chat_id="oc_ov")
+        active_sess = adapter._stream_manager._sessions[("oc_ov", "")]
+        await active_sess.record_tool_start("terminal", {"command": "ls"})
+
+        suppressed = await adapter.send("oc_ov", bare_terminal_blocks)
+        self.assertTrue(suppressed.success)
+        self.assertTrue((suppressed.message_id or "").startswith(VIRTUAL_PROGRESS_MSG_PREFIX))
+
+        final_res = await adapter.send("oc_ov", "```\nreal final output\n```", metadata={"notify": True})
+        self.assertTrue(final_res.success)
+        self.assertFalse((final_res.message_id or "").startswith(VIRTUAL_PROGRESS_MSG_PREFIX))
+        await adapter._stream_manager.close_all()
+
+    async def test_cardkit_request_retries_transient_5xx_and_429(self) -> None:
+        async def _no_sleep(_delay: float) -> None:
+            return None
+
+        # Two transient 502 responses followed by 200 OK must recover in-place without falling back to static
+        tr = FakeCardKitTransport()
+        tr.next_put_codes = [502, 502]
+        session = CardStreamSession(
+            transport=tr,
+            chat_id="oc_502_recover",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+        )
+        with patch("hermes_feishu_card2.card_stream.asyncio.sleep", side_effect=_no_sleep):
+            ok = await session.handle_frame("Recovered after 502", finalize=False)
+            self.assertTrue(ok)
+            self.assertEqual(session.state, StreamState.STREAMING)
+            self.assertFalse(session._used_fallback_static)
+            fin_ok = await session.handle_frame("Recovered after 502!", finalize=True)
+            self.assertTrue(fin_ok)
+            self.assertFalse(session._used_fallback_static)
+
+        body_puts = [
+            c for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "md_body"
+        ]
+        # 2 failed 502 attempts + 1 succeeded attempt for interim + 1 succeeded attempt for finalize
+        self.assertEqual(len(body_puts), 4)
+
+        # Persistent 502 (3 consecutive failures > max 2 retries) still degrades cleanly to static fallback
+        tr_fail = FakeCardKitTransport()
+        tr_fail.next_put_codes = [502, 502, 502]
+        session_fail = CardStreamSession(
+            transport=tr_fail,
+            chat_id="oc_502_exhaust",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+        )
+        with patch("hermes_feishu_card2.card_stream.asyncio.sleep", side_effect=_no_sleep):
+            ok = await session_fail.handle_frame("Will fallback", finalize=False)
+            self.assertFalse(ok)
+            self.assertEqual(session_fail.state, StreamState.FALLBACK_STATIC)
+            await session_fail.handle_frame("Will fallback", finalize=True)
+            self.assertTrue(session_fail._used_fallback_static)
+
+        # Transient 503/429 on panel batch_update also recovers cleanly
+        tr_503 = FakeCardKitTransport()
+        tr_503.next_put_codes = [503, 429]
+        session_503 = CardStreamSession(
+            transport=tr_503,
+            chat_id="oc_503_429_recover",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+        )
+        with patch("hermes_feishu_card2.card_stream.asyncio.sleep", side_effect=_no_sleep):
+            ok = await session_503.handle_frame("Recovered after 503 and 429", finalize=False)
+            self.assertTrue(ok)
+            self.assertEqual(session_503.state, StreamState.STREAMING)
 
 
 if __name__ == "__main__":

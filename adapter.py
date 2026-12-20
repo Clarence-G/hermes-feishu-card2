@@ -820,8 +820,17 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if (
             not isinstance(explicit_card, str)
             and self.behavior_settings.show_tool_timeline
-            and _is_progress_overlay_block(content or "")
             and self._stream_manager.has_active_session(chat_id, thread_id=thread_id)
+            and _is_progress_overlay_block(
+                content or "",
+                allow_bare_code_blocks=(
+                    not meta.get("notify")
+                    and self._stream_manager.has_active_terminal_session(
+                        chat_id,
+                        thread_id=thread_id,
+                    )
+                ),
+            )
         ):
             return SendResult(
                 success=True,

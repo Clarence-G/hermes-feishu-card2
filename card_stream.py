@@ -97,6 +97,10 @@ _PRIMARY_ARG_KEYS = (
 )
 
 _TRAILING_CURSORS = (" ▉", "▉", " ▍", "▍", " ▌", "▌", " ■", "■", " █", "█")
+_TRANSIENT_GATEWAY_CODES = frozenset({429, 502, 503, 504})
+_MAX_TRANSIENT_RETRIES = 2
+_TRANSIENT_RETRY_BASE_DELAY_S = 0.25
+_PROGRESS_REPEAT_LINE_RE = re.compile(r"^\([×x]\d+\)$")
 _TOOL_PROGRESS_LINE_RE = re.compile(
     r"^(?:[\U0001F100-\U0001FAFF\u2300-\u23FF\u2600-\u27BF])"
     r"\uFE0F?(?:\u200D[\U0001F100-\U0001FAFF\u2300-\u23FF\u2600-\u27BF]\uFE0F?)*\s+\S+"
@@ -382,28 +386,44 @@ def _format_stats_duration(seconds: float) -> str:
     return f"{remaining_seconds}s"
 
 
-def _is_progress_overlay_block(block: str) -> bool:
+def _is_progress_overlay_block(
+    block: str,
+    *,
+    allow_bare_code_blocks: bool = False,
+) -> bool:
     lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
     if not lines:
         return False
     in_fence = False
     saw_tool_header = False
+    saw_code_block = False
+    just_closed_fence = False
     for ln in lines:
         if ln.startswith("```"):
             if not in_fence:
                 if not saw_tool_header:
-                    return False
+                    # Consecutive Hermes terminal progress blocks omit the emoji header
+                    # and always emit bare ````` fences without a language tag.
+                    if not (allow_bare_code_blocks and ln == "```"):
+                        return False
                 in_fence = True
+                just_closed_fence = False
             else:
                 in_fence = False
+                saw_code_block = True
+                just_closed_fence = True
             continue
         if in_fence:
             continue
+        if just_closed_fence and _PROGRESS_REPEAT_LINE_RE.match(ln):
+            just_closed_fence = False
+            continue
+        just_closed_fence = False
         if _TOOL_PROGRESS_LINE_RE.match(ln):
             saw_tool_header = True
             continue
         return False
-    return saw_tool_header and not in_fence
+    return (saw_tool_header or (allow_bare_code_blocks and saw_code_block)) and not in_fence
 
 
 def _is_approval_boundary_text(text: str) -> bool:
@@ -422,16 +442,20 @@ def _is_streaming_mode_closed_error(res: Any) -> bool:
     return "streaming mode is closed" in msg
 
 
-def _strip_tool_progress_overlay(text: str) -> str:
+def _strip_tool_progress_overlay(
+    text: str,
+    *,
+    allow_bare_code_blocks: bool = False,
+) -> str:
     """Suppress temporary Gateway tool-progress overlay lines already tracked in thinking_panel."""
     if not text or not text.strip():
         return text
-    if _is_progress_overlay_block(text):
+    if _is_progress_overlay_block(text, allow_bare_code_blocks=allow_bare_code_blocks):
         return ""
     sep = "\n\n---\n"
     if sep in text:
         head, tail = text.rsplit(sep, 1)
-        if _is_progress_overlay_block(tail):
+        if _is_progress_overlay_block(tail, allow_bare_code_blocks=allow_bare_code_blocks):
             return head
     return text
 
@@ -516,6 +540,7 @@ class CardStreamSession:
         self._archived_all_tools: int = 0
         self._active_tools: dict[str, list[int]] = {}
         self._active_subagents: dict[str, int] = {}
+        self._seen_terminal_tool: bool = False
         self._status_notice: str = ""
         self._footer_note: str = ""
         # Footer stats (grey one-line turn summary, HFC/HLS style): computed at finalize
@@ -1043,7 +1068,10 @@ class CardStreamSession:
         if not finalize:
             clean_text = _strip_stream_cursor(clean_text)
             if self.show_tool_timeline:
-                clean_text = _strip_tool_progress_overlay(clean_text)
+                clean_text = _strip_tool_progress_overlay(
+                    clean_text,
+                    allow_bare_code_blocks=self._seen_terminal_tool,
+                )
 
         # Hold card creation lazily while still IDLE:
         if self.state == StreamState.IDLE:
@@ -1133,6 +1161,8 @@ class CardStreamSession:
             return
         self._touch_activity()
         self._clear_approval_notice_if_active()
+        if str(tool_name or "").strip() == "terminal":
+            self._seen_terminal_tool = True
         preview = _format_tool_preview(
             args,
             max_len=self.tool_preview_chars,
@@ -2394,9 +2424,10 @@ class CardStreamSession:
         with_sequence: bool = True,
         include_uuid: bool = True,
     ) -> FeishuApiResult:
-        """Execute a CardKit REST write with exception guard, 300317 sequence retry, and 200810 backoff retry."""
+        """Execute a CardKit REST write with 300317 sequence, 200810 interacting, and transient 5xx/429 retries."""
         retried_seq = False
         retried_interacting = False
+        transient_retries = 0
         while True:
             await self._bucket.acquire()
             req_body = dict(body) if body is not None else {}
@@ -2424,6 +2455,20 @@ class CardStreamSession:
                 if not retried_interacting and code == ERR_CARD_INTERACTING:
                     retried_interacting = True
                     await asyncio.sleep(0.3)
+                    continue
+                if code in _TRANSIENT_GATEWAY_CODES and transient_retries < _MAX_TRANSIENT_RETRIES:
+                    delay_s = _TRANSIENT_RETRY_BASE_DELAY_S * (2**transient_retries)
+                    transient_retries += 1
+                    logger.warning(
+                        "[feishu_card2] CardKit %s %s transient code=%s; retrying (%d/%d) in %.2fs",
+                        method,
+                        uri,
+                        code,
+                        transient_retries,
+                        _MAX_TRANSIENT_RETRIES,
+                        delay_s,
+                    )
+                    await asyncio.sleep(delay_s)
                     continue
             return res
 
@@ -3046,6 +3091,10 @@ class CardStreamManager:
 
     def has_active_session(self, chat_id: str, thread_id: Optional[str] = None) -> bool:
         return self._find_active_session(chat_id, thread_id) is not None
+
+    def has_active_terminal_session(self, chat_id: str, thread_id: Optional[str] = None) -> bool:
+        sess = self._find_active_session(chat_id, thread_id)
+        return bool(sess is not None and getattr(sess, "_seen_terminal_tool", False))
 
     async def clear_approval_waiting_notice(self, chat_id: str, thread_id: Optional[str] = None) -> None:
         targets: list[CardStreamSession] = []
