@@ -343,7 +343,11 @@ class TestCR05BudgetProbeAndRolloverPanelDedup(unittest.IsolatedAsyncioTestCase)
             for c in tr.calls
             if (c.get("paths") or {}).get("card_id") == "c_2"
             and (
-                (c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements" and c.get("method") == "POST")
+                (
+                    c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements"
+                    and c.get("method") == "POST"
+                    and "thinking_panel" in str((c.get("body") or {}).get("elements") or "")
+                )
                 or (
                     c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
                     and (c.get("paths") or {}).get("element_id") == "thinking_panel"

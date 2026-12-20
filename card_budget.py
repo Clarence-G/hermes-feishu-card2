@@ -23,8 +23,12 @@ _FENCE_LINE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})([^\n]*)$")
 # Match both multi-column (| a | b |) and single-column (| --- |) GFM pipe table separator rows,
 # requiring at least one pipe so plain horizontal rules (`---`) never match.
 _TABLE_SEP_RE = re.compile(r"^(?=.*\|)\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)*\|?\s*$")
-_TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
 _HEADING_RE = re.compile(r"^#{1,6}\s+")
+
+
+def _is_valid_fence_open(marker: str, info: str) -> bool:
+    """CommonMark rule: backtick code fence info strings cannot contain backticks."""
+    return not (marker.startswith("`") and "`" in info)
 
 
 def validate_element_id(element_id: str) -> str:
@@ -50,12 +54,13 @@ def sanitize_code_fences(markdown_text: str) -> str:
         match = _FENCE_LINE_RE.match(line)
         if not in_fence and match:
             _indent, marker, info = match.groups()
-            fence_char = marker[0]
-            fence_len = len(marker)
-            lang = info.strip()
-            in_fence = True
-            out.append(f"{marker}{lang}")
-            continue
+            if _is_valid_fence_open(marker, info):
+                fence_char = marker[0]
+                fence_len = len(marker)
+                lang = info.strip()
+                in_fence = True
+                out.append(f"{marker}{lang}")
+                continue
         if in_fence and match:
             _indent, marker, info = match.groups()
             if marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
@@ -182,13 +187,14 @@ def degrade_excess_tables(markdown_text: str, max_tables: int = MAX_CARD_TABLES)
         line = lines[i]
         fence_match = _FENCE_LINE_RE.match(line)
         if not in_fence and fence_match:
-            _indent, marker, _info = fence_match.groups()
-            in_fence = True
-            fence_char = marker[0]
-            fence_len = len(marker)
-            out.append(line)
-            i += 1
-            continue
+            _indent, marker, info = fence_match.groups()
+            if _is_valid_fence_open(marker, info):
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                out.append(line)
+                i += 1
+                continue
         if in_fence:
             if fence_match:
                 _indent, marker, info = fence_match.groups()
@@ -284,9 +290,10 @@ def _open_fence_state_at(text: str) -> Optional[tuple[str, str]]:
         match = _FENCE_LINE_RE.match(line)
         if not in_fence and match:
             _indent, m, info = match.groups()
-            in_fence = True
-            marker = m
-            lang = info.strip()
+            if _is_valid_fence_open(m, info):
+                in_fence = True
+                marker = m
+                lang = info.strip()
         elif in_fence and match:
             _indent, m, info = match.groups()
             if m[0] == marker[0] and len(m) >= len(marker) and not info.strip():
@@ -295,11 +302,37 @@ def _open_fence_state_at(text: str) -> Optional[tuple[str, str]]:
     return (marker, lang) if in_fence else None
 
 
-def _active_table_header_at(text: str) -> Optional[str]:
-    """If ``text`` ends inside a Markdown pipe table, return ``header\\nseparator``."""
+def _active_table_header_at(text: str, tail_text: Optional[str] = None) -> Optional[str]:
+    """If ``text`` ends inside an ongoing Markdown pipe table, return ``header\\nseparator``.
+
+    When ``tail_text`` is supplied, only returns a carry-over header if ``tail_text``
+    immediately continues the table on the next line (no blank line separator and the
+    continuing line contains ``|``).
+    """
+    if not text or text.endswith("\n\n") or text.endswith("\r\n\r\n"):
+        return None
     lines = text.splitlines()
     if not lines or "|" not in lines[-1]:
         return None
+    if tail_text is not None:
+        if not tail_text:
+            return None
+        if text.endswith("\n"):
+            if tail_text.startswith("\n") or tail_text.startswith("\r\n"):
+                return None
+            rem = tail_text
+        else:
+            if tail_text.startswith("\n\n") or tail_text.startswith("\r\n\r\n"):
+                return None
+            if tail_text.startswith("\r\n"):
+                rem = tail_text[2:]
+            elif tail_text.startswith("\n"):
+                rem = tail_text[1:]
+            else:
+                rem = tail_text
+        first_tail_line = rem.split("\n", 1)[0].rstrip("\r")
+        if not first_tail_line.strip() or "|" not in first_tail_line:
+            return None
     idx = len(lines) - 1
     while idx >= 0 and "|" in lines[idx] and lines[idx].strip() != "":
         idx -= 1
@@ -309,25 +342,41 @@ def _active_table_header_at(text: str) -> Optional[str]:
     return None
 
 
-def _candidate_break_positions(text: str) -> list[int]:
-    """Find preferred cut indices in descending order: paragraph/heading boundaries, then lines."""
-    breaks: set[int] = set()
-    # Paragraph breaks (\n\n)
-    pos = 0
-    while True:
-        idx = text.find("\n\n", pos)
-        if idx == -1:
-            break
-        breaks.add(idx)
-        pos = idx + 2
+def _candidate_break_positions_tiered(text: str) -> tuple[list[int], list[int]]:
+    """Return ``(preferred_breaks, line_breaks)`` in descending order.
+
+    ``preferred_breaks`` holds paragraph boundaries (``\\n\\n``) and heading starts;
+    ``line_breaks`` holds all single-line boundaries.
+    """
+    preferred: set[int] = set()
+    lines_set: set[int] = set()
+    # Paragraph breaks (\n\n and \r\n\r\n)
+    for sep in ("\n\n", "\r\n\r\n"):
+        pos = 0
+        while True:
+            idx = text.find(sep, pos)
+            if idx == -1:
+                break
+            preferred.add(idx)
+            pos = idx + len(sep)
     # Heading starts & single newlines
     offset = 0
     for line in text.splitlines(keepends=True):
         if _HEADING_RE.match(line) and offset > 0:
-            breaks.add(offset)
+            preferred.add(offset)
         offset += len(line)
-        breaks.add(offset)
-    return sorted((b for b in breaks if 0 < b < len(text)), reverse=True)
+        lines_set.add(offset)
+    n = len(text)
+    pref_sorted = sorted((b for b in preferred if 0 < b < n), reverse=True)
+    line_sorted = sorted((b for b in lines_set if 0 < b < n), reverse=True)
+    return pref_sorted, line_sorted
+
+
+def _candidate_break_positions(text: str) -> list[int]:
+    """Find preferred cut indices: paragraph/heading boundaries first, then line boundaries."""
+    pref_sorted, line_sorted = _candidate_break_positions_tiered(text)
+    pref_set = set(pref_sorted)
+    return pref_sorted + [b for b in line_sorted if b not in pref_set]
 
 
 def find_markdown_split_point(
@@ -335,25 +384,31 @@ def find_markdown_split_point(
     *,
     max_bytes: int = MAX_CARD_BYTES,
     card_factory: Optional[Callable[[str], dict[str, Any]]] = None,
+    size_fn: Optional[Callable[[dict[str, Any]], int]] = None,
 ) -> tuple[int, str, str]:
     """Compute a Markdown-aware split index inside ``raw_segment``.
 
     Returns ``(split_pos_in_raw, chunk_for_current_card, carry_prefix_for_next_card)``.
     If ``raw_segment`` already fits within ``max_bytes``, returns ``(len(raw_segment), prepared, "")``.
     """
-    def _fits(candidate_raw: str) -> bool:
-        prepared = prepare_card_markdown(candidate_raw)
+    measure_fn = size_fn or measure_card_envelope_bytes
+
+    def _fits_prepared(prepared: str) -> bool:
         if card_factory is not None:
             card = card_factory(prepared)
             return (
-                measure_card_envelope_bytes(card) <= max_bytes
+                measure_fn(card) <= max_bytes
                 and count_card_elements(card) <= MAX_CARD_ELEMENTS
             )
         # Account for JSON escaping overhead conservatively if no card_factory supplied.
         return len(json.dumps({"content": prepared}, ensure_ascii=False).encode("utf-8")) <= max_bytes
 
-    if _fits(raw_segment):
-        return len(raw_segment), prepare_card_markdown(raw_segment), ""
+    def _fits(candidate_raw: str) -> bool:
+        return _fits_prepared(prepare_card_markdown(candidate_raw))
+
+    prepared_full = prepare_card_markdown(raw_segment)
+    if _fits_prepared(prepared_full):
+        return len(raw_segment), prepared_full, ""
 
     # Binary search rough upper bound on character index that fits
     low = 1
@@ -367,14 +422,25 @@ def find_markdown_split_point(
         else:
             high = mid - 1
 
-    # Prefer natural paragraph / heading / line boundary slightly below `best`
+    # Prefer natural paragraph / heading boundaries first, then single-line boundaries
     cut = best
-    for cand in _candidate_break_positions(raw_segment[: best + 1]):
-        if cand >= max(1, best // 2):
+    pref_breaks, line_breaks = _candidate_break_positions_tiered(raw_segment[: best + 1])
+    min_pref = max(1, int(best * 0.6))
+    min_line = max(1, best // 2)
+    chosen = False
+    for cand in pref_breaks:
+        if cand >= min_pref:
             cut = cand
+            chosen = True
             break
+    if not chosen:
+        for cand in line_breaks:
+            if cand >= min_line:
+                cut = cand
+                break
 
     head_raw = raw_segment[:cut]
+    tail_raw = raw_segment[cut:]
     fence_state = _open_fence_state_at(head_raw)
     carry_prefix = ""
     if fence_state is not None:
@@ -382,25 +448,22 @@ def find_markdown_split_point(
         head_rendered = prepare_card_markdown(f"{head_raw.rstrip()}\n{marker}")
         carry_prefix = f"{marker}{lang}\n"
     else:
-        table_hdr = _active_table_header_at(head_raw)
+        table_hdr = _active_table_header_at(head_raw, tail_raw)
         if table_hdr is not None:
             carry_prefix = f"{table_hdr}\n"
         head_rendered = prepare_card_markdown(head_raw.rstrip())
 
     # Guard against closing-fence addition pushing the chunk slightly over budget
-    while cut > 1 and not (
-        (measure_card_envelope_bytes(card_factory(head_rendered)) <= max_bytes)
-        if card_factory is not None
-        else (len(json.dumps({"content": head_rendered}, ensure_ascii=False).encode("utf-8")) <= max_bytes)
-    ):
+    while cut > 1 and not _fits_prepared(head_rendered):
         cut = max(1, int(cut * 0.85))
         head_raw = raw_segment[:cut]
+        tail_raw = raw_segment[cut:]
         fence_state = _open_fence_state_at(head_raw)
         if fence_state is not None:
             carry_prefix = f"{fence_state[0]}{fence_state[1]}\n"
             head_rendered = prepare_card_markdown(f"{head_raw.rstrip()}\n{fence_state[0]}")
         else:
-            table_hdr = _active_table_header_at(head_raw)
+            table_hdr = _active_table_header_at(head_raw, tail_raw)
             carry_prefix = f"{table_hdr}\n" if table_hdr is not None else ""
             head_rendered = prepare_card_markdown(head_raw.rstrip())
 
@@ -412,6 +475,7 @@ def split_markdown_for_cards(
     *,
     max_bytes: int = MAX_CARD_BYTES,
     card_factory: Optional[Callable[[str], dict[str, Any]]] = None,
+    size_fn: Optional[Callable[[dict[str, Any]], int]] = None,
 ) -> list[str]:
     """Split arbitrary Markdown into Card-2.0-safe chunks with fence/table continuity."""
     if not markdown_text:
@@ -422,17 +486,33 @@ def split_markdown_for_cards(
     carry_prefix = ""
 
     while remaining:
-        prefixed = f"{carry_prefix}{remaining}" if carry_prefix else remaining
+        used_carry = bool(carry_prefix)
+        prefixed = f"{carry_prefix}{remaining}" if used_carry else remaining
         # Find split inside `prefixed`
         cut, rendered, next_carry = find_markdown_split_point(
             prefixed,
             max_bytes=max_bytes,
             card_factory=card_factory,
+            size_fn=size_fn,
         )
+        if used_carry and cut <= len(carry_prefix):
+            # carry_prefix itself leaves no budget for remaining content; drop it to prevent infinite loop.
+            carry_prefix = ""
+            used_carry = False
+            prefixed = remaining
+            cut, rendered, next_carry = find_markdown_split_point(
+                remaining,
+                max_bytes=max_bytes,
+                card_factory=card_factory,
+                size_fn=size_fn,
+            )
         chunks.append(rendered or " ")
         if cut >= len(prefixed):
             break
-        remaining = prefixed[cut:].lstrip("\n")
+        consumed = cut - (len(carry_prefix) if used_carry else 0)
+        if consumed <= 0:
+            consumed = 1
+        remaining = remaining[consumed:].lstrip("\n")
         carry_prefix = next_carry
 
     return chunks or [" "]

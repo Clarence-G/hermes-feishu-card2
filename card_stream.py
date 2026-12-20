@@ -13,7 +13,11 @@ from enum import Enum
 from typing import Any, Awaitable, Callable, Optional
 
 from .card_budget import (
+    _active_table_header_at,
+    _open_fence_state_at,
     find_markdown_split_point,
+    measure_card_envelope_bytes,
+    measure_cardkit_create_bytes,
     prepare_card_markdown,
     split_markdown_for_cards,
 )
@@ -25,9 +29,7 @@ from .card_builder import (
     EL_STATUS_PLACEHOLDER,
     EL_STOP_BAR,
     EL_THINKING_DIV,
-    EL_THINKING_MD,
     EL_THINKING_PANEL,
-    EL_TOOLS_MD,
     build_compact_status_div,
     build_fixed_window_panel_element,
     build_live_notice_div,
@@ -36,7 +38,6 @@ from .card_builder import (
     build_panel_header,
     build_settings_payload,
     build_static_card,
-    build_stop_button_bar,
     build_streaming_card,
     build_thinking_panel_element,
     tool_slot_id,
@@ -79,6 +80,9 @@ VIRTUAL_PROGRESS_MSG_PREFIX = "__feishu_card2_stream_progress__:"
 # (pre-flag cores) may still be captured into that card's ``footer_note`` slot.
 RECENT_FOOTER_WINDOW_S = 15.0
 _MAX_RECENT_FINAL_CARDS = 256
+_MAX_STORED_THINKING_CHARS = 128 * 1024
+_MAX_ROLLOVER_DEPTH = 12
+_SESSION_IDLE_TTL_S = 30 * 60.0
 
 _PRIMARY_ARG_KEYS = (
     "command",
@@ -189,7 +193,7 @@ def _clip_head_utf8(text: str, max_bytes: int, suffix: str = "...") -> str:
 
 
 def _tail_utf8(text: str, max_bytes: int, prefix: str = "… ") -> str:
-    """Keep the newest UTF-8 tail of ``text`` within ``max_bytes`` cleanly."""
+    """Keep the newest UTF-8 tail of ``text`` within ``max_bytes``, preserving code fence balance."""
     if max_bytes <= 0 or not text:
         return ""
     raw = text.encode("utf-8")
@@ -199,7 +203,38 @@ def _tail_utf8(text: str, max_bytes: int, prefix: str = "… ") -> str:
     if len(prefix_b) >= max_bytes:
         return raw[-max_bytes:].decode("utf-8", errors="ignore")
     avail = max_bytes - len(prefix_b)
-    tail = raw[-avail:].decode("utf-8", errors="ignore")
+    cut_byte = len(raw) - avail
+    dropped = raw[:cut_byte].decode("utf-8", errors="ignore")
+    open_fence = _open_fence_state_at(dropped)
+    if open_fence is not None:
+        marker, lang = open_fence
+        reopen = f"…\n{marker}{lang}\n"
+        reopen_b = reopen.encode("utf-8")
+        if len(reopen_b) < max_bytes:
+            avail2 = max_bytes - len(reopen_b)
+            cut_byte2 = len(raw) - avail2
+            dropped2 = raw[:cut_byte2].decode("utf-8", errors="ignore")
+            tail2 = raw[cut_byte2:].decode("utf-8", errors="ignore").lstrip("\n")
+            open_fence2 = _open_fence_state_at(dropped2)
+            if open_fence2 is not None:
+                marker2, lang2 = open_fence2
+                reopen2 = f"…\n{marker2}{lang2}\n"
+                if _utf8_bytes(reopen2) < max_bytes:
+                    avail3 = max_bytes - _utf8_bytes(reopen2)
+                    tail3 = raw[-avail3:].decode("utf-8", errors="ignore").lstrip("\n")
+                    candidate = f"{reopen2}{tail3}"
+                    still_open = _open_fence_state_at(candidate)
+                    if still_open is not None:
+                        close_s = f"\n{still_open[0]}"
+                        close_b = _utf8_bytes(close_s)
+                        if _utf8_bytes(reopen2) + close_b < max_bytes:
+                            avail4 = max_bytes - _utf8_bytes(reopen2) - close_b
+                            tail4 = raw[-avail4:].decode("utf-8", errors="ignore").lstrip("\n").rstrip()
+                            return f"{reopen2}{tail4}{close_s}"
+                    return candidate
+            else:
+                return f"…\n{tail2}" if tail2 else "…"
+    tail = raw[cut_byte:].decode("utf-8", errors="ignore")
     if tail.startswith("\n"):
         tail = tail.lstrip("\n")
         return f"…\n{tail}" if tail else "…"
@@ -213,7 +248,34 @@ def _apply_thinking_cap(text: str, max_chars: int) -> str:
     if max_chars <= 2:
         return text[-max_chars:]
     avail = max(1, max_chars - 2)
-    tail = text[-avail:]
+    split_idx = len(text) - avail
+    open_fence = _open_fence_state_at(text[:split_idx])
+    if open_fence is not None:
+        marker, lang = open_fence
+        reopen = f"…\n{marker}{lang}\n"
+        if len(reopen) < max_chars:
+            avail2 = max_chars - len(reopen)
+            split_idx2 = len(text) - avail2
+            open_fence2 = _open_fence_state_at(text[:split_idx2])
+            if open_fence2 is not None:
+                marker2, lang2 = open_fence2
+                reopen2 = f"…\n{marker2}{lang2}\n"
+                if len(reopen2) < max_chars:
+                    avail3 = max_chars - len(reopen2)
+                    tail3 = text[-avail3:].lstrip("\n")
+                    candidate = f"{reopen2}{tail3}"
+                    still_open = _open_fence_state_at(candidate)
+                    if still_open is not None:
+                        close_s = f"\n{still_open[0]}"
+                        if len(reopen2) + len(close_s) < max_chars:
+                            avail4 = max_chars - len(reopen2) - len(close_s)
+                            tail4 = text[-avail4:].lstrip("\n").rstrip()
+                            return f"{reopen2}{tail4}{close_s}"
+                    return candidate
+            else:
+                tail2 = text[split_idx2:].lstrip("\n")
+                return f"…\n{tail2}" if tail2 else "…"
+    tail = text[split_idx:]
     if tail.startswith("\n"):
         tail = tail.lstrip("\n")
         return f"…\n{tail}" if tail else "…"
@@ -241,11 +303,23 @@ def _format_tool_entry_line(entry: dict[str, str], *, preview_override: Optional
 
 def _flatten_thinking_preview(text: str, *, max_chars: int = 240) -> str:
     """Flatten reasoning text into a single line tail-capped for ``plain_text`` preview boxes."""
-    flat = " ".join((text or "").split())
-    if not flat or max_chars <= 0:
-        return "" if max_chars <= 0 else flat
-    if len(flat) <= max_chars:
+    if not text or max_chars <= 0:
+        return ""
+    window_chars = max_chars * 4 + 64
+    source = text
+    if len(source) > window_chars:
+        trimmed = source.rstrip()
+        source = trimmed[-window_chars:] if len(trimmed) > window_chars else trimmed
+    flat = " ".join(source.split())
+    if not flat:
+        return ""
+    if len(flat) <= max_chars and len(text) <= window_chars:
         return flat
+    if len(flat) <= max_chars:
+        # We sliced a large input whose trailing whitespace-collapsed tail fits; still add ellipsis if earlier text existed.
+        if len(flat) <= max_chars - 2:
+            return f"… {flat}"
+        return f"… {flat[-(max_chars - 2):].lstrip()}"
     if max_chars <= 2:
         return flat[-max_chars:]
     avail = max(1, max_chars - 2)
@@ -421,6 +495,8 @@ class CardStreamSession:
         self.card_id: Optional[str] = None
         self.card_message_id: Optional[str] = None
         self._card_lock = asyncio.Lock()
+        self._footer_capture_lock = asyncio.Lock()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._bucket = AsyncTokenBucket(rate=qps_limit, capacity=max(1.0, qps_limit))
         self._sequence: int = 0
         self._streaming_closed_by_server: bool = False
@@ -429,9 +505,15 @@ class CardStreamSession:
         self.segment_start_offset: int = 0
         self._carry_prefix: str = ""
         self._last_sent_body: str = ""
+        self._last_committed_raw_len: int = 0
+        self._last_put_failed_code: Optional[int] = None
+        self._used_fallback_static: bool = False
 
         self.thinking_text: str = ""
+        self._thinking_trimmed_chars: int = 0
         self._tool_entries: list[dict[str, str]] = []
+        self._archived_non_subagent_tools: int = 0
+        self._archived_all_tools: int = 0
         self._active_tools: dict[str, list[int]] = {}
         self._active_subagents: dict[str, int] = {}
         self._status_notice: str = ""
@@ -440,6 +522,7 @@ class CardStreamSession:
         # from the session's own clock and tool timeline; ``_gateway_footer`` holds the
         # Hermes runtime footer line whenever one is routed into the slot.
         self._created_at: float = time.monotonic()
+        self._last_activity_at: float = self._created_at
         self._stats_elapsed: str = ""
         self._stats_tools: str = ""
         self._gateway_footer: str = ""
@@ -450,10 +533,6 @@ class CardStreamSession:
         self._status_deleted: bool = False
         self._panel_inserted: bool = False
         self._stop_bar_present: bool = False
-        self._panel_has_thinking: bool = False
-        self._panel_has_tools: bool = False
-        self._last_sent_thinking: str = ""
-        self._last_sent_tools: str = ""
         self._live_header_title: str = ""
         self._live_thinking_preview: str = ""
         self._live_has_thinking: bool = False
@@ -485,11 +564,10 @@ class CardStreamSession:
             return t("panel_tools_hidden_one", self.language)
         return t("panel_tools_hidden", self.language, count=count)
 
+    def _touch_activity(self) -> None:
+        self._last_activity_at = time.monotonic()
+
     def _reset_live_panel_state(self) -> None:
-        self._panel_has_thinking = False
-        self._panel_has_tools = False
-        self._last_sent_thinking = ""
-        self._last_sent_tools = ""
         self._live_header_title = ""
         self._live_thinking_preview = ""
         self._live_has_thinking = False
@@ -578,10 +656,14 @@ class CardStreamSession:
                     "compact_bar_with_thinking",
                     self.language,
                     base=base,
-                    chars=len(self.thinking_text.strip()),
+                    chars=self._thinking_trimmed_chars + len(self.thinking_text.strip()),
                 )
         elif self.show_thinking and self.thinking_text.strip():
-            base = t("compact_bar_thinking", self.language, chars=len(self.thinking_text.strip()))
+            base = t(
+                "compact_bar_thinking",
+                self.language,
+                chars=self._thinking_trimmed_chars + len(self.thinking_text.strip()),
+            )
 
         notice = " ".join(self._status_notice.split())
         if notice and base:
@@ -610,8 +692,14 @@ class CardStreamSession:
         if byte_budget is None:
             return "\n".join(initial_lines + ([notice] if notice else []))
 
-        notice_bytes = (_utf8_bytes(notice) + 1) if notice else 0
-        entries_budget = max(0, byte_budget - notice_bytes)
+        if notice:
+            notice = _clip_head_utf8(notice, byte_budget)
+            notice_bytes = _utf8_bytes(notice)
+            if notice_bytes >= byte_budget:
+                return notice
+            entries_budget = max(0, byte_budget - (notice_bytes + 1))
+        else:
+            entries_budget = byte_budget
         joined_initial = "\n".join(initial_lines)
         if _utf8_bytes(joined_initial) <= entries_budget:
             return "\n".join(initial_lines + ([notice] if notice else []))
@@ -638,8 +726,8 @@ class CardStreamSession:
             if single_budget <= 24 and marker:
                 single_budget = entries_budget
                 marker = ""
-            clipped_line = _clip_tool_entry_line_utf8(visible_entries[-1], single_budget)
-            out = ([marker] if marker else []) + ([clipped_line] if clipped_line else [])
+            clipped_line = _clip_tool_entry_line_utf8(visible_entries[-1], single_budget) if single_budget > 0 else ""
+            out = ([marker] if marker and single_budget > 0 else []) + ([clipped_line] if clipped_line else [])
             if notice:
                 out.append(notice)
             return "\n".join(out)
@@ -653,13 +741,16 @@ class CardStreamSession:
             out.append(notice)
         return "\n".join(out)
 
-    def _render_tools_markdown(self) -> str:
-        return self._render_tools_markdown_budgeted(None)
-
     def _prepare_panel_sections(self, *, budget_override: Optional[int] = None) -> tuple[str, str]:
-        """Apply char cap + combined UTF-8 byte budget across thinking & tool sections."""
+        """Apply char cap + Markdown sanitization (0 tables in panel) + combined UTF-8 byte budget."""
         raw_thinking = self.thinking_text.strip() if self.show_thinking else ""
-        thinking_capped = _apply_thinking_cap(raw_thinking, self.thinking_max_chars) if raw_thinking else ""
+        if raw_thinking:
+            thinking_capped = _apply_thinking_cap(raw_thinking, self.thinking_max_chars)
+            # Sanitize fences and degrade tables inside thinking_md (max_tables=0) so thinking
+            # never eats into Feishu's card-wide 5-table limit (ErrCode 11310).
+            thinking_capped = prepare_card_markdown(thinking_capped, max_tables=0).strip()
+        else:
+            thinking_capped = ""
         tools_unbounded = self._render_tools_markdown_budgeted(None).strip()
 
         t_bytes = _utf8_bytes(thinking_capped)
@@ -706,11 +797,13 @@ class CardStreamSession:
                 await self._flush_panel_locked()
 
     def _count_footer_tools(self) -> int:
-        """Count distinct tool invocations without double-counting ``delegate_task`` + ``🤖 role`` pairs."""
-        non_subagent = sum(1 for e in self._tool_entries if not str(e.get("tool") or "").startswith("🤖 "))
+        """Count distinct tool invocations across rollovers without double-counting ``delegate_task`` + ``🤖 role``."""
+        non_subagent = self._archived_non_subagent_tools + sum(
+            1 for e in self._tool_entries if not str(e.get("tool") or "").startswith("🤖 ")
+        )
         if non_subagent > 0:
             return non_subagent
-        return len(self._tool_entries)
+        return self._archived_all_tools + len(self._tool_entries)
 
     def _format_footer_stats(self) -> tuple[str, str]:
         """Local turn stats for the grey footer line: ``(elapsed, tools)`` segments.
@@ -783,10 +876,14 @@ class CardStreamSession:
         if not normalized or not self.card_id:
             return False
         async with self._card_lock:
+            prev_gateway = self._gateway_footer
             self._gateway_footer = normalized
             if self._combined_footer_note() == self._footer_note:
                 return True
-            return await self._write_footer_note_locked()
+            ok = await self._write_footer_note_locked()
+            if not ok:
+                self._gateway_footer = prev_gateway
+            return ok
 
     def _build_card_budget_probe(
         self,
@@ -839,7 +936,7 @@ class CardStreamSession:
         return card
 
     def _make_cached_budget_probe(self) -> Callable[[str], dict[str, Any]]:
-        """Precompute the panel element once per split check to avoid repeated work during binary search."""
+        """Precompute the card template once per split check to avoid repeated deepcopy/prepare during binary search."""
         precomputed_panel: Optional[dict[str, Any]] = None
         if self._panel_inserted or self._has_live_panel_activity():
             thinking_md, tools_md = self._prepare_panel_sections()
@@ -854,33 +951,83 @@ class CardStreamSession:
                     include_tools=has_tools,
                     lang=self.language,
                 )
-        return lambda seg: self._build_card_budget_probe(
-            seg,
+        base_card = self._build_card_budget_probe(
+            "",
             precomputed_panel=precomputed_panel,
             use_precomputed_panel=True,
         )
+        default_summary = t("stream_summary_generating", self.language)
+        summary_cfg = base_card.get("config", {}).get("summary")
+        md_body_el: Optional[dict[str, Any]] = None
+        for el in base_card.get("body", {}).get("elements", []):
+            if isinstance(el, dict) and el.get("element_id") == EL_MD_BODY:
+                md_body_el = el
+                break
 
-    def _archive_panel_content_for_rollover(self) -> None:
-        """Clear thinking/completed tools already archived on the previous card so continuation cards don't duplicate them."""
-        self.thinking_text = ""
+        def _probe(seg: str) -> dict[str, Any]:
+            if md_body_el is not None:
+                md_body_el["content"] = seg or " "
+            if isinstance(summary_cfg, dict):
+                summary_cfg["content"] = (seg[:60] if seg else default_summary).strip()[:60]
+            return base_card
+
+        return _probe
+
+    def _archive_panel_content_for_rollover(
+        self,
+        *,
+        thinking_prefix_len: Optional[int] = None,
+        tool_prefix_len: Optional[int] = None,
+    ) -> None:
+        """Archive thinking/completed tools rendered on the previous card while keeping mid-rollover arrivals."""
+        if thinking_prefix_len is None or thinking_prefix_len >= len(self.thinking_text):
+            self.thinking_text = ""
+            self._thinking_trimmed_chars = 0
+        else:
+            self.thinking_text = self.thinking_text[thinking_prefix_len:]
+            self._thinking_trimmed_chars = 0
         self._status_notice = ""
         self._approval_notice_active = False
-        running_entries: list[dict[str, str]] = []
+
+        cutoff = len(self._tool_entries) if tool_prefix_len is None else min(tool_prefix_len, len(self._tool_entries))
+        kept_entries: list[dict[str, str]] = []
         new_active: dict[str, list[int]] = {}
         old_to_new: dict[int, int] = {}
         for old_idx, entry in enumerate(self._tool_entries):
+            if old_idx < cutoff and entry.get("status") != "running":
+                self._archived_all_tools += 1
+                if not str(entry.get("tool") or "").startswith("🤖 "):
+                    self._archived_non_subagent_tools += 1
+                continue
+            new_idx = len(kept_entries)
+            kept_entries.append(entry)
             if entry.get("status") == "running":
-                new_idx = len(running_entries)
-                running_entries.append(entry)
                 new_active.setdefault(entry.get("tool", ""), []).append(new_idx)
-                old_to_new[old_idx] = new_idx
-        self._tool_entries = running_entries
+            old_to_new[old_idx] = new_idx
+        self._tool_entries = kept_entries
         self._active_tools = new_active
         self._active_subagents = {
             cid: old_to_new[old_idx]
             for cid, old_idx in self._active_subagents.items()
             if old_idx in old_to_new
         }
+
+    def _update_full_text(self, clean_text: str, *, finalize: bool) -> None:
+        """Update cumulative ``full_text``, handling post-rollover replacement/shorter text safely."""
+        if self.segment_start_offset > 0:
+            prefix_probe = self.full_text[: min(64, self.segment_start_offset)]
+            if len(clean_text) < self.segment_start_offset or (
+                prefix_probe and not clean_text.startswith(prefix_probe)
+            ):
+                # Final/replacement text is shorter than or diverged from the already-committed
+                # prefix (e.g. error message or rewritten summary): render it cleanly on the
+                # current continuation card instead of slicing past EOF and blanking Card 2.
+                self._carry_prefix = ""
+                self.segment_start_offset = 0
+                self._last_committed_raw_len = 0
+                self.full_text = clean_text
+                return
+        self.full_text = clean_text
 
     async def handle_frame(self, text: str, *, finalize: bool = False) -> bool:
         """Process one ``send_stream_frame`` invocation from GatewayStreamConsumer.
@@ -890,6 +1037,7 @@ class CardStreamSession:
         """
         if self.state == StreamState.CLOSED:
             return True
+        self._touch_activity()
 
         clean_text = text or ""
         if not finalize:
@@ -906,8 +1054,9 @@ class CardStreamSession:
                     if self.state == StreamState.IDLE:
                         created = await self._create_initial_card()
                         if not created:
-                            self.state = StreamState.FALLBACK_STATIC
-                            self.full_text = clean_text
+                            if self.state != StreamState.CLOSED:
+                                self.state = StreamState.FALLBACK_STATIC
+                                self.full_text = clean_text
                             return True
             else:
                 self._cancel_timers()
@@ -918,29 +1067,29 @@ class CardStreamSession:
                     return True
                 self.full_text = clean_text
                 self.state = StreamState.FALLBACK_STATIC
-                return await self._flush_fallback_static()
+                return await self._finalize_stream()
 
         if self.state == StreamState.FALLBACK_STATIC:
-            if clean_text:
-                self.full_text = clean_text
+            if clean_text and not (finalize and clean_text.strip() == "✅" and self.full_text.strip()):
+                self._update_full_text(clean_text, finalize=finalize)
             if finalize:
-                return await self._flush_fallback_static()
+                self._cancel_timers()
+                return await self._finalize_stream()
             return True
 
         if finalize:
             self._cancel_timers()
-            if (
-                not self.full_text.strip()
-                and clean_text.strip() == "✅"
-                and (self._tool_entries or self.thinking_text.strip())
-            ):
-                self.full_text = t("stream_completed_body", self.language)
+            if clean_text.strip() == "✅":
+                if not self.full_text.strip() and (
+                    self._tool_entries or self.thinking_text.strip() or self.card_id
+                ):
+                    self.full_text = t("stream_completed_body", self.language)
             elif clean_text:
-                self.full_text = clean_text
+                self._update_full_text(clean_text, finalize=True)
             return await self._finalize_stream()
 
         if clean_text:
-            self.full_text = clean_text
+            self._update_full_text(clean_text, finalize=False)
 
         if not self.full_text.strip():
             return True
@@ -969,13 +1118,20 @@ class CardStreamSession:
     async def append_thinking_delta(self, delta: str) -> None:
         if not self.show_thinking or not delta or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
+        self._touch_activity()
         self._clear_approval_notice_if_active()
         self.thinking_text += delta
+        stored_cap = max(self.thinking_max_chars * 2, 16_384) if self.thinking_max_chars > 0 else _MAX_STORED_THINKING_CHARS
+        if len(self.thinking_text) > stored_cap * 2:
+            prev_len = len(self.thinking_text)
+            self.thinking_text = _apply_thinking_cap(self.thinking_text, stored_cap)
+            self._thinking_trimmed_chars += max(0, prev_len - len(self.thinking_text))
         await self._maybe_flush_panel()
 
     async def record_tool_start(self, tool_name: str, args: Any = None) -> None:
         if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
+        self._touch_activity()
         self._clear_approval_notice_if_active()
         preview = _format_tool_preview(
             args,
@@ -990,6 +1146,7 @@ class CardStreamSession:
     async def record_tool_end(self, tool_name: str, *, result: Any = None, error: Any = None) -> None:
         if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
+        self._touch_activity()
         self._clear_approval_notice_if_active()
         new_status = "error" if error else "done"
         queue = self._active_tools.get(tool_name)
@@ -1010,6 +1167,7 @@ class CardStreamSession:
     ) -> None:
         if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
+        self._touch_activity()
         self._clear_approval_notice_if_active()
         clean_role = " ".join((role or "subagent").split())[:32] or "subagent"
         label = f"🤖 {clean_role}"
@@ -1036,8 +1194,9 @@ class CardStreamSession:
     ) -> None:
         if not self.show_tool_timeline or self.state == StreamState.FALLBACK_STATIC:
             return
-        is_closed_backfill = self.state == StreamState.CLOSED
-        if is_closed_backfill and not self.card_id:
+        self._touch_activity()
+        is_closed_or_finalizing = self.state in {StreamState.FINALIZING, StreamState.CLOSED}
+        if is_closed_or_finalizing and not self.card_id:
             return
         self._clear_approval_notice_if_active()
         norm_status = str(status or "completed").strip().lower()
@@ -1080,9 +1239,12 @@ class CardStreamSession:
         else:
             self._tool_entries.append({"tool": label, "preview": meta_suffix, "status": new_status})
 
-        if is_closed_backfill:
+        if is_closed_or_finalizing:
             async with self._card_lock:
-                await self._refresh_closed_panel_locked()
+                if self.card_id and self.state == StreamState.CLOSED:
+                    await self._refresh_closed_panel_locked()
+                elif self.card_id and self.state not in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+                    await self._flush_panel_locked()
             return
         await self._maybe_flush_panel()
 
@@ -1161,44 +1323,72 @@ class CardStreamSession:
         self._cancel_timers()
         if self.state == StreamState.CLOSED:
             return
-        if self.state in {StreamState.IDLE, StreamState.FALLBACK_STATIC} or self.card_id is None:
+        if self.state in {StreamState.IDLE, StreamState.FALLBACK_STATIC} and self.card_id is None:
             self.state = StreamState.CLOSED
             return
 
         async with self._card_lock:
-            if self.state == StreamState.CLOSED or not self.card_id:
+            if self.state == StreamState.CLOSED:
+                return
+            if not self.card_id:
+                self.state = StreamState.CLOSED
                 return
             self.state = StreamState.FINALIZING
-            had_status = bool(self._status_notice)
             self._status_notice = ""
             self._approval_notice_active = False
             for entry in self._tool_entries:
                 if entry.get("status") == "running":
                     entry["status"] = "error"
-            seg = prepare_card_markdown(self._current_raw_segment())
-            final_body = f"{seg}\n\n> [{resolved_reason}]" if seg.strip() else f"> [{resolved_reason}]"
+            raw_seg = self._current_raw_segment()
+            seg = prepare_card_markdown(raw_seg)
+            notice_block = f"> [{resolved_reason}]"
+            if seg.strip():
+                open_fence = _open_fence_state_at(seg)
+                if open_fence is not None:
+                    seg = f"{seg.rstrip()}\n{open_fence[0]}"
+                final_body = f"{seg}\n\n{notice_block}"
+            else:
+                final_body = notice_block
+            probe = self._make_cached_budget_probe()
+            if measure_card_envelope_bytes(probe(final_body)) > self.max_card_bytes:
+                reserve = _utf8_bytes(f"\n```\n\n{notice_block}") + 64
+                _, trimmed_seg, _ = find_markdown_split_point(
+                    raw_seg,
+                    max_bytes=max(1024, self.max_card_bytes - reserve),
+                    card_factory=probe,
+                )
+                final_body = f"{trimmed_seg}\n\n{notice_block}" if trimmed_seg.strip() else notice_block
             await self._put_content_with_recovery(EL_MD_BODY, final_body)
             await self._patch_settings_safe(streaming_mode=False, summary=resolved_reason)
             await self._remove_stop_bar_locked()
             try:
-                await self._finalize_panel_after_close_locked(had_status=had_status)
+                await self._finalize_panel_after_close_locked()
             except Exception as exc:
                 logger.warning("[feishu_card2] CardKit interrupt panel finalize failed: %s", exc)
             self.state = StreamState.CLOSED
+            self._cancel_timers()
 
     async def _remove_stop_bar_locked(self) -> None:
         if self._stop_bar_present and self.card_id:
-            await self._delete_element_safe(EL_STOP_BAR)
-            self._stop_bar_present = False
+            deleted = await self._delete_element_safe(EL_STOP_BAR)
+            if deleted:
+                self._stop_bar_present = False
 
     async def _create_initial_card(self, *, title: Optional[str] = None) -> bool:
+        if self._interrupted:
+            self.state = StreamState.CLOSED
+            return False
         self.state = StreamState.CREATING
+        self.card_id = None
+        self.card_message_id = None
         self._sequence = 0
         self._status_deleted = False
         self._panel_inserted = False
         self._stop_bar_present = False
         self._footer_note = ""
         self._last_sent_body = ""
+        self._last_committed_raw_len = 0
+        self._last_put_failed_code = None
         self._reset_live_panel_state()
         include_stop = bool(self.show_stop_button and self.chat_id)
         card_dict = build_streaming_card(
@@ -1227,6 +1417,12 @@ class CardStreamSession:
             )
             return False
 
+        if self._interrupted:
+            self.card_id = None
+            self.card_message_id = None
+            self.state = StreamState.CLOSED
+            return False
+
         self.card_id = str(res.data["card_id"])
         send_content = json.dumps({"type": "card", "data": {"card_id": self.card_id}}, ensure_ascii=False)
         try:
@@ -1252,6 +1448,9 @@ class CardStreamSession:
             except Exception:
                 pass
         self._streaming_closed_by_server = False
+        if self._interrupted:
+            # Message was already sent; keep card_id set so interrupt() (waiting on _card_lock) closes it cleanly.
+            return True
         self.state = StreamState.STREAMING
         return True
 
@@ -1282,7 +1481,7 @@ class CardStreamSession:
                 return self.state == StreamState.CLOSED
             return await self._flush_body_locked(is_final=False)
 
-    async def _flush_body_locked(self, *, is_final: bool) -> bool:
+    async def _flush_body_locked(self, *, is_final: bool, _depth: int = 0) -> bool:
         raw_seg = self._current_raw_segment()
         if not raw_seg.strip():
             return True
@@ -1299,32 +1498,86 @@ class CardStreamSession:
             if not keep_compact_bar:
                 await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
 
-        probe = self._make_cached_budget_probe()
-        cut, head_prepared, carry_prefix = find_markdown_split_point(
-            raw_seg,
-            max_bytes=self.max_card_bytes,
-            card_factory=probe,
-        )
-        if cut < len(raw_seg):
-            return await self._perform_rollover_locked(raw_seg, cut, head_prepared, carry_prefix, is_final=is_final)
+        # Fast path: skip building full card probe & panel serialization when clearly under budget.
+        probe: Optional[Callable[[str], dict[str, Any]]] = None
+        head_prepared = prepare_card_markdown(raw_seg)
+        has_panel = self._panel_inserted or self._has_live_panel_activity()
+        overhead_bound = (self.panel_max_bytes + 3072) if has_panel else 2048
+        body_json_bytes = len(json.dumps(head_prepared, ensure_ascii=False).encode("utf-8"))
+        if body_json_bytes + overhead_bound > self.max_card_bytes:
+            probe = self._make_cached_budget_probe()
+            cut, head_prepared, carry_prefix = find_markdown_split_point(
+                raw_seg,
+                max_bytes=self.max_card_bytes,
+                card_factory=probe,
+            )
+            if cut < len(raw_seg):
+                return await self._perform_rollover_locked(
+                    raw_seg,
+                    cut,
+                    head_prepared,
+                    carry_prefix,
+                    is_final=is_final,
+                    _depth=_depth,
+                )
 
         if head_prepared == self._last_sent_body:
             return True
 
         res = await self._put_content_with_recovery(EL_MD_BODY, head_prepared)
         if res == "rollover":
-            forced_cut = max(1, int(len(raw_seg) * 0.7))
+            if _depth >= _MAX_ROLLOVER_DEPTH:
+                self.state = StreamState.FALLBACK_STATIC
+                return False
+            if self._last_put_failed_code == ERR_STREAM_TIMEOUT_CLOSED:
+                # Server closed Card 1 and reopen+PATCH failed: do NOT write again or drop uncommitted text.
+                committed = min(self._last_committed_raw_len, len(raw_seg))
+                carry_next = ""
+                if committed > 0:
+                    head_raw = raw_seg[:committed]
+                    tail_raw = raw_seg[committed:]
+                    fence_state = _open_fence_state_at(head_raw)
+                    if fence_state is not None:
+                        carry_next = f"{fence_state[0]}{fence_state[1]}\n"
+                    else:
+                        table_hdr = _active_table_header_at(head_raw, tail_raw)
+                        if table_hdr is not None:
+                            carry_next = f"{table_hdr}\n"
+                return await self._perform_rollover_locked(
+                    raw_seg,
+                    committed,
+                    self._last_sent_body or " ",
+                    carry_next,
+                    is_final=is_final,
+                    skip_head_write=True,
+                    _depth=_depth,
+                )
+            if probe is None:
+                probe = self._make_cached_budget_probe()
+            current_bytes = measure_card_envelope_bytes(probe(head_prepared))
+            reduced_max = max(2048, min(self.max_card_bytes - 2048, int(current_bytes * 0.7)))
             cut2, head2, carry2 = find_markdown_split_point(
-                raw_seg[:forced_cut],
-                max_bytes=max(4096, self.max_card_bytes // 2),
+                raw_seg,
+                max_bytes=reduced_max,
                 card_factory=probe,
             )
-            return await self._perform_rollover_locked(raw_seg, cut2, head2, carry2, is_final=is_final)
+            if cut2 >= len(raw_seg):
+                self.state = StreamState.FALLBACK_STATIC
+                return False
+            return await self._perform_rollover_locked(
+                raw_seg,
+                cut2,
+                head2,
+                carry2,
+                is_final=is_final,
+                _depth=_depth,
+            )
         if res == "fallback":
             self.state = StreamState.FALLBACK_STATIC
             return False
 
         self._last_sent_body = head_prepared
+        self._last_committed_raw_len = len(raw_seg)
         self._last_body_flush_at = time.monotonic()
         return True
 
@@ -1336,10 +1589,90 @@ class CardStreamSession:
         carry_prefix: str,
         *,
         is_final: bool,
+        skip_head_write: bool = False,
+        _depth: int = 0,
     ) -> bool:
         """Close current card at ``cut``, advance ``segment_start_offset``, and open continuation card(s)."""
+        if _depth >= _MAX_ROLLOVER_DEPTH:
+            self.state = StreamState.FALLBACK_STATIC
+            return False
+
+        # If carry_prefix alone exhausted budget (cut <= len(_carry_prefix)), drop carry_prefix
+        # and re-split the raw unprefixed tail so we never silently drop characters.
+        pre_write_res: Optional[str] = None
+        if not skip_head_write and self._carry_prefix and cut <= len(self._carry_prefix):
+            self._carry_prefix = ""
+            raw_seg = self.full_text[self.segment_start_offset :]
+            probe = self._make_cached_budget_probe()
+            cut, head_prepared, carry_prefix = find_markdown_split_point(
+                raw_seg,
+                max_bytes=self.max_card_bytes,
+                card_factory=probe,
+            )
+            if cut >= len(raw_seg):
+                # Dropping _carry_prefix freed enough budget for the entire remaining segment to fit
+                # on the current card — write in place instead of opening an empty continuation card.
+                pre_write_res = await self._put_content_with_recovery(EL_MD_BODY, head_prepared or " ")
+                if pre_write_res == "ok":
+                    self._last_sent_body = head_prepared or " "
+                    self._last_committed_raw_len = len(raw_seg)
+                    self._last_body_flush_at = time.monotonic()
+                    return True
+                if pre_write_res == "fallback":
+                    self.state = StreamState.FALLBACK_STATIC
+                    return False
+
         self.state = StreamState.ROLLOVER
-        await self._put_content_with_recovery(EL_MD_BODY, head_prepared or " ")
+        effective_cut = cut
+        effective_carry = carry_prefix
+        if not skip_head_write:
+            write_res = (
+                pre_write_res
+                if pre_write_res is not None
+                else await self._put_content_with_recovery(EL_MD_BODY, head_prepared or " ")
+            )
+            if write_res == "fallback":
+                self.state = StreamState.FALLBACK_STATIC
+                return False
+            if write_res == "rollover":
+                if self._last_put_failed_code != ERR_STREAM_TIMEOUT_CLOSED:
+                    # Server rejected the split chunk with 200860; retry once with a 30% smaller budget.
+                    retry_probe = self._make_cached_budget_probe()
+                    cur_bytes = measure_card_envelope_bytes(retry_probe(head_prepared or " "))
+                    smaller_max = max(1024, int(cur_bytes * 0.7))
+                    cut_r, head_r, carry_r = find_markdown_split_point(
+                        raw_seg,
+                        max_bytes=smaller_max,
+                        card_factory=retry_probe,
+                    )
+                    retry_res = await self._put_content_with_recovery(EL_MD_BODY, head_r or " ")
+                    if retry_res == "ok":
+                        effective_cut = cut_r
+                        effective_carry = carry_r
+                        head_prepared = head_r
+                        self._last_sent_body = head_r or " "
+                        self._last_committed_raw_len = effective_cut
+                    else:
+                        self.state = StreamState.FALLBACK_STATIC
+                        return False
+                else:
+                    # Card 1 died with 200850 during rollover write: keep uncommitted text for Card 2.
+                    effective_cut = min(self._last_committed_raw_len, len(raw_seg))
+                    effective_carry = ""
+                    if effective_cut > 0:
+                        head_raw = raw_seg[:effective_cut]
+                        tail_raw = raw_seg[effective_cut:]
+                        fence_state = _open_fence_state_at(head_raw)
+                        if fence_state is not None:
+                            effective_carry = f"{fence_state[0]}{fence_state[1]}\n"
+                        else:
+                            table_hdr = _active_table_header_at(head_raw, tail_raw)
+                            if table_hdr is not None:
+                                effective_carry = f"{table_hdr}\n"
+            else:
+                self._last_sent_body = head_prepared or " "
+                self._last_committed_raw_len = effective_cut
+
         await self._patch_settings_safe(
             streaming_mode=False,
             summary=head_prepared[:60] if head_prepared else t("stream_part_summary", self.language, part=self._part_index),
@@ -1348,53 +1681,73 @@ class CardStreamSession:
         had_status = bool(self._status_notice)
         self._status_notice = ""
         self._approval_notice_active = False
+        thinking_snap = len(self.thinking_text)
+        tool_snap = len(self._tool_entries)
         if self._panel_inserted or had_status or self._has_live_panel_activity():
-            await self._finalize_panel_after_close_locked(had_status=had_status)
-        self._archive_panel_content_for_rollover()
+            await self._finalize_panel_after_close_locked()
+        self._archive_panel_content_for_rollover(
+            thinking_prefix_len=thinking_snap,
+            tool_prefix_len=tool_snap,
+        )
 
-        consumed_from_full = max(1, cut - len(self._carry_prefix))
+        if effective_cut > len(self._carry_prefix):
+            consumed_from_full = effective_cut - len(self._carry_prefix)
+        elif skip_head_write or effective_cut == 0:
+            consumed_from_full = 0
+        else:
+            consumed_from_full = 1
         self.segment_start_offset = min(len(self.full_text), self.segment_start_offset + consumed_from_full)
-        self._carry_prefix = carry_prefix
+        self._carry_prefix = effective_carry
         self._part_index += 1
 
         created = await self._create_initial_card(title=t("stream_cont_title", self.language, part=self._part_index))
         if not created:
-            self.state = StreamState.FALLBACK_STATIC
-            if is_final:
-                return await self._flush_fallback_static()
+            if self.state != StreamState.CLOSED:
+                self.state = StreamState.FALLBACK_STATIC
+                if is_final:
+                    return await self._flush_fallback_static()
             return True
 
-        return await self._flush_body_locked(is_final=is_final)
+        return await self._flush_body_locked(is_final=is_final, _depth=_depth + 1)
 
     async def _finalize_stream(self) -> bool:
         """Finalize the active CardKit stream, shielded against Hermes's 5s stream timeout."""
         task = asyncio.create_task(self._finalize_stream_inner())
+        self._bg_tasks.add(task)
+        waiter_cancelled = False
+
+        def _on_done(done_task: asyncio.Task[bool]) -> None:
+            self._bg_tasks.discard(done_task)
+            if done_task.cancelled() or not waiter_cancelled:
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.warning("[feishu_card2] Shielded finalize failed: %s", exc)
+
+        task.add_done_callback(_on_done)
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            # Keep the background finalization alive even if Gateway's stream timeout cancels the waiter.
-            def _log_bg(done_task: asyncio.Task[bool]) -> None:
-                if done_task.cancelled():
-                    return
-                exc = done_task.exception()
-                if exc is not None:
-                    logger.warning("[feishu_card2] Shielded finalize failed: %s", exc)
-
-            task.add_done_callback(_log_bg)
+            waiter_cancelled = True
             raise
 
     async def _best_effort_cleanup_card_before_fallback_locked(self) -> None:
-        """Best-effort finalize the original card's status/panel/stop bar before sending static fallback."""
+        """Best-effort close streaming_mode and finalize status/panel/stop bar before sending static fallback."""
         if not self.card_id:
-            return
-        if not (self._panel_inserted or self._status_notice or not self._status_deleted or self._stop_bar_present):
             return
         had_status = bool(self._status_notice)
         self._status_notice = ""
         self._approval_notice_active = False
         try:
+            summary = (
+                " ".join(self._last_sent_body.split()).strip()[:60]
+                if self._last_sent_body
+                else t("stream_summary_completed", self.language)
+            )
+            await self._patch_settings_safe(streaming_mode=False, summary=summary)
             await self._remove_stop_bar_locked()
-            await self._finalize_panel_after_close_locked(had_status=had_status)
+            if self._panel_inserted or had_status or not self._status_deleted:
+                await self._finalize_panel_after_close_locked()
         except Exception as exc:
             logger.warning(
                 "[feishu_card2] CardKit fallback cleanup failed for card=%s: %s",
@@ -1408,16 +1761,22 @@ class CardStreamSession:
                 return True
             if self.state == StreamState.FALLBACK_STATIC or not self.card_id:
                 await self._best_effort_cleanup_card_before_fallback_locked()
-                return await self._flush_fallback_static()
+                ok = await self._flush_fallback_static()
+                self._cancel_timers()
+                return ok
 
             self.state = StreamState.FINALIZING
             # Push the final body FIRST so the user's answer lands immediately under tight timeouts.
             ok = await self._flush_body_locked(is_final=True)
+            if self.state == StreamState.CLOSED:
+                self._cancel_timers()
+                return ok
             if not ok and self.state == StreamState.FALLBACK_STATIC:
                 await self._best_effort_cleanup_card_before_fallback_locked()
-                return await self._flush_fallback_static()
+                fb_ok = await self._flush_fallback_static()
+                self._cancel_timers()
+                return fb_ok
 
-            had_status = bool(self._status_notice)
             self._status_notice = ""
             self._approval_notice_active = False
             # Async background subagents outlive this parent turn; show 🔄 instead of stuck ⏳.
@@ -1429,7 +1788,7 @@ class CardStreamSession:
             summary = " ".join(seg.split()).strip()[:60] or t("stream_summary_completed", self.language)
             await self._patch_settings_safe(streaming_mode=False, summary=summary)
             await self._remove_stop_bar_locked()
-            await self._finalize_panel_after_close_locked(had_status=had_status)
+            await self._finalize_panel_after_close_locked()
             if self.footer_stats:
                 try:
                     self._stats_elapsed, self._stats_tools = self._format_footer_stats()
@@ -1441,12 +1800,28 @@ class CardStreamSession:
                         exc,
                     )
             self.state = StreamState.CLOSED
+            self._cancel_timers()
             return True
 
     async def _flush_fallback_static(self) -> bool:
         """Level 2 & 3 fallback: send remaining text as static Card 2.0 chunks or plain text."""
         remaining_raw = self._current_raw_segment() or " "
-        chunks = split_markdown_for_cards(remaining_raw, max_bytes=self.max_card_bytes)
+        worst_title = t("stream_cont_title", self.language, part=self._part_index + 99)
+
+        def _static_probe(md_chunk: str) -> dict[str, Any]:
+            return build_static_card(
+                md_chunk,
+                title=worst_title,
+                summary=md_chunk[:60],
+                prepare_markdown=False,
+            )
+
+        chunks = split_markdown_for_cards(
+            remaining_raw,
+            max_bytes=self.max_card_bytes,
+            card_factory=_static_probe,
+            size_fn=measure_cardkit_create_bytes,
+        )
         all_ok = True
         for idx, chunk in enumerate(chunks):
             title = (
@@ -1478,6 +1853,9 @@ class CardStreamSession:
                 sent_ok = False
             if not sent_ok:
                 all_ok = False
+        self._used_fallback_static = True
+        self.card_id = None
+        self.card_message_id = None
         self.state = StreamState.CLOSED
         return all_ok
 
@@ -1598,7 +1976,7 @@ class CardStreamSession:
         header_title = self._format_panel_header_title(
             total_tools=total_tools,
             shown_tools=len(tool_lines),
-            thinking_chars=len(raw_thinking),
+            thinking_chars=self._thinking_trimmed_chars + len(raw_thinking),
             has_thinking=has_thinking,
             has_tools=bool(tool_lines),
         )
@@ -1879,7 +2257,6 @@ class CardStreamSession:
     async def _finalize_panel_after_close_locked(
         self,
         *,
-        had_status: bool = False,
         budget_override: Optional[int] = None,
     ) -> None:
         """Replace live preview/status bar with the complete collapsed panel AFTER ``streaming_mode=False``."""
@@ -1926,10 +2303,6 @@ class CardStreamSession:
             if res.ok:
                 self._status_deleted = True
                 self._panel_inserted = True
-                self._panel_has_thinking = has_thinking
-                self._panel_has_tools = has_tools
-                self._last_sent_thinking = thinking_md if has_thinking else ""
-                self._last_sent_tools = tools_md if has_tools else ""
                 return
             if getattr(res, "code", None) == ERR_BODY_TOO_LARGE and budget_override is None:
                 smaller = min(self.panel_max_bytes // 2, 4096)
@@ -1937,7 +2310,7 @@ class CardStreamSession:
                     "[feishu_card2] CardKit compact finalize hit 200860; retrying with panel budget=%d",
                     smaller,
                 )
-                await self._finalize_panel_after_close_locked(had_status=had_status, budget_override=smaller)
+                await self._finalize_panel_after_close_locked(budget_override=smaller)
                 return
             logger.warning(
                 "[feishu_card2] CardKit compact finalize swap failed code=%s msg=%s; falling back to POST",
@@ -1965,15 +2338,10 @@ class CardStreamSession:
                 "[feishu_card2] CardKit panel finalize hit 200860; retrying with panel budget=%d",
                 smaller,
             )
-            await self._finalize_panel_after_close_locked(had_status=had_status, budget_override=smaller)
+            await self._finalize_panel_after_close_locked(budget_override=smaller)
             return
 
-        if res.ok:
-            self._panel_has_thinking = has_thinking
-            self._panel_has_tools = has_tools
-            self._last_sent_thinking = thinking_md if has_thinking else ""
-            self._last_sent_tools = tools_md if has_tools else ""
-        else:
+        if not res.ok:
             logger.warning(
                 "[feishu_card2] CardKit panel finalize failed code=%s msg=%s",
                 getattr(res, "code", None),
@@ -2015,8 +2383,10 @@ class CardStreamSession:
         with_sequence: bool = True,
         include_uuid: bool = True,
     ) -> FeishuApiResult:
-        """Execute a CardKit REST write with exception guard and 300317 sequence retry."""
-        for attempt in range(2):
+        """Execute a CardKit REST write with exception guard, 300317 sequence retry, and 200810 backoff retry."""
+        retried_seq = False
+        retried_interacting = False
+        while True:
             await self._bucket.acquire()
             req_body = dict(body) if body is not None else {}
             if with_sequence:
@@ -2034,22 +2404,25 @@ class CardStreamSession:
             except Exception as exc:
                 logger.warning("[feishu_card2] CardKit %s %s exception: %s", method, uri, exc)
                 return FeishuApiResult(ok=False, code=-1, msg=str(exc))
-            if (
-                with_sequence
-                and attempt == 0
-                and not getattr(res, "ok", False)
-                and getattr(res, "code", None) == ERR_SEQUENCE_CONFLICT
-            ):
-                self._sequence += 10
-                continue
+            if not getattr(res, "ok", False):
+                code = getattr(res, "code", None)
+                if with_sequence and not retried_seq and code == ERR_SEQUENCE_CONFLICT:
+                    retried_seq = True
+                    self._sequence += 10
+                    continue
+                if not retried_interacting and code == ERR_CARD_INTERACTING:
+                    retried_interacting = True
+                    await asyncio.sleep(0.3)
+                    continue
             return res
-        return FeishuApiResult(ok=False, code=-1, msg="unexpected retry exhaustion")
 
     async def _patch_element_content_with_retry(self, element_id: str, content: str) -> str:
-        """Non-streaming in-place content PATCH (sequence conflict retry handled in _cardkit_request)."""
+        """Non-streaming in-place content PATCH (300317 & 200810 retry handled in _cardkit_request)."""
         res = await self._patch_element_safe(element_id, {"content": content})
         if res.ok:
+            self._last_put_failed_code = None
             return "ok"
+        self._last_put_failed_code = getattr(res, "code", None)
         if res.code == ERR_BODY_TOO_LARGE:
             return "rollover"
         logger.warning(
@@ -2062,19 +2435,13 @@ class CardStreamSession:
 
     async def _put_content_with_recovery(self, element_id: str, content: str) -> str:
         """Returns 'ok', 'rollover', or 'fallback'."""
+        self._last_put_failed_code = None
         if self._streaming_closed_by_server:
             return await self._patch_element_content_with_retry(element_id, content)
 
         res = await self._put_content_simple(element_id, content)
         if res.ok:
             return "ok"
-
-        if res.code == ERR_CARD_INTERACTING:
-            await asyncio.sleep(0.3)
-            retry = await self._put_content_simple(element_id, content)
-            if retry.ok:
-                return "ok"
-            res = retry
 
         if _is_streaming_mode_closed_error(res):
             original_res = res
@@ -2098,7 +2465,9 @@ class CardStreamSession:
             if patch_result == "rollover":
                 return "rollover"
             if original_res.code == ERR_STREAM_TIMEOUT_CLOSED:
+                self._last_put_failed_code = ERR_STREAM_TIMEOUT_CLOSED
                 return "rollover"
+            self._last_put_failed_code = getattr(original_res, "code", None)
             logger.warning(
                 "[feishu_card2] CardKit streaming mode closed and in-place PATCH failed element=%s code=%s msg=%s; falling back to static",
                 element_id,
@@ -2107,6 +2476,7 @@ class CardStreamSession:
             )
             return "fallback"
 
+        self._last_put_failed_code = getattr(res, "code", None)
         if res.code == ERR_BODY_TOO_LARGE:
             return "rollover"
 
@@ -2291,9 +2661,61 @@ class CardStreamManager:
         if callable(touch):
             touch(session)
 
+    def _prune_stale_sessions(self, *, ttl_s: float = _SESSION_IDLE_TTL_S) -> None:
+        """Evict idle/abandoned stream sessions that never received ``finalize=True``."""
+        if not self._sessions:
+            return
+        now = time.monotonic()
+        for key, sess in list(self._sessions.items()):
+            last_act = getattr(sess, "_last_activity_at", getattr(sess, "_created_at", now))
+            if sess.state == StreamState.CLOSED or (now - last_act > ttl_s):
+                if self._sessions.get(key) is sess:
+                    self._sessions.pop(key, None)
+                sess._cancel_timers()
+                if sess.state != StreamState.CLOSED:
+                    sess.state = StreamState.CLOSED
+                self._registry.unregister_stream(sess)
+
+    async def close_all(self) -> None:
+        """Shut down all active/parked sessions, cancel timers, and unregister cleanly on disconnect."""
+        for key in list(self._pending_final_timers.keys()):
+            self._cancel_pending_final_timer(key)
+        self._pending_final_timers.clear()
+
+        seen_ids: set[int] = set()
+        sessions_to_close: list[CardStreamSession] = []
+        for sess in list(self._sessions.values()) + list(self._pending_final_cards.values()):
+            if id(sess) not in seen_ids:
+                seen_ids.add(id(sess))
+                sessions_to_close.append(sess)
+
+        self._sessions.clear()
+        self._pending_final_cards.clear()
+        self._recent_final_cards.clear()
+
+        for sess in sessions_to_close:
+            sess._cancel_timers()
+            self._registry.unregister_stream(sess)
+            if (sess.state not in {StreamState.IDLE, StreamState.CLOSED} and sess.card_id) or sess.state == StreamState.CREATING:
+                try:
+                    await sess.interrupt()
+                except Exception as exc:
+                    logger.debug("[feishu_card2] Stream close_all interrupt skipped: %s", exc)
+                    sess._interrupted = True
+                    sess.state = StreamState.CLOSED
+            else:
+                sess._interrupted = True
+                sess.state = StreamState.CLOSED
+            bg_tasks = list(getattr(sess, "_bg_tasks", ()))
+            for task in bg_tasks:
+                if not task.done():
+                    task.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+
     def _record_recent_final_card(self, session: CardStreamSession) -> None:
         """Remember a finalized stream card so a trailing unflagged footer send can find it."""
-        if not getattr(session, "card_id", None):
+        if getattr(session, "_used_fallback_static", False) or not getattr(session, "card_id", None):
             return
         chat_id = getattr(session, "chat_id", "")
         thread_id = getattr(session, "thread_id", None)
@@ -2330,17 +2752,22 @@ class CardStreamManager:
         if time.monotonic() - finalized_at > RECENT_FOOTER_WINDOW_S:
             self._recent_final_cards.pop(key, None)
             return None
-        if getattr(session, "_unflagged_footer_captured", False):
-            return None
-        try:
-            ok = await session.set_footer_note(text)
-        except Exception as exc:  # noqa: BLE001 - a failed capture must fall back, not raise
-            logger.warning("[feishu_card2] Unflagged footer capture failed (chat=%s): %s", chat_id, exc)
-            return None
-        if not ok:
-            return None
-        session._unflagged_footer_captured = True
-        return session.card_message_id or ""
+        capture_lock = getattr(session, "_footer_capture_lock", None)
+        if capture_lock is None:
+            capture_lock = asyncio.Lock()
+            session._footer_capture_lock = capture_lock
+        async with capture_lock:
+            if getattr(session, "_unflagged_footer_captured", False):
+                return None
+            try:
+                ok = await session.set_footer_note(text)
+            except Exception as exc:  # noqa: BLE001 - a failed capture must fall back, not raise
+                logger.warning("[feishu_card2] Unflagged footer capture failed (chat=%s): %s", chat_id, exc)
+                return None
+            if not ok:
+                return None
+            session._unflagged_footer_captured = True
+            return session.card_message_id or ""
 
     def _cancel_pending_final_timer(self, key: tuple[str, str]) -> None:
         task = self._pending_final_timers.pop(key, None)
@@ -2391,16 +2818,27 @@ class CardStreamManager:
         chat_id: Optional[str] = None,
         reply_to: Optional[str] = None,
         turn_id: Optional[str] = None,
+        thread_id: Optional[str] = None,
     ) -> bool:
         if not chat_id or self._adapter.transport is None:
             return False
 
-        thread_id = self._adapter.lookup_thread_for_reply(reply_to)
+        self._prune_stale_sessions()
+        lookup_thread = getattr(self._adapter, "lookup_thread_for_reply", None)
+        if callable(lookup_thread):
+            try:
+                thread_id = lookup_thread(reply_to, explicit_thread_id=thread_id)
+            except TypeError:
+                thread_id = thread_id or lookup_thread(reply_to)
         key = self._key(chat_id, thread_id)
         session = self._sessions.get(key)
 
         if session is None or session.state == StreamState.CLOSED:
             await self._flush_stale_pending_final(key)
+            # Re-check after await in case a concurrent frame already created a session for this key.
+            session = self._sessions.get(key)
+
+        if session is None or session.state == StreamState.CLOSED:
             if not reply_to:
                 pop_anchor = getattr(self._registry, "pop_subagent_reply_anchor", None)
                 if callable(pop_anchor):
@@ -2408,8 +2846,16 @@ class CardStreamManager:
                     if anchored:
                         reply_to = anchored
                         if not thread_id:
-                            thread_id = self._adapter.lookup_thread_for_reply(reply_to)
-                            key = self._key(chat_id, thread_id)
+                            new_thread_id = self._adapter.lookup_thread_for_reply(reply_to)
+                            if new_thread_id:
+                                thread_id = new_thread_id
+                                key = self._key(chat_id, thread_id)
+                                await self._flush_stale_pending_final(key)
+                                existing = self._sessions.get(key)
+                                if existing is not None and existing.state != StreamState.CLOSED:
+                                    session = existing
+
+        if session is None or session.state == StreamState.CLOSED:
             settings = self._adapter.behavior_settings
             lookup_sender = getattr(self._adapter, "lookup_sender_for_message", None)
             initiator_id = lookup_sender(reply_to) if callable(lookup_sender) and reply_to else None
@@ -2482,10 +2928,13 @@ class CardStreamManager:
         ):
             stripped = (text or "").strip()
             if _is_approval_boundary_text(stripped):
-                session.awaiting_approval_resume = True
-                session._approval_notice_active = True
-                await session.set_status_notice(stripped)
-                return True
+                if session.can_accept_status_notice():
+                    session.awaiting_approval_resume = True
+                    session._approval_notice_active = True
+                    if await session.set_status_notice(stripped):
+                        return True
+                    session.awaiting_approval_resume = False
+                    session._approval_notice_active = False
             if stripped in {"", "✅"} and (
                 session.state == StreamState.CREATING
                 or session.card_id
@@ -2498,9 +2947,13 @@ class CardStreamManager:
                     and session.card_id
                     and (session.thinking_text.strip() or session._tool_entries)
                 ):
-                    self._sessions.pop(key, None)
+                    if self._sessions.get(key) is session:
+                        self._sessions.pop(key, None)
                     self._registry.unregister_stream(session)
-                    self._cancel_pending_final_timer(key)
+                    if key in self._pending_final_cards and self._pending_final_cards.get(key) is not session:
+                        await self._flush_stale_pending_final(key)
+                    else:
+                        self._cancel_pending_final_timer(key)
                     self._pending_final_cards[key] = session
                     self._schedule_pending_final_fallback(key, session)
                     logger.info(
@@ -2520,7 +2973,8 @@ class CardStreamManager:
             raise
         finally:
             if finalize or session.state == StreamState.CLOSED:
-                self._sessions.pop(key, None)
+                if self._sessions.get(key) is session:
+                    self._sessions.pop(key, None)
                 self._registry.unregister_stream(session)
                 self._record_recent_final_card(session)
         return ok
@@ -2539,7 +2993,7 @@ class CardStreamManager:
             if candidate is None or candidate.state == StreamState.CLOSED:
                 continue
             cand_mid = str(getattr(candidate, "card_message_id", "") or "").strip()
-            if expected_mid and cand_mid and cand_mid != expected_mid:
+            if expected_mid and cand_mid != expected_mid:
                 continue
             return candidate
         return None
@@ -2558,17 +3012,19 @@ class CardStreamManager:
         pending = self._pending_final_cards.get(key)
         if pending is not None:
             cand_mid = str(getattr(pending, "card_message_id", "") or "").strip()
-            if not expected_mid or not cand_mid or cand_mid == expected_mid:
+            if not expected_mid or cand_mid == expected_mid:
                 self._cancel_pending_final_timer(key)
-                self._pending_final_cards.pop(key, None)
+                if self._pending_final_cards.get(key) is pending:
+                    self._pending_final_cards.pop(key, None)
                 self._recent_final_cards.pop(key, None)
                 await pending.interrupt(reason=reason)
 
         session = self._sessions.get(key)
         if session is not None:
             cand_mid = str(getattr(session, "card_message_id", "") or "").strip()
-            if not expected_mid or not cand_mid or cand_mid == expected_mid:
-                self._sessions.pop(key, None)
+            if not expected_mid or cand_mid == expected_mid:
+                if self._sessions.get(key) is session:
+                    self._sessions.pop(key, None)
                 self._recent_final_cards.pop(key, None)
                 try:
                     await session.interrupt(reason=reason)
@@ -2629,7 +3085,7 @@ class CardStreamManager:
             logger.warning("[feishu_card2] adopt_final_send failed for card (%s): %s", session.card_id, exc)
             return None
         if ok:
-            if footer_note:
+            if footer_note and not getattr(session, "_used_fallback_static", False):
                 try:
                     await session.set_footer_note(footer_note)
                 except Exception as exc:  # noqa: BLE001 - best-effort attach must never fail the send
