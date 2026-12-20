@@ -54,7 +54,7 @@ hermes-feishu-card2/
 ├── transport.py                # lark.ws.Client 长连接线程管理 + OpenAPI 异步调用封装
 ├── turn_registry.py            # TurnContextRegistry：关联 session_id/turn_id 与活跃流式卡
 ├── card_stream.py              # CardKit v1 流式状态机、分段游标、节流队列、序列号锁与降级
-├── card_builder.py             # 6 类 Card JSON 2.0 模板生成器
+├── card_builder.py             # 9+ 类 Card JSON 2.0 模板生成器（流式/静态/Cron/审批/Clarify/模型与选项选择器/Slash确认/2FA表单/更新确认）
 ├── card_budget.py              # 30 KB / 200 元素 / 5 Table 预算检查与 Markdown-aware 拆卡器
 ├── card_actions.py             # card.action.trigger 回调分发、群聊鉴权与表单提取
 ├── i18n.py                     # 英文优先（en/zh）双语文案目录与本地化辅助
@@ -115,7 +115,6 @@ hermes-feishu-card2/
 | 高危命令审批 | `tools.approval` (`resolve_gateway_approval_card`), `gateway.approval_actor` (`approval_refusal`, `approval_is_list_only`, `refusal_text`) | 审批按钮点击鉴权、静默拒绝与结算 |
 | Clarify 澄清提问 | `tools.clarify_gateway` (`get_pending`, `resolve_gateway_clarify`, `mark_awaiting_text`, `SKIPPED`), `gateway.approval_actor` (`clarify_refusal`) | 单选/多选/自定义输入按钮交互与鉴权 |
 | 模型、选项选择器与 Slash 确认 | `BasePlatformAdapter.send_model_picker` / `send_choice_picker`, `gateway.approval_actor` (`picker_refusal`, `update_prompt_refusal`, `slash_confirm_refusal`), `approval.slash_confirm:resolve` | 原生模型/选项切换卡片与选择器鉴权；`approval.slash_confirm:resolve` 现已正式列入 `plugin_api.json` 公开白名单 |
-| 持久化与单例工具 | `plugins.plugin_storage` (`plugin_data_dir`, `plugin_db`), `plugins.plugin_utils` (`lazy_singleton`, `SingletonSlot`) | 状态与并发原语写入独立插件数据目录（`[SILENT]`/`NO_REPLY` 已由 `GatewayStreamConsumer` 统一过滤） |
 | 配置向导 | `hermes_cli.gateway_setup_wizard`, `hermes_cli.setup`, `hermes_cli.cli_output` | 接入 `hermes gateway setup` 交互式配置向导 |
 
 > **访问控制职责边界**：本插件**不引入** `OwnAccessPolicyMixin`，所有用户白名单、群聊白名单与 DM 配对统一交由 Hermes Gateway 内置多层鉴权处理（通过 `ctx.register_platform` 声明 `allowed_users_env`、`allow_all_env`、`group_allowed_chats_env` 与 `allowlist_suppresses_pairing=True`），适配器自身仅负责飞书特有的群 `@mention` 触发过滤，避免双重拦截和口径分裂。
@@ -134,103 +133,28 @@ hermes-feishu-card2/
 为杜绝 `.env`、`config.yaml` 与 `config_schema` 三套配置互相覆盖，严格划分两类配置归属，**同一配置项绝不在两处重复声明**：
 
 - **接入与安全层（`.env` / `gateway.platforms.feishu_card2.extra`）**：`FEISHU_CARD2_APP_ID`、`FEISHU_CARD2_APP_SECRET`、`FEISHU_CARD2_DOMAIN`、`FEISHU_CARD2_HOME_CHANNEL`、`FEISHU_CARD2_ALLOWED_USERS`、`FEISHU_CARD2_ALLOW_ALL_USERS`、`FEISHU_CARD2_GROUP_ALLOWED_CHATS`。读取优先级固定为：`scoped env > gateway.platforms.feishu_card2.extra (YAML) > 默认值`（由 `extra_or_secret` 与 `apply_yaml_config_fn` 保证）。
-- **展示与行为开关层（`config_schema` → `plugins.entries.feishu-card2.settings.*`）**：仅通过 `ctx.get_config(...)` 读取，可在桌面端设置页或通过 `hermes config set plugins.entries.feishu-card2.settings.<key> <value>`（及 `config.yaml`）修改；流式思考增量 `on_stream_delta(delta_type="reasoning")` 依赖宿主设置 `plugins.stream_reasoning_deltas: true`。
+- **展示与行为开关层（`config_schema` → `plugins.entries.feishu-card2.settings.*`）**：仅通过 `ctx.get_config(...)` 读取，可在桌面端设置页或通过 `hermes config set plugins.entries.feishu-card2.settings.<key> <value>`（及 `config.yaml`）修改；流式思考增量 `on_stream_delta(kind="reasoning")` 依赖宿主设置 `plugins.stream_reasoning_deltas: true`。
 
-```yaml
-name: feishu-card2
-label: Feishu Card 2.0
-kind: platform
-manifest_version: 2
-api_version: 1
-version: 0.1.7
-requires_hermes: ">=0.23.0"
-license: MIT
-description: Full Feishu/Lark Card JSON 2.0 & CardKit v1 streaming adapter for Hermes Agent
-tags: [gateway, feishu, lark, card2]
-
-provides_hooks:
-  - pre_llm_call
-  - pre_tool_call
-  - post_tool_call
-  - on_stream_start
-  - on_stream_delta
-  - on_stream_end
-
-requires_env:
-  - name: FEISHU_CARD2_APP_ID
-    description: "飞书/Lark 自建应用 App ID"
-    prompt: "Feishu App ID"
-    password: false
-  - name: FEISHU_CARD2_APP_SECRET
-    description: "飞书/Lark 自建应用 App Secret"
-    prompt: "Feishu App Secret"
-    password: true
-
-optional_env:
-  - name: FEISHU_CARD2_DOMAIN
-    description: "开放平台区域：feishu（国内 open.feishu.cn）或 lark（国际 open.larksuite.com），默认 feishu"
-    prompt: "Domain (feishu/lark)"
-    password: false
-  - name: FEISHU_CARD2_HOME_CHANNEL
-    description: "Cron 定时任务默认投递的 chat_id"
-    prompt: "Home chat_id (optional)"
-    password: false
-  - name: FEISHU_CARD2_ALLOWED_USERS
-    description: "允许对话的用户 open_id 列表（逗号分隔）"
-    prompt: "Allowed user open_ids"
-    password: false
-  - name: FEISHU_CARD2_ALLOW_ALL_USERS
-    description: "是否允许所有私聊用户访问（true/false，默认 false）"
-    prompt: "Allow all DM users (true/false)"
-    password: false
-  - name: FEISHU_CARD2_GROUP_ALLOWED_CHATS
-    description: "允许响应的群聊 chat_id 列表（逗号分隔）"
-    prompt: "Allowed group chat_ids"
-    password: false
-
-config_schema:
-  streaming_enabled:
-    type: bool
-    default: true
-    label: "启用 CardKit 流式卡片"
-    description: "关闭后直接发送静态 Card 2.0 卡片"
-  show_thinking:
-    type: bool
-    default: true
-    label: "显示思考过程折叠区"
-  show_tool_timeline:
-    type: bool
-    default: true
-    label: "显示工具调用进度"
-  throttle_ms:
-    type: int
-    default: 200
-    label: "流式正文刷新节流（毫秒）"
-  require_mention_in_group:
-    type: bool
-    default: true
-    label: "群聊需 @机器人触发"
-```
+完整权威清单以仓库根目录 [`plugin.yaml`](../plugin.yaml) 为准（`v0.2.0`）：
+- **元数据**：`name: feishu-card2`、`kind: platform`、`manifest_version: 2`、`api_version: 1`、`version: 0.2.0`、`requires_hermes: ">=0.23.0"`
+- **`provides_hooks`（12 项）**：`pre_llm_call`、`on_tool_start`、`post_tool_call`、`on_stream_start`、`on_stream_delta`、`on_stream_end`、`subagent_start`、`subagent_stop`、`post_compaction`、`pre_approval_request`、`post_approval_response`、`agent_loop_stopped`
+- **`requires_env` / `optional_env`**：`FEISHU_CARD2_APP_ID`、`FEISHU_CARD2_APP_SECRET`（必填）；`FEISHU_CARD2_DOMAIN`、`FEISHU_CARD2_HOME_CHANNEL`、`FEISHU_CARD2_ALLOWED_USERS`、`FEISHU_CARD2_ALLOW_ALL_USERS`、`FEISHU_CARD2_GROUP_ALLOWED_CHATS`（可选）
+- **`config_schema`（17 项英文优先展示与行为配置）**：`streaming_enabled`、`show_thinking`、`show_tool_timeline`、`footer_stats`、`footer_capture_unflagged`、`throttle_ms`（默认 `200`，范围 `50–2000`）、`require_mention_in_group`、`language`（`en`/`zh`，默认 `en`）、`tool_preview_chars`、`tool_preview_max_params`、`tool_timeline_max_entries`、`thinking_max_chars`、`panel_streaming_mode`（`fixed-window`/`compact`）、`panel_throttle_ms`（默认 `500`，范围 `100–5000`）、`thinking_preview_lines`（默认 `2`，范围 `1–6`）、`processing_reactions`、`show_stop_button`
 
 ### 3.4 `pyproject.toml` 依赖卫生
 
-所有第三方包必须显式声明版本上限（符合 Hermes 依赖安全策略），开发依赖使用 PEP 735 `[dependency-groups]` 避免干扰宿主的 `uv` 工作区解析：
+所有第三方包显式声明版本上下界（符合 Hermes 依赖安全策略），开发依赖使用 PEP 735 `[dependency-groups]` 避免干扰宿主的 `uv` 工作区解析，权威声明见 [`pyproject.toml`](../pyproject.toml)：
 
 ```toml
 [project]
 name = "hermes-feishu-card2"
-version = "0.1.0"
-requires-python = ">=3.11"
+version = "0.2.0"
+requires-python = ">=3.11,<3.15"
 dependencies = [
   "lark-oapi>=1.6.8,<2",
-]
-
-[dependency-groups]
-dev = [
-  "pytest>=8.0,<10",
-  "pytest-asyncio>=0.23,<2",
-  "ruff>=0.6,<1",
-  "mypy>=1.11,<2",
+  "httpx>=0.27,<1",
+  "requests>=2.28,<3",
+  "websockets>=11,<17",
 ]
 ```
 
@@ -272,7 +196,7 @@ dev = [
   - `by_route_key[(chat_id, thread_id)] -> StreamSession`（及 `(chat_id, reply_to)` 锚点索引）
   - `by_session_id[session_id] -> StreamSession`（在 `pre_llm_call` / `on_stream_start` 时读取 `gateway.session_context.get_session_env` 中的 `HERMES_SESSION_PLATFORM` / `HERMES_SESSION_CHAT_ID` / `HERMES_SESSION_THREAD_ID` / `HERMES_SESSION_KEY` / `HERMES_SESSION_MESSAGE_ID`；对于 `on_stream_start` / `on_stream_delta` / `on_stream_end` 还需校验 `surface == "feishu_card2"` 或 `HERMES_SESSION_PLATFORM == "feishu_card2"` 后再绑定，不依赖未对外统一的 `turn_id` 字符串）
 - **严格过滤规则**：
-  - `pre_tool_call` / `post_tool_call` / `on_stream_delta` 收到事件时，先查 `session_id` 或 `task_id` 是否存在于 `by_session_id`（必要时辅以 `get_session_env("HERMES_SESSION_PLATFORM") == "feishu_card2"` 与 `(chat_id, thread_id)` 精确匹配）；未命中（说明来自 CLI、其他平台或未绑定的子 Agent）直接 `return None` 忽略，彻底防止跨渠道串台。
+  - `on_tool_start` / `post_tool_call` / `on_stream_delta`（并兼容旧版 `pre_tool_call`）收到事件时，先查 `session_id` 或 `task_id` 是否存在于 `by_session_id`（必要时辅以 `get_session_env("HERMES_SESSION_PLATFORM") == "feishu_card2"` 与 `(chat_id, thread_id)` 精确匹配）；未命中（说明来自 CLI、其他平台或未绑定的子 Agent）直接 `return None` 忽略，彻底防止跨渠道串台。
   - 若处于 `plugins.isolation: host` 模式（或未开启 `plugins.stream_reasoning_deltas`），导致思考/工具 Hook 未到达或 `by_session_id` 为空，主正文仍由 `send_stream_frame` 正常流式输出。
 - **确定性回收**：在 `finalize=True`、`on_stream_end`、`interrupt_session_activity` 或超时保护（默认 30 分钟）触发时清理映射，防止内存泄漏。
 
@@ -299,13 +223,13 @@ stateDiagram-v2
 - **单卡串行写锁 + 单调 `sequence`**：每个 `card_id` 持有一把 `asyncio.Lock` 和严格递增的 `sequence: int`（从 `1` 开始），防止并发更新触发 `300317`。
 - **全量文本 + 分段游标（`segment_start_offset`）**：由于 CardKit `PUT .../elements/:element_id/content` 要求传**全量累计文本**，流式会话必须记录 `full_text` 与当前活跃卡的起始偏移 `segment_start_offset`。每次只向当前活跃卡推送 `full_text[segment_start_offset:]`；触发 `ROLLOVER` 拆卡时，按 Markdown 边界计算切分点 `split_pos`，封存旧卡后将 `segment_start_offset = split_pos` 再建新卡，保证新卡不会再次超限。
 - **按需展示思考与工具折叠区**：建卡时**不常驻空的 `thinking_panel`**（仅带 `status_placeholder` 与 `md_body`），避免简单问答出现空白折叠框；仅当首次收到思考增量或工具调用事件时，通过 `POST /open-apis/cardkit/v1/cards/:card_id/elements` 动态插入 `thinking_panel`（若建卡阶段已确认有思考流，也可直接带入并在定稿时对空面板执行 `DELETE`）。
-- **双通道节流与 10 QPS 令牌桶**：正文按 `throttle_ms`（默认 200ms）合并；思考/工具区按约 1000ms 合并；所有写操作共享单卡 10 QPS 令牌桶。
+- **双通道节流与 10 QPS 令牌桶**：正文按 `throttle_ms`（默认 200ms，范围 50–2000ms）合并；思考/工具区按 `panel_throttle_ms`（默认 500ms，范围 100–5000ms）合并；所有写操作共享单卡 10 QPS 令牌桶。
 - **三级降级链路**：
   1. Level 1：CardKit v1 流式更新（首选）。
   2. Level 2：若 CardKit 建卡失败或遇不可恢复错误，转入 `FALLBACK_STATIC`，在 `finalize=True` 时发送静态 Card JSON 2.0（经 `card_budget.py` 拆卡）。
   3. Level 3：若静态卡片仍超限或被拒，切分为纯文本 `msg_type="text"` 发送，确保回复永不丢失。
 - **打断与超时恢复**：
-  - 收到 `200850`（流式超时自动关闭）时，优先尝试一次 `PATCH /settings` 重新开启 `streaming_mode: true`；若失败则立即触发 `ROLLOVER` 封存旧卡并新开续答卡。
+  - 收到 `200850`（流式超时自动关闭）或服务端关流 `300309` 时，优先尝试一次 `PATCH /settings` 重新开启 `streaming_mode: true`；若失败则切换原地 `PATCH` 更新正文，仍不可恢复时触发 `ROLLOVER` 封存旧卡并新开续答卡。
   - 覆写 `interrupt_session_activity`，在用户执行 `/stop` 或新消息打断时停止节流定时器、写入“已中断”状态并调用 `PATCH /settings` 关闭 `streaming_mode`。
 
 ### 4.5 卡片预算控制与 Markdown-Aware 拆卡（`card_budget.py`）
@@ -320,18 +244,22 @@ stateDiagram-v2
 
 ### 4.6 交互卡片回调与安全鉴权（`card_actions.py`）
 
-- **静态交互卡 + 3 秒内同步替换**：审批、Clarify、模型选择、Slash 确认一律通过 `im.v1.message.create` 发送**独立静态 Card JSON 2.0 卡片**（不与流式卡混用）。收到 `card.action.trigger` 后，3 秒内返回 `P2CardActionTriggerResponse`——优先在回调响应中直接返回终态卡片 JSON（同步替换原卡，零额外 API 消耗），耗时动作异步提交到主循环执行。
-- **四类核心路由与鉴权**：
-  1. `hermes_approval`：先调 `approval_refusal(...)`；若被拒，通过私有 Toast（`refusal_text(name)`，仅在允许提示时展示）拦截且绝不改变审批状态；通过则调 `resolve_gateway_approval_card(...)` 并返回“已允许/已拒绝”终态卡（移除按钮、标注审批人及决策）。
-  2. `hermes_clarify`：先调 `clarify_refusal(...)` 与 `get_pending(clarify_id)` 核对；点击选项直接 `resolve_gateway_clarify`，点击“其他（自定义回复）”则调 `mark_awaiting_text(clarify_id)` 并提示用户直接回复文本；支持 `retire_clarify_card(clarify_id, notice)` 在超时或取消时退役卡片。
-  3. `hermes_picker`：经 `picker_refusal` 校验后结算；切换分页直接在回调响应中返回刷新后的卡片 JSON，选择确认后异步触发 `on_model_selected` / `on_choice_selected`。
-  4. **自定义卡片与 Card 2.0 表单（`form_value`）**：非内置前缀的卡片点击或表单提交，提取 `action.value` 与 `action.form_value`，拼装为中性可读文本（**禁止**以 `/` 开头），以 `MessageType.TEXT` 入站，回复锚点严格取 `context.open_message_id`（为空则不设锚点，杜绝 `99992354`）。
+- **静态交互卡 + 3 秒内同步替换**：审批、Clarify、模型/选项选择、Slash 确认、2FA 表单与更新确认一律通过 `im.v1.message.create` 发送**独立静态 Card JSON 2.0 卡片**（不与流式卡混用）。收到 `card.action.trigger` 后，3 秒内返回 `P2CardActionTriggerResponse`——优先在回调响应中直接返回终态卡片 JSON（同步替换原卡，零额外 API 消耗），耗时动作异步提交到主循环执行。
+- **7 类内置 `hermes_route` 路由 + 自定义表单鉴权**：
+  1. `approval`：先调 `approval_refusal(...)`；若被拒，通过私有 Toast（`refusal_text(name)`，`approval_is_list_only` 时静默拦截）拒绝且绝不改变审批状态；通过则调 `resolve_gateway_approval_card(...)` 并返回“已允许/已拒绝”终态卡（移除按钮、标注审批人及决策）。
+  2. `clarify`：先调 `clarify_refusal(...)` 与 `get_pending(clarify_id)` 核对；点击选项直接 `resolve_gateway_clarify`，点击“其他（自定义回复）”则调 `mark_awaiting_text(clarify_id)` 并提示用户直接回复文本；支持 `retire_clarify_card(clarify_id, notice)` 在超时或取消时退役卡片。
+  3. `picker`：经 `picker_refusal` 校验后结算；切换 Provider（`select_static`）或分页直接在回调响应中返回刷新后的卡片 JSON，选择确认后异步触发 `on_model_selected` / `on_choice_selected`。
+  4. `slash_confirm`：经 `slash_confirm_refusal` 校验后调用 `approval.slash_confirm:resolve`，同步返回确认终态卡并异步补丁执行结果。
+  5. `vault_code`：严格 fail-closed 发起本人校验，仅在内存中把密码掩码验证码提交给回调（绝不回显或写日志）。
+  6. `update_prompt`：经 `update_prompt_refusal` 与活跃 `prompt_id`（含重启后 `.update_pending.json` 恢复）校验后原子写入 `HERMES_HOME/.update_response`。
+  7. `stream_stop`：校验 `open_message_id == session.card_message_id` 及群聊发起人权限后返回轻量 Toast，并异步投递 `/stop` 与中断收尾。
+  8. **自定义卡片与 Card 2.0 表单（`form_value`）**：非内置 `hermes_route` 的卡片点击或表单提交，提取 `action.value`、`option` 与 `action.form_value`，拼装为中性可读文本（**禁止**以 `/` 开头），以 `MessageType.TEXT` 入站，回复锚点严格取 `context.open_message_id`（为空则不设锚点，杜绝 `99992354`）。
 
 ### 4.7 多模态与独立 Cron 投递（`media.py` & `standalone.py`）
 
-- **出站媒体**：响应中的图片上传至 `/open-apis/im/v1/images` 获取 `image_key` 后可内嵌 Card 2.0 `img` 元素；PDF/Office/音频/压缩包等按 Hermes Deliverable 模式走 `/open-apis/im/v1/files` + `send_document` 发送。
-- **远端 URL 下载**：必须经 `gateway.platforms.helpers.platform_http_client` 下载，自动享受 SSRF IP 与重定向校验。
-- **独立发送器（`standalone.py`）**：实现 `async def standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False, **kwargs) -> dict`，直接用 `lark_oapi.Client` 将 Cron 报告渲染为标准静态 Card JSON 2.0 卡片投递（带标题、时间戳、预算拆卡与纯文本降级），保证无 Gateway 守护进程时 `hermes cron run` 与 `hermes send` 均正常工作。
+- **出站媒体**：发件前先做 10 MB 图片 / 30 MB 文件防呆校验；图片上传至 `/open-apis/im/v1/images`（无 caption 时直发原生 `image` 消息，带 caption 时内嵌 Card 2.0 `img` + `markdown`）；语音支持通过 `ffmpeg` 自动转码为原生 Ogg/Opus 语音气泡（`audio`，不可用或失败时降级为 `file`）；MP4 视频支持抽取首帧封面并发送原生视频气泡（`media`，失败时降级为 `file`）；其余 PDF/Office/压缩包走 `/open-apis/im/v1/files` + `send_document` 发送。
+- **远端 URL 下载**：必须经 `gateway.platforms.helpers.platform_http_client` 流式分块下载并实时执行字节上限校验，自动享受 SSRF IP 与重定向校验。
+- **独立发送器（`standalone.py`）**：实现 `async def standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False, **kwargs) -> dict`，通过 `FeishuTransport` 持久 Keep-Alive `httpx.AsyncClient` 将 Cron 报告渲染为标准静态 Card JSON 2.0 卡片投递（带标题、时间戳、预算拆卡与纯文本降级），仅在存在 `media_files` 时按需初始化 `lark_oapi.Client` 上传图片/Opus 语音/MP4 视频/文件，保证无 Gateway 守护进程时 `hermes cron run` 与 `hermes send` 均正常工作。
 
 ---
 
@@ -384,7 +312,8 @@ stateDiagram-v2
   1. 编写 Mock 全链路集成测试（入站 → 流式思考/工具/正文 → 审批点击 → 续答定稿）。
   2. 编写 `scripts/feishu_smoke.py`，支持传入 `FEISHU_E2E_APP_ID` / `FEISHU_E2E_APP_SECRET` 与测试群 `chat_id`，一键验证：建卡流式打字机效果、按需思考/工具折叠、6 表格降级、长文分段拆卡、审批与表单回调、Cron 卡片发送。
 - **验收标准**：
-  - `ruff check .`、`mypy .`、`pytest -q` 全部通过。
+  - `hermes --run-module unittest discover -s tests -p "test_*.py" -v`（以及配置了 dev 依赖时的 `ruff check .`、`mypy .`、`pytest -q`）全部通过。
+  - `python3 scripts/feishu_smoke.py --dry-run` 离线 Schema 自检通过。
   - `hermes plugins doctor . --ci` 与 `hermes plugins validate .` 全部通过。
   - 真实飞书测试群跑通 `feishu_smoke.py --scenario all`。
 

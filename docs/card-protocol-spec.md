@@ -85,7 +85,7 @@
 - **Request Body**：
   ```json
   {
-    "settings": "{\"config\":{\"streaming_mode\":false,\"summary\":{\"content\":\"<消息列表摘要，建议截取前 60 字>\"}}}",
+    "settings": "{\"config\":{\"width_mode\":\"fill\",\"streaming_mode\":false,\"summary\":{\"content\":\"<消息列表摘要，建议截取前 60 字>\"}}}",
     "sequence": 99,
     "uuid": "b1e79e20-1dd1-458b-9525-dfeca4015205"
   }
@@ -103,7 +103,7 @@
 | 单卡最多 **200 元素** / 嵌套 5 层 | 过多工具块、按钮或嵌套容器；`collapsible_panel` 内嵌 `form` | 软上限 **180 元素**；历史工具合并为摘要行；禁止在折叠面板内嵌 `form` |
 | `element_id` 格式约束 | 含非法字符、非字母开头或超过 **20 字符** | 统一正则校验 `^[a-zA-Z][a-zA-Z0-9_]{0,19}$` |
 | `11310` (`card table number over limit`) | 单卡 Markdown 表格超过 **5 个** | 渲染前扫描表格数，第 6 个起自动降级为代码块 |
-| 单卡 **10 QPS** / 群聊 **5 QPS** | 高频透传 LLM Token Delta | 按 `card_id` 加串行锁 + 200ms 正文节流 + 1000ms 思考/工具合并窗口 |
+| 单卡 **10 QPS** / 群聊 **5 QPS** | 高频透传 LLM Token Delta | 按 `card_id` 加串行锁 + `throttle_ms`（默认 200ms）正文节流 + `panel_throttle_ms`（默认 500ms，可配 100–5000ms）思考/工具合并窗口 |
 | `200850` (`Card streaming timeout`) | 长工具/慢推理轮次导致飞书自动关闭流式模式 | 优先尝试一次 `PATCH /settings` 重开 `streaming_mode: true`；失败则切换原地 `PATCH` 更新正文，仍失败再 `ROLLOVER` 封存旧卡并新开续答卡 |
 | `200810`（卡片正在交互中） | 卡片交互回调进行中暂时拒绝更新 | 审批/Clarify/选择器一律独立发卡，不与流式卡混用；`PUT /content` 遇 `200810` 先短暂退避重试 1 次（0.3s），仍失败再降级为静态卡 |
 | `300302` (`update_multi is false`) | 流式模式下未设 `update_multi: true` | 建卡与更新强制设置 `"update_multi": true` |
@@ -133,7 +133,7 @@
   - **关流定稿后**：统一替换为折叠态（`expanded: false`）完整 Markdown 面板，内部包含 `thinking_md`、`panel_divider`（`hr`）与 `tools_md`；后台子 Agent 结束后原地 `PUT` 回填并具备 `200860` 降预算重试
 - `footer_note`（11 字符，**定稿按需插入**）：灰色单行 `<font color='grey'>...</font>`（自动将 `<1s` 规范化为 `≤1s`），承载本地耗时/工具数统计并与 Hermes runtime footer 同行合并
 
-最小建卡骨架（无多余空折叠框，避免污染简单问答）：
+最小建卡骨架（无多余空折叠框，避免污染简单问答；当 `show_stop_button: true` 且存在 `chat_id` 时，末尾会额外附加 `stop_bar` `column_set`）：
 
 ```json
 {
@@ -146,26 +146,63 @@
       "print_frequency_ms": { "default": 50 },
       "print_step": { "default": 2 },
       "print_strategy": "fast"
+    },
+    "summary": {
+      "content": "Generating response..."
     }
   },
   "body": {
     "elements": [
       {
-        "tag": "markdown",
+        "tag": "div",
         "element_id": "status_placeholder",
-        "content": "⏳ 正在理解你的请求…"
+        "text": {
+          "tag": "lark_md",
+          "content": "Thinking and preparing response...",
+          "text_size": "notation",
+          "text_color": "grey",
+          "lines": 1
+        }
       },
       {
         "tag": "markdown",
         "element_id": "md_body",
-        "content": ""
+        "content": " "
+      },
+      {
+        "tag": "column_set",
+        "element_id": "stop_bar",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "horizontal_align": "right",
+            "vertical_align": "center",
+            "elements": [
+              {
+                "tag": "button",
+                "element_id": "stop_btn",
+                "text": { "tag": "plain_text", "content": "■ Stop" },
+                "type": "default",
+                "size": "tiny",
+                "value": {
+                  "hermes_route": "stream_stop",
+                  "chat_id": "oc_xxxxxxxx",
+                  "thread_id": ""
+                }
+              }
+            ]
+          }
+        ]
       }
     ]
   }
 }
 ```
 
-按需动态插入的 `thinking_panel` 组件结构（注意：`collapsible_panel` 内部禁止嵌套 `form` 组件）：
+按需动态插入 / 定稿替换的 `thinking_panel` 组件结构（注意：仅渲染非空区块，思考与工具同时存在时中间插入 `panel_divider`；`collapsible_panel` 内部禁止嵌套 `form` 组件）：
 
 ```json
 {
@@ -173,7 +210,7 @@
   "element_id": "thinking_panel",
   "expanded": false,
   "header": {
-    "title": { "tag": "plain_text", "content": "思考与工具过程" },
+    "title": { "tag": "plain_text", "content": "Thinking & Tool Execution" },
     "vertical_align": "center",
     "icon": {
       "tag": "standard_icon",
@@ -188,17 +225,21 @@
     "corner_radius": "5px"
   },
   "vertical_spacing": "8px",
-  "padding": "8px 8px 8px 8px",
+  "padding": "8px",
   "elements": [
     {
       "tag": "markdown",
       "element_id": "thinking_md",
-      "content": ""
+      "content": "Step 1 -> Step 2"
+    },
+    {
+      "tag": "hr",
+      "element_id": "panel_divider"
     },
     {
       "tag": "markdown",
       "element_id": "tools_md",
-      "content": ""
+      "content": "- ✅ `read_file` — `README.md`"
     }
   ]
 }

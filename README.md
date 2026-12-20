@@ -175,6 +175,41 @@ hermes config set plugins.entries.feishu-card2.settings.footer_stats false
 - **File, local media tools & interactive state**: Downloads inbound media into Hermes's temp/media cache directory; uploads explicit `MEDIA:/absolute/path/to/file` attachments referenced in agent replies (with 10 MB image / 30 MB file pre-upload checks); fetches outbound image URLs through Hermes's SSRF-checked HTTP client (`platform_http_client`) with streaming byte limits; invokes local `ffmpeg` / `ffprobe` via `subprocess.run` (when installed on `PATH`, without shell interpolation) solely to transcode non-Opus voice clips, probe audio/video duration, and extract MP4 cover frames; handles author-only 2FA/OTP `vault_code` forms strictly in memory (password-masked input, never logged or echoed); and writes `"y"`/`"n"` atomically to `HERMES_HOME/.update_response` (validated against `HERMES_HOME/.update_pending.json` and `update_prompt_refusal`) when an authorized user answers a gateway `/update` prompt card.
 - **Telemetry & updates**: Zero telemetry or usage reporting; no self-updating code; no runtime monkey-patching of Hermes core or `lark-oapi` module globals.
 
+## Development, Testing & Smoke Validation
+
+```bash
+# Static plugin validation and runtime registration check
+hermes plugins validate .
+hermes plugins doctor . --ci
+
+# Offline unit tests
+hermes --run-module unittest discover -s tests -p "test_*.py" -v
+
+# Offline Card 2.0 schema / budget / rollover self-check (works in any Python >=3.11 without Hermes or credentials)
+python3 scripts/feishu_smoke.py --dry-run
+
+# Live Feishu test-group end-to-end smoke test (run inside the Hermes Python environment)
+FEISHU_E2E_APP_ID=cli_xxx \
+FEISHU_E2E_APP_SECRET=xxx \
+FEISHU_E2E_CHAT_ID=oc_xxx \
+  python3 scripts/feishu_smoke.py --scenario all
+```
+
+## Common Feishu Error Codes & Troubleshooting
+
+| Error Code | Cause | Built-in Handling / Guidance |
+| --- | --- | --- |
+| `230099` | Legacy Card 1.0 `wide_screen_mode` present in a Schema 2.0 card | `card_budget.sanitize_card_schema2` strips it and enforces `width_mode: "fill"` |
+| `11310` | More than 5 Markdown tables in a single card | Keeps the first 5 tables and converts table #6+ into CJK-aligned code blocks |
+| `200860` | Card payload exceeds Feishu's 30 KB hard limit | Triggers Markdown-aware rollover splitting at the 28 KB soft limit (`ROLLOVER`) |
+| `200850` | CardKit streaming mode auto-closed after timeout | Attempts `PATCH /settings` reopen once, then falls back to in-place `PATCH` or seals & rolls over to a continuation card |
+| `200810` | Card temporarily busy handling an interactive callback | Backs off and retries once (0.3s), then degrades to static Card 2.0 or plain text |
+| `300309` | Streaming mode closed server-side (or never enabled) | Attempts reopen or switches to in-place `PATCH` updates, falling back to static Card 2.0 on unrecoverable errors |
+| `300317` | Out-of-order or duplicate CardKit `sequence` | Per-card `asyncio.Lock` serializes writes and auto-advances `sequence` on retry |
+| `99992402` | Empty `summary.content` or invalid field when closing streaming | `build_settings_payload` always injects a non-empty `config.summary.content` |
+| `9499` | Missing `sequence` in `DELETE .../elements/:id` JSON body | `card_stream._delete_element_safe` always sends `sequence` in the JSON body |
+| `99992354` | Invalid `reply_to` message ID anchor | Skips reply anchor when `open_message_id` is empty and falls back to `send_message` |
+
 ---
 
 ## 中文文档
@@ -209,7 +244,7 @@ hermes config set plugins.entries.feishu-card2.settings.footer_stats false
 
 ## 模块结构
 
-- [`plugin.yaml`](plugin.yaml) / [`pyproject.toml`](pyproject.toml)：Manifest v2 声明与依赖上限声明（`lark-oapi>=1.6.8,<2`）
+- [`plugin.yaml`](plugin.yaml) / [`pyproject.toml`](pyproject.toml)：Manifest v2 声明与依赖上限声明（`lark-oapi>=1.6.8,<2`、`httpx>=0.27,<1`、`requests>=2.28,<3`、`websockets>=11,<17`）
 - [`__init__.py`](__init__.py)：轻量 `register(ctx)` 入口（无顶层 SDK 重导入）
 - [`config.py`](config.py)：接入凭据（`extra_or_secret`）与 `config_schema` 展示开关分离解析
 - [`transport.py`](transport.py)：`lark-oapi` 异步 REST 封装、`/open-apis/bot/v3/info` 探针与后台线程 WebSocket 长连接
@@ -219,6 +254,8 @@ hermes config set plugins.entries.feishu-card2.settings.footer_stats false
 - [`card_stream.py`](card_stream.py)：单卡 `asyncio.Lock`、单调 `sequence`、10 QPS 令牌桶、分段游标拆卡与错误码自愈
 - [`turn_registry.py`](turn_registry.py)：基于 `get_session_env` 与 `surface` 的 Hook ↔ 流式会话隔离关联表
 - [`card_actions.py`](card_actions.py)：`card.action.trigger` 3 秒同步响应与 `gateway.approval_actor` 越权拦截
+- [`i18n.py`](i18n.py)：英文优先（`en` / `zh`）双语文案目录与本地化辅助
+- [`merge_forward.py`](merge_forward.py)：`merge_forward` 递归展开、独立 Card 2.0 占位回填与富文本资源提取
 - [`media.py`](media.py)：入站/出站媒体上传下载
 - [`standalone.py`](standalone.py)：Cron / `hermes send` 独立 Card 2.0 投递器
 - [`setup_wizard.py`](setup_wizard.py)：`hermes gateway setup` 交互式配置向导
@@ -301,14 +338,14 @@ hermes plugins doctor . --ci
 # 离线单元测试
 hermes --run-module unittest discover -s tests -p "test_*.py" -v
 
-# 离线 Schema / 预算 / 拆卡自检（无需凭据）
-python scripts/feishu_smoke.py --dry-run
+# 离线 Schema / 预算 / 拆卡自检（无需 Hermes 环境与凭据）
+python3 scripts/feishu_smoke.py --dry-run
 
-# 真实飞书测试群端到端冒烟
+# 真实飞书测试群端到端冒烟（需在已安装 Hermes 与依赖的 Python 环境中运行）
 FEISHU_E2E_APP_ID=cli_xxx \
 FEISHU_E2E_APP_SECRET=xxx \
 FEISHU_E2E_CHAT_ID=oc_xxx \
-  python scripts/feishu_smoke.py --scenario all
+  python3 scripts/feishu_smoke.py --scenario all
 ```
 
 ---
