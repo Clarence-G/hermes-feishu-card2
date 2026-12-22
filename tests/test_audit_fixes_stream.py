@@ -569,6 +569,8 @@ class TestCardStreamAuditFixes(unittest.IsolatedAsyncioTestCase):
         stale = mgr._sessions[("oc_stale", "")]
         stale._last_activity_at -= 3600.0
         mgr._prune_stale_sessions()
+        # Pruning closes the card for real in a background task (streaming_mode/stop bar/panel).
+        await asyncio.gather(*list(stale._bg_tasks), return_exceptions=True)
         self.assertEqual(stale.state, StreamState.CLOSED)
         self.assertNotIn(("oc_stale", ""), mgr._sessions)
 
