@@ -73,6 +73,7 @@ hermes gateway setup
 | `show_tool_timeline` | `true` | Show tool execution progress inside the collapsible panel |
 | `throttle_ms` | `200` | Minimum interval in ms between streaming body flushes (`50`–`2000`) |
 | `require_mention_in_group` | `true` | Require `@bot` mention to trigger replies in group chats |
+| `mention_free_chat_ids` | `""` | Comma-separated group chat IDs exempt from `require_mention_in_group` (they reply without @mention even when it is true) |
 | `language` | `en` | User-facing UI language (`en` or `zh`) |
 | `tool_preview_chars` | `80` | Max characters per tool preview line (`0` = no per-line limit) |
 | `tool_preview_max_params` | `2` | Fallback args shown when no primary key matches (`0` = show all) |

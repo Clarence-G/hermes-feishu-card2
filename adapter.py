@@ -61,6 +61,7 @@ from .config import (
     resolve_behavior_settings,
     resolve_credentials,
 )
+from .config import parse_csv_list
 from .i18n import HEARTBEAT_EXTRA_MARKERS, t
 from .media import (
     MAX_FEISHU_FILE_BYTES,
@@ -1568,7 +1569,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
 
         mentions = getattr(message, "mentions", None) or []
         settings = self.behavior_settings
-        if is_group and settings.require_mention_in_group:
+        mention_free_ids = set(parse_csv_list(getattr(settings, "mention_free_chat_ids", "")))
+        need_mention = settings.require_mention_in_group and (chat_id not in mention_free_ids)
+        if is_group and need_mention:
             if not self._bot_mentioned(mentions):
                 return
 
