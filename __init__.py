@@ -194,7 +194,20 @@ def register(ctx: Any) -> None:
 
     register_hook = getattr(ctx, "register_hook", None)
     if callable(register_hook):
+        try:
+            from hermes_cli.plugins import VALID_HOOKS as _valid_hooks
+        except Exception:
+            _valid_hooks = None
         for hook_name in _HOOK_NAMES:
+            # Older Hermes cores log a warning instead of raising ValueError on unknown
+            # observer hooks, so fall back explicitly when the core hook list is available.
+            if (
+                hook_name == "on_tool_start"
+                and isinstance(_valid_hooks, (set, frozenset))
+                and hook_name not in _valid_hooks
+                and "pre_tool_call" in _valid_hooks
+            ):
+                hook_name = "pre_tool_call"
             try:
                 register_hook(hook_name, _make_hook_handler(hook_name))
             except ValueError:
