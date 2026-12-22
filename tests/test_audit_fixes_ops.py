@@ -492,7 +492,7 @@ class TestManifestConfigParity(unittest.TestCase):
         defaults_obj = resolve_behavior_settings(lambda _k, d=None: d)
 
         self.assertEqual(set(schema.keys()), set(dc_fields.keys()))
-        self.assertEqual(len(schema), 17)
+        self.assertEqual(len(schema), 19)
 
         type_map = {"bool": bool, "int": int, "str": str}
         for key, spec in schema.items():
@@ -512,7 +512,9 @@ class TestManifestConfigParity(unittest.TestCase):
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
         self.assertEqual(manifest["version"], pyproject["project"]["version"])
-        self.assertEqual(tuple(manifest["provides_hooks"]), _HOOK_NAMES)
+        # provides_hooks also declares pre_tool_call (fallback alias used on older Hermes cores)
+        expected_hooks = _HOOK_NAMES[:2] + ("pre_tool_call",) + _HOOK_NAMES[2:]
+        self.assertEqual(tuple(manifest["provides_hooks"]), expected_hooks)
 
         req_env = [item["name"] for item in manifest["requires_env"]]
         opt_env = [item["name"] for item in manifest["optional_env"]]

@@ -12,6 +12,7 @@ tags: [gateway, feishu, lark, card2]
 provides_hooks:
   - pre_llm_call
   - on_tool_start
+  - pre_tool_call
   - post_tool_call
   - on_stream_start
   - on_stream_delta
@@ -140,3 +141,13 @@ config_schema:
     default: true
     label: "Show Stop button on active streaming cards"
     description: "Embeds a compact Stop button at the bottom of active CardKit streaming cards so users can abort generation in one click; automatically removed when the reply finishes"
+  completion_notify:
+    type: bool
+    default: false
+    label: "Send completion push message after card finishes"
+    description: "After card finalization, send a separate completion reply (triggers push; non-blocking)"
+  completion_notify_min_seconds:
+    type: int
+    default: 0
+    label: "Minimum turn duration for completion push (seconds)"
+    description: "Only send completion_notify for turns lasting at least this many seconds (0 = all)"

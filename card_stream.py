@@ -490,12 +490,16 @@ class CardStreamSession:
         on_card_created: Optional[Callable[[str, Optional[str]], None]] = None,
         initiator_id: Optional[str] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
+        completion_notify: bool = False,
+        completion_notify_min_seconds: int = 0,
     ) -> None:
         self.transport = transport
         self.chat_id = chat_id
         self.reply_to = reply_to
         self.thread_id = thread_id
         self.initiator_id = (initiator_id or "").strip() or None
+        self.completion_notify = bool(completion_notify)
+        self.completion_notify_min_seconds = max(0, int(completion_notify_min_seconds or 0))
         self.show_thinking = show_thinking
         self.show_tool_timeline = show_tool_timeline
         self.footer_stats = bool(footer_stats)
@@ -1842,7 +1846,85 @@ class CardStreamSession:
                     )
             self.state = StreamState.CLOSED
             self._cancel_timers()
+            self._schedule_completion_notify()
             return True
+
+    def _schedule_completion_notify(self) -> None:
+        """Optionally send an '@user' completion push after the card has closed, in its thread.
+
+        Runs as a tracked background task with an 8s timeout so notification failures or slow
+        Feishu responses never delay card finalization. Anchor resolution mirrors _send_card_reference.
+        """
+        try:
+            if not self.completion_notify or self._interrupted or not self.chat_id:
+                return
+            if not (self.card_message_id or self.full_text.strip()):
+                return
+            elapsed_s = max(0.0, time.monotonic() - self._created_at)
+            if elapsed_s < self.completion_notify_min_seconds:
+                return
+            duration_text = _format_stats_duration(elapsed_s) if elapsed_s >= 1.0 else ""
+            suffix = (
+                t("completion_notify_duration_suffix", self.language, duration=duration_text)
+                if duration_text
+                else ""
+            )
+            initiator = self.initiator_id or ""
+            mention = f'<at user_id="{initiator}"></at> ' if initiator.startswith("ou_") else ""
+            text = f"{mention}{t('completion_notify_done', self.language)}{suffix}"
+
+            anchor = (
+                self.reply_to.strip()
+                if (self.reply_to and self.reply_to.strip().startswith("om_"))
+                else (
+                    self.thread_id.strip()
+                    if (self.thread_id and self.thread_id.strip().startswith("om_"))
+                    else None
+                )
+            )
+            transport = self.transport
+            chat_id = self.chat_id
+            thread_id = self.thread_id
+            key_part = self.card_id or anchor or chat_id
+            req_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"fc2-complete:{key_part}"))
+            if self.loop is not None and self.loop.is_running():
+                loop = self.loop
+            else:
+                loop = asyncio.get_running_loop()
+            payload = json.dumps({"text": text}, ensure_ascii=False)
+
+            async def _send() -> None:
+                try:
+                    if anchor:
+                        coro = transport.reply_message(
+                            anchor,
+                            "text",
+                            payload,
+                            reply_in_thread=bool(thread_id),
+                            req_uuid=req_uuid,
+                        )
+                    else:
+                        rid_type = "open_id" if chat_id.startswith("ou_") else "chat_id"
+                        coro = transport.send_message(
+                            chat_id,
+                            "text",
+                            payload,
+                            receive_id_type=rid_type,
+                        )
+                    res = await asyncio.wait_for(coro, timeout=8.0)
+                    if not getattr(res, "ok", False):
+                        logger.debug(
+                            "[feishu_card2] completion notify rejected: code=%s",
+                            getattr(res, "code", None),
+                        )
+                except Exception as exc:  # noqa: BLE001 - notify must never affect card delivery
+                    logger.debug("[feishu_card2] completion notify failed: %s", exc)
+
+            task = loop.create_task(_send())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+        except Exception as exc:  # noqa: BLE001 - never break finalization
+            logger.debug("[feishu_card2] completion notify schedule skipped: %s", exc)
 
     async def _flush_fallback_static(self) -> bool:
         """Level 2 & 3 fallback: send remaining text as static Card 2.0 chunks or plain text."""
@@ -2951,6 +3033,8 @@ class CardStreamManager:
                 on_card_created=getattr(self._adapter, "remember_message_thread", None),
                 initiator_id=initiator_id,
                 loop=loop,
+                completion_notify=getattr(settings, "completion_notify", False),
+                completion_notify_min_seconds=getattr(settings, "completion_notify_min_seconds", 0),
             )
             self._sessions[key] = session
             try:
