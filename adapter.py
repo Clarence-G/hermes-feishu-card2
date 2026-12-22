@@ -58,10 +58,10 @@ from .config import (
     FeishuCard2BehaviorSettings,
     FeishuCard2Credentials,
     PLATFORM_NAME,
+    parse_csv_list,
     resolve_behavior_settings,
     resolve_credentials,
 )
-from .config import parse_csv_list
 from .i18n import HEARTBEAT_EXTRA_MARKERS, t
 from .media import (
     MAX_FEISHU_FILE_BYTES,

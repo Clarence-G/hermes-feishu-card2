@@ -310,6 +310,7 @@ hermes config set plugins.entries.feishu-card2.settings.show_thinking true
 hermes config set plugins.entries.feishu-card2.settings.show_tool_timeline true
 hermes config set plugins.entries.feishu-card2.settings.throttle_ms 200
 hermes config set plugins.entries.feishu-card2.settings.require_mention_in_group true
+hermes config set plugins.entries.feishu-card2.settings.mention_free_chat_ids ""   # 群聊免 @ 豁免列表（逗号分隔 chat_id 或 YAML 列表；在 require_mention_in_group 为 true 时，命中的群无需 @ 即可自动回复）
 hermes config set plugins.entries.feishu-card2.settings.processing_reactions false  # 处理状态表情回复（默认开启，与内置 feishu 通道一致；设 false 关闭。处理中回复 Typing，失败时换为 CrossMark）
 hermes config set plugins.entries.feishu-card2.settings.language zh   # 可选："en"（默认）或 "zh"（简体中文）
 hermes config set plugins.entries.feishu-card2.settings.tool_preview_chars 80       # 每条工具预览最大字符数（0 = 不限）
