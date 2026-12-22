@@ -492,11 +492,13 @@ class CardStreamSession:
         loop: Optional[asyncio.AbstractEventLoop] = None,
         completion_notify: bool = False,
         completion_notify_min_seconds: int = 0,
+        thread_anchor: Optional[str] = None,
     ) -> None:
         self.transport = transport
         self.chat_id = chat_id
         self.reply_to = reply_to
         self.thread_id = thread_id
+        self.thread_anchor = (thread_anchor or "").strip() or None
         self.initiator_id = (initiator_id or "").strip() or None
         self.completion_notify = bool(completion_notify)
         self.completion_notify_min_seconds = max(0, int(completion_notify_min_seconds or 0))
@@ -1491,8 +1493,8 @@ class CardStreamSession:
     async def _send_card_reference(self, content: str, *, msg_type: str = "interactive") -> Any:
         anchor = (
             self.reply_to.strip()
-            if (self.reply_to and self.reply_to.strip().startswith("om_"))
-            else (self.thread_id.strip() if (self.thread_id and self.thread_id.strip().startswith("om_")) else None)
+            if (self.reply_to and self.reply_to.strip().startswith("om_") and not self.reply_to.strip().startswith("omt_"))
+            else (self.thread_anchor.strip() if (self.thread_anchor and self.thread_anchor.strip().startswith("om_") and not self.thread_anchor.strip().startswith("omt_")) else None)
         )
         if anchor:
             return await self.transport.reply_message(
@@ -2945,6 +2947,22 @@ class CardStreamManager:
                 thread_id = thread_id or lookup_thread(reply_to)
         key = self._key(chat_id, thread_id)
         session = self._sessions.get(key)
+        if (session is None or session.state == StreamState.CLOSED) and turn_id:
+            by_turn = getattr(self._registry, "_by_turn_id", None)
+            lock = getattr(self._registry, "_lock", None)
+            cand = None
+            if isinstance(by_turn, dict):
+                if lock is not None:
+                    with lock:
+                        cand = by_turn.get(turn_id)
+                else:
+                    cand = by_turn.get(turn_id)
+            if cand is not None and cand.state != StreamState.CLOSED and getattr(cand, "chat_id", None) == chat_id:
+                session = cand
+                thread_id = session.thread_id
+                key = self._key(chat_id, thread_id)
+                if reply_to and not session.reply_to:
+                    session.reply_to = reply_to
 
         if session is None or session.state == StreamState.CLOSED:
             await self._flush_stale_pending_final(key)
@@ -3010,6 +3028,10 @@ class CardStreamManager:
                 loop=loop,
                 completion_notify=getattr(settings, "completion_notify", False),
                 completion_notify_min_seconds=getattr(settings, "completion_notify_min_seconds", 0),
+                thread_anchor=(
+                    (getattr(self._adapter, "get_thread_reply_anchor", lambda _t: None)(thread_id) if callable(getattr(self._adapter, "get_thread_reply_anchor", None)) else None)
+                    or (reply_to if (reply_to and str(reply_to).startswith("om_")) else None)
+                ),
             )
             self._sessions[key] = session
             try:
@@ -3028,6 +3050,11 @@ class CardStreamManager:
                     reply_to=reply_to,
                 )
 
+        if not getattr(session, "thread_anchor", None) and thread_id:
+            get_ta = getattr(self._adapter, "get_thread_reply_anchor", None)
+            ta = get_ta(thread_id) if callable(get_ta) else None
+            if ta:
+                session.thread_anchor = ta
         self._touch_registry_session(session)
 
         if session.awaiting_approval_resume and not finalize:

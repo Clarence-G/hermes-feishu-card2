@@ -594,6 +594,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         self._message_threads: OrderedDict[str, str] = OrderedDict()
         self._max_thread_cache = 2048
         self._message_omt: OrderedDict[str, str] = OrderedDict()
+        self._thread_reply_anchors: OrderedDict[str, str] = OrderedDict()
         self._forum_chat_cache: OrderedDict[str, bool] = OrderedDict()
         # Bounded cache mapping inbound message_id -> sender open_id for Stop-button ownership in groups.
         self._message_senders: OrderedDict[str, str] = OrderedDict()
@@ -1385,15 +1386,15 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         assert self.transport is not None
         anchor = (
             reply_to.strip()
-            if _is_valid_message_id(reply_to)
-            else (thread_id.strip() if _is_valid_message_id(thread_id) else None)
+            if (_is_valid_message_id(reply_to) and not str(reply_to).startswith("omt_"))
+            else self.get_thread_reply_anchor(thread_id)
         )
         if anchor is not None:
             res = await self.transport.reply_message(
                 anchor,
                 msg_type,
                 content,
-                reply_in_thread=bool(reply_in_thread or _is_valid_message_id(thread_id)),
+                reply_in_thread=bool(reply_in_thread or str(thread_id or "").startswith("omt_")),
             )
         else:
             receive_id_type = "open_id" if chat_id.startswith("ou_") else "chat_id"
@@ -1518,6 +1519,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             message_id=message_id,
             is_group=is_group,
         )
+        self.remember_thread_reply_anchor(thread_id, message_id)
         reply_to_message_id = parent_id if _is_valid_message_id(parent_id) else None
 
         mentions = getattr(message, "mentions", None) or []
@@ -1627,6 +1629,33 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             reply_to_is_own_message=reply_to_is_own_message,
         )
         await self.handle_message(evt)
+
+    def remember_thread_reply_anchor(self, thread_id: Optional[str], anchor_message_id: Optional[str]) -> None:
+        tid = str(thread_id or "").strip()
+        mid = str(anchor_message_id or "").strip()
+        if not tid or not mid or not mid.startswith("om_") or mid.startswith("omt_"):
+            return
+        with self._cache_lock:
+            self._thread_reply_anchors.setdefault(tid, mid)
+            while len(self._thread_reply_anchors) > 4096:
+                self._thread_reply_anchors.popitem(last=False)
+
+    def get_thread_reply_anchor(self, thread_id: Optional[str]) -> Optional[str]:
+        """Return an om_ message id inside this thread suitable for /reply (never omt_)."""
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return None
+        if tid.startswith("om_") and not tid.startswith("omt_"):
+            return tid
+        with self._cache_lock:
+            cached = self._thread_reply_anchors.get(tid)
+            if cached:
+                return cached
+            for mid, mapped_tid in self._message_threads.items():
+                if mapped_tid == tid and mid.startswith("om_") and not mid.startswith("omt_"):
+                    self._thread_reply_anchors[tid] = mid
+                    return mid
+        return None
 
     async def _is_forum_group_chat(self, chat_id: str) -> bool:
         with self._cache_lock:

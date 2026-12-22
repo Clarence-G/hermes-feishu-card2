@@ -84,7 +84,22 @@ async def standalone_send(
     title = str(kwargs.get("title") or t("standalone_default_title", lang))
     status = str(kwargs.get("status") or "info")
     receive_id_type = "open_id" if str(chat_id).startswith("ou_") else "chat_id"
-    anchor_reply_id = str(thread_id) if (thread_id and str(thread_id).startswith("om_")) else None
+    anchor_reply_id = (
+        str(thread_id) if (thread_id and str(thread_id).startswith("om_") and not str(thread_id).startswith("omt_")) else None
+    )
+    if not anchor_reply_id and thread_id and str(thread_id).startswith("omt_"):
+        try:
+            th_res = await tr.request_json(
+                "GET",
+                "/im/v1/messages",
+                queries=[("container_id_type", "thread"), ("container_id", str(thread_id)), ("page_size", "1")],
+            )
+            if getattr(th_res, "ok", False) and isinstance(getattr(th_res, "data", None), dict):
+                items = th_res.data.get("items") or []
+                if items and isinstance(items[0], dict) and str(items[0].get("message_id") or "").startswith("om_"):
+                    anchor_reply_id = str(items[0]["message_id"])
+        except Exception:  # noqa: BLE001 - fall back to chat send only if thread root lookup fails
+            pass
 
     async def _deliver_one(msg_type: str, content: str) -> Any:
         if anchor_reply_id:
