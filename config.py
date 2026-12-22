@@ -239,6 +239,7 @@ class FeishuCard2BehaviorSettings:
     footer_capture_unflagged: bool = True
     throttle_ms: int = DEFAULT_THROTTLE_MS
     require_mention_in_group: bool = True
+    mention_free_chat_ids: str = ""
     language: str = DEFAULT_LANGUAGE
     tool_preview_chars: int = DEFAULT_TOOL_PREVIEW_CHARS
     tool_preview_max_params: int = DEFAULT_TOOL_PREVIEW_MAX_PARAMS
@@ -300,6 +301,7 @@ def resolve_behavior_settings(
         footer_capture_unflagged=parse_bool(reader("footer_capture_unflagged", True), True),
         throttle_ms=parse_int(reader("throttle_ms", DEFAULT_THROTTLE_MS), DEFAULT_THROTTLE_MS, min_value=50, max_value=2000),
         require_mention_in_group=parse_bool(reader("require_mention_in_group", True), True),
+        mention_free_chat_ids=",".join(parse_csv_list(reader("mention_free_chat_ids", ""))),
         language=normalize_language(reader("language", DEFAULT_LANGUAGE)),
         tool_preview_chars=parse_int(
             reader("tool_preview_chars", DEFAULT_TOOL_PREVIEW_CHARS),

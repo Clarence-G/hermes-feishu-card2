@@ -89,6 +89,10 @@ config_schema:
     type: bool
     default: true
     label: "Require @mention in group chats"
+  mention_free_chat_ids:
+    type: str
+    default: ""
+    label: "Group chat IDs exempt from @mention requirement (CSV list)"
   language:
     type: str
     default: "en"
