@@ -77,6 +77,47 @@ class MockE2ETransport:
         return FeishuApiResult(ok=True, code=0, data={})
 
 
+def _extract_element_updates(calls: list[dict], element_id: str) -> list[str]:
+    out: list[str] = []
+    for c in calls:
+        uri = c.get("uri") or ""
+        paths = c.get("paths") or {}
+        if c.get("method") == "POST" and uri == "/open-apis/cardkit/v1/cards/:card_id/elements":
+            for el in json.loads(c["body"]["elements"]):
+                for sub in el.get("elements", []):
+                    if sub.get("element_id") == element_id:
+                        text_obj = sub.get("text")
+                        out.append(text_obj.get("content", "") if isinstance(text_obj, dict) else sub.get("content", ""))
+        elif c.get("method") == "POST" and uri == "/open-apis/cardkit/v1/cards/:card_id/batch_update":
+            for act in json.loads(c["body"]["actions"]):
+                kind = act.get("action")
+                params = act.get("params") or {}
+                if kind == "add_elements":
+                    for sub in params.get("elements", []):
+                        if sub.get("element_id") == element_id:
+                            text_obj = sub.get("text")
+                            out.append(text_obj.get("content", "") if isinstance(text_obj, dict) else sub.get("content", ""))
+                elif kind == "partial_update_element" and params.get("element_id") == element_id:
+                    partial = params.get("partial_element") or {}
+                    text_obj = partial.get("text")
+                    if isinstance(text_obj, dict) and "content" in text_obj:
+                        out.append(text_obj["content"])
+                    elif "content" in partial:
+                        out.append(partial["content"])
+        elif paths.get("element_id") == "thinking_panel" and c.get("method") == "PUT":
+            for sub in json.loads(c["body"]["element"]).get("elements", []):
+                if sub.get("element_id") == element_id:
+                    out.append(sub.get("content", ""))
+        elif paths.get("element_id") == element_id:
+            if c.get("method") == "PUT" and uri.endswith("/elements/:element_id/content"):
+                out.append(c["body"]["content"])
+            elif c.get("method") == "PATCH" and uri.endswith("/elements/:element_id"):
+                partial = json.loads(c["body"]["partial_element"])
+                if "content" in partial:
+                    out.append(partial["content"])
+    return out
+
+
 class TestAdapterE2EMock(unittest.IsolatedAsyncioTestCase):
     async def test_full_e2e_stream_hooks_approval_and_finalize(self) -> None:
         tr = MockE2ETransport()
@@ -549,6 +590,157 @@ class TestAdapterE2EMock(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s2._status_notice, "⏳ Working — 3 min — iteration 22/500, search")
 
             await adapter.send_stream_frame("T2 final.", finalize=True, chat_id="oc_group", reply_to="om_c2")
+        finally:
+            await adapter.disconnect()
+
+    async def test_busy_ack_folds_into_active_stream_card_and_clears_on_finalize(self) -> None:
+        from hermes_feishu_card2.card_stream import VIRTUAL_STATUS_MSG_PREFIX
+
+        tr = MockE2ETransport()
+        cfg = PlatformConfig(enabled=True, extra={"app_id": "cli_e2e", "app_secret": "sec_e2e"})
+        adapter = FeishuCard2Adapter(
+            cfg,
+            get_plugin_config=lambda _k, d=None: {"throttle_ms": 0}.get(_k, d),
+            transport=tr,
+        )
+        adapter._acquire_platform_lock = MagicMock(return_value=True)
+        adapter._release_platform_lock = MagicMock()
+        adapter._bot_open_id = "ou_bot_e2e"
+        adapter.handle_message = AsyncMock()
+        await adapter.connect()
+        try:
+            await adapter.send_stream_frame("", finalize=False, chat_id="oc_e2e", reply_to="om_in_busy")
+            session = adapter._stream_manager._find_active_session("oc_e2e")
+            assert session is not None
+            # Flush the initial streaming card so the busy-ack has a live card to edit.
+            await adapter._stream_manager.update_status_notice("oc_e2e", "placeholder")
+            await session.clear_status_notice()
+            original_card_id = session.card_id
+            tr.calls.clear()
+
+            ack_text = "↪ Redirected current run (iteration 4/500). I'll adjust using your correction."
+            im_sends_before = [c for c in tr.calls if c["method"] in {"IM_SEND", "IM_REPLY"}]
+            ack_res = await adapter.send(
+                "oc_e2e",
+                ack_text,
+                reply_to="om_user_followup",
+                metadata=None,
+            )
+            self.assertTrue(ack_res.success)
+            self.assertTrue((ack_res.message_id or "").startswith(VIRTUAL_STATUS_MSG_PREFIX))
+            self.assertEqual(ack_res.message_id, f"{VIRTUAL_STATUS_MSG_PREFIX}oc_e2e|")
+
+            # Folded into the existing card: NO standalone IM_SEND/IM_REPLY card.
+            im_sends_after = [c for c in tr.calls if c["method"] in {"IM_SEND", "IM_REPLY"}]
+            self.assertEqual(len(im_sends_after), len(im_sends_before))
+            self.assertEqual(session._status_notice, ack_text)
+            notice_updates = _extract_element_updates(tr.calls, "panel_notice")
+            self.assertTrue(any(ack_text in txt for txt in notice_updates))
+            panel_card_ids = {
+                (c.get("paths") or {}).get("card_id")
+                for c in tr.calls
+                if (c.get("paths") or {}).get("card_id")
+            }
+            self.assertEqual(panel_card_ids, {original_card_id})
+
+            # Finalizing clears the temporary notice while keeping the final answer on the original card.
+            tr.calls.clear()
+            await adapter.send_stream_frame(
+                "Final answer stays on the original card.",
+                finalize=True,
+                chat_id="oc_e2e",
+                reply_to="om_in_busy",
+            )
+            self.assertEqual(session._status_notice, "")
+            self.assertFalse(any(c["method"] in {"IM_SEND", "IM_REPLY"} for c in tr.calls))
+            body_updates = _extract_element_updates(tr.calls, "md_body")
+            self.assertTrue(any("Final answer stays on the original card." in txt for txt in body_updates))
+            final_notice_updates = _extract_element_updates(tr.calls, "panel_notice")
+            self.assertFalse(any(ack_text in txt for txt in final_notice_updates))
+            final_card_ids = {
+                (c.get("paths") or {}).get("card_id")
+                for c in tr.calls
+                if (c.get("paths") or {}).get("card_id")
+            }
+            self.assertEqual(final_card_ids, {original_card_id})
+        finally:
+            await adapter.disconnect()
+
+    async def test_busy_ack_thread_scoped_and_fallback_without_matching_session(self) -> None:
+        from hermes_feishu_card2.card_stream import VIRTUAL_STATUS_MSG_PREFIX
+
+        tr = MockE2ETransport()
+        cfg = PlatformConfig(enabled=True, extra={"app_id": "cli_e2e", "app_secret": "sec_e2e"})
+        adapter = FeishuCard2Adapter(
+            cfg,
+            get_plugin_config=lambda _k, d=None: {"throttle_ms": 0}.get(_k, d),
+            transport=tr,
+        )
+        adapter._acquire_platform_lock = MagicMock(return_value=True)
+        adapter._release_platform_lock = MagicMock()
+        adapter._bot_open_id = "ou_bot_e2e"
+        adapter.handle_message = AsyncMock()
+        await adapter.connect()
+        try:
+            adapter.remember_message_thread("om_thread_in", "omt_thread")
+            adapter.remember_message_thread("om_other_thread_in", "omt_other")
+            await adapter.send_stream_frame(
+                "Thread stream",
+                finalize=False,
+                chat_id="oc_group",
+                reply_to="om_thread_in",
+            )
+            s_thread = adapter._stream_manager._find_active_session("oc_group", "omt_thread")
+            assert s_thread is not None
+
+            # Matching thread scope folds into that thread's active card.
+            ack_thread = "⏩ Steered into current run (iteration 3/500). Your message arrives after the next tool call."
+            tr.calls.clear()
+            res_thread = await adapter.send(
+                "oc_group",
+                ack_thread,
+                reply_to="om_thread_in",
+                metadata=None,
+            )
+            self.assertTrue(res_thread.success)
+            self.assertEqual(res_thread.message_id, f"{VIRTUAL_STATUS_MSG_PREFIX}oc_group|omt_thread")
+            self.assertEqual(s_thread._status_notice, ack_thread)
+            self.assertFalse(any(c["method"] in {"IM_SEND", "IM_REPLY"} for c in tr.calls))
+
+            # A busy-ack meant for a different thread must NOT be stolen by thread A's active card.
+            tr.calls.clear()
+            res_other = await adapter.send(
+                "oc_group",
+                "⏳ Queued for the next turn. I'll respond once the current task finishes.",
+                metadata={"thread_id": "omt_other"},
+            )
+            self.assertTrue(res_other.success)
+            self.assertFalse((res_other.message_id or "").startswith(VIRTUAL_STATUS_MSG_PREFIX))
+            self.assertTrue(any(c["method"] in {"IM_SEND", "IM_REPLY"} for c in tr.calls))
+            self.assertEqual(s_thread._status_notice, ack_thread)
+
+            # Unscoped/main-chat busy-ack must also fall back rather than stealing thread A's card.
+            tr.calls.clear()
+            res_main = await adapter.send(
+                "oc_group",
+                "⚡ Interrupting current task. I'll respond to your message shortly.",
+            )
+            self.assertTrue(res_main.success)
+            self.assertFalse((res_main.message_id or "").startswith(VIRTUAL_STATUS_MSG_PREFIX))
+            self.assertEqual(s_thread._status_notice, ack_thread)
+
+            await adapter.send_stream_frame("Thread final.", finalize=True, chat_id="oc_group", reply_to="om_thread_in")
+            self.assertEqual(s_thread._status_notice, "")
+
+            # Idle chat with no active session: busy-ack goes out as a standalone card.
+            tr.calls.clear()
+            res_idle = await adapter.send(
+                "oc_idle",
+                "↪ Redirected current run (iteration 4/500). I'll adjust using your correction.",
+            )
+            self.assertTrue(res_idle.success)
+            self.assertFalse((res_idle.message_id or "").startswith(VIRTUAL_STATUS_MSG_PREFIX))
+            self.assertTrue(any(c["method"] in {"IM_SEND", "IM_REPLY"} for c in tr.calls))
         finally:
             await adapter.disconnect()
 

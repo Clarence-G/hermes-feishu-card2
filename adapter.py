@@ -285,6 +285,174 @@ def _is_working_heartbeat_text(content: str) -> bool:
     return any(marker in lowered for marker in ("—", "——", "iteration", " min", *HEARTBEAT_EXTRA_MARKERS))
 
 
+# Built-in Hermes locale head strings for the 17 bundled locales (en, zh, zh-hant,
+# ja, ko, de, es, fr, it, pt, ru, tr, uk, af, ar, ga, hu). Kept static so matching
+# never imports yaml or private Hermes core modules (catalog rule 9).
+_BUSY_ACK_STATIC_HEADS = (
+    # en
+    "↪ Redirected current run",
+    "⏩ Steered into current run and its active subagent(s)",
+    "⏩ Steered into current run",
+    "⏳ Subagent working",
+    "⏳ Compressing context",
+    "⏳ Queued for the next turn",
+    "⚡ Interrupting current task",
+    # zh
+    "↪ 已重定向当前运行",
+    "⏩ 已引导至当前运行及其活跃的子代理",
+    "⏩ 已引导至当前运行",
+    "⏳ 子代理正在工作",
+    "⏳ 正在压缩上下文",
+    "⏳ 已排队至下一回合",
+    "⚡ 正在中断当前任务",
+    # zh-hant
+    "↪ 已重新導向目前的執行",
+    "⏩ 已引導至目前的執行及其進行中的子代理",
+    "⏩ 已引導至目前的執行",
+    "⏳ 子代理工作中",
+    "⏳ 正在壓縮上下文",
+    "⏳ 已排入下一輪佇列",
+    "⚡ 正在中斷目前任務",
+    # ja
+    "↪ 現在の実行をリダイレクトしました",
+    "⏩ 現在の実行とそのアクティブなサブエージェントにステアしました",
+    "⏩ 現在の実行にステアしました",
+    "⏳ サブエージェントが作業中",
+    "⏳ コンテキストを圧縮中",
+    "⏳ 次のターンにキューしました",
+    "⚡ 現在のタスクを中断中",
+    # ko
+    "↪ 현재 실행 방향을 바꿨어요",
+    "⏩ 현재 실행과 활성 서브에이전트에 조정 메시지를 전달했어요",
+    "⏩ 현재 실행에 조정 메시지를 전달했어요",
+    "⏳ 서브에이전트 작업 중",
+    "⏳ 컨텍스트 압축 중",
+    "⏳ 다음 턴 대기열에 추가됨",
+    "⚡ 현재 작업 중단 중",
+    # de
+    "↪ Aktuellen Lauf umgelenkt",
+    "⏩ In den aktuellen Lauf und seine aktiven Subagenten gelenkt",
+    "⏩ In den aktuellen Lauf gelenkt",
+    "⏳ Subagent arbeitet",
+    "⏳ Kontext wird komprimiert",
+    "⏳ Für den nächsten Zug eingereiht",
+    "⚡ Aktuelle Aufgabe wird unterbrochen",
+    # es
+    "↪ Ejecución actual redirigida",
+    "⏩ Redirigido a la ejecución actual y a sus subagentes activos",
+    "⏩ Redirigido a la ejecución actual",
+    "⏳ Subagente trabajando",
+    "⏳ Comprimiendo el contexto",
+    "⏳ En cola para el siguiente turno",
+    "⚡ Interrumpiendo la tarea actual",
+    # fr
+    "↪ Exécution en cours redirigée",
+    "⏩ Orienté vers l'exécution en cours et ses sous-agents actifs",
+    "⏩ Orienté vers l'exécution en cours",
+    "⏳ Sous-agent au travail",
+    "⏳ Compression du contexte",
+    "⏳ Mis en file pour le prochain tour",
+    "⚡ Interruption de la tâche en cours",
+    # it
+    "↪ Esecuzione corrente reindirizzata",
+    "⏩ Indirizzato nell'esecuzione corrente e nei suoi subagenti attivi",
+    "⏩ Indirizzato nell'esecuzione corrente",
+    "⏳ Subagente al lavoro",
+    "⏳ Compressione del contesto",
+    "⏳ In coda per il prossimo turno",
+    "⚡ Interruzione dell'attività corrente",
+    # pt
+    "↪ Execução atual redirecionada",
+    "⏩ Redirecionado para a execução atual e seus subagentes ativos",
+    "⏩ Redirecionado para a execução atual",
+    "⏳ Subagente trabalhando",
+    "⏳ Comprimindo contexto",
+    "⏳ Na fila para o próximo turno",
+    "⚡ Interrompendo a tarefa atual",
+    # ru
+    "↪ Текущий запуск перенаправлен",
+    "⏩ Корректировка передана в текущий запуск и его активные подагенты",
+    "⏩ Корректировка передана в текущий запуск",
+    "⏳ Подагент работает",
+    "⏳ Сжимаю контекст",
+    "⏳ В очереди на следующий ход",
+    "⚡ Прерываю текущую задачу",
+    # tr
+    "↪ Mevcut çalışma yeniden yönlendirildi",
+    "⏩ Mevcut çalışmaya ve aktif alt ajan(lar)ına yönlendirildi",
+    "⏩ Mevcut çalışmaya yönlendirildi",
+    "⏳ Alt ajan çalışıyor",
+    "⏳ Bağlam sıkıştırılıyor",
+    "⏳ Sonraki tur için sıraya alındı",
+    "⚡ Mevcut görev kesiliyor",
+    # uk
+    "↪ Поточний запуск перенаправлено",
+    "⏩ Скеровано в поточний запуск і його активних субагентів",
+    "⏩ Скеровано в поточний запуск",
+    "⏳ Субагент працює",
+    "⏳ Стискаю контекст",
+    "⏳ У черзі на наступний хід",
+    "⚡ Перериваю поточне завдання",
+    # af
+    "↪ Huidige lopie herlei",
+    "⏩ In die huidige lopie en sy aktiewe subagent(e) ingestuur",
+    "⏩ In die huidige lopie ingestuur",
+    "⏳ Subagent werk",
+    "⏳ Konteks word saamgepers",
+    "⏳ In die tou vir die volgende beurt",
+    "⚡ Huidige taak word onderbreek",
+    # ar
+    "↪ أُعيد توجيه التشغيل الحالي",
+    "⏩ تم التوجيه إلى التشغيل الحالي ووكلائه الفرعيين النشطين",
+    "⏩ تم التوجيه إلى التشغيل الحالي",
+    "⏳ الوكيل الفرعي يعمل",
+    "⏳ جارٍ ضغط السياق",
+    "⏳ في قائمة الانتظار للدور التالي",
+    "⚡ جارٍ مقاطعة المهمة الحالية",
+    # ga
+    "↪ Rith reatha atreoraithe",
+    "⏩ Stiúrtha isteach sa rith reatha agus a fho-ghníomhaire(í) gníomhach(a)",
+    "⏩ Stiúrtha isteach sa rith reatha",
+    "⏳ Fo-ghníomhaire ag obair",
+    "⏳ Ag dlúthú an chomhthéacs",
+    "⏳ I scuaine don chéad seal eile",
+    "⚡ Ag cur isteach ar an tasc reatha",
+    # hu
+    "↪ A futó feladat átirányítva",
+    "⏩ Beirányítva a futó feladatba és az aktív alügynök(ök)be",
+    "⏩ Beirányítva a futó feladatba",
+    "⏳ Az alügynök dolgozik",
+    "⏳ Kontextus tömörítése",
+    "⏳ Sorba állítva a következő körre",
+    "⚡ A jelenlegi feladat megszakítása",
+)
+
+_BUSY_ACK_BOUNDARY_CHARS = frozenset({".", "。", " ", "（", "(", "—", "-"})
+
+
+def _normalize_busy_ack_head(text: str) -> str:
+    """Drop an optional emoji variation selector right after the leading symbol."""
+    if len(text) >= 2 and text[1] == "\ufe0f":
+        return text[0] + text[2:]
+    return text
+
+
+def _is_busy_ack_notice(content: str) -> bool:
+    """Detect Hermes Gateway mid-turn busy-ack replies (redirect/steer/queue/subagent/...)."""
+    stripped = (content or "").strip()
+    if not stripped or "\n" in stripped or len(stripped) > 260:
+        return False
+    normalized = _normalize_busy_ack_head(stripped)
+    if normalized[0] not in {"↪", "⏩", "⏳", "⚡"}:
+        return False
+    for head in _BUSY_ACK_STATIC_HEADS:
+        if not normalized.startswith(head):
+            continue
+        if len(normalized) == len(head) or normalized[len(head)] in _BUSY_ACK_BOUNDARY_CHARS:
+            return True
+    return False
+
+
 # Hermes runtime footer line grammar (``format_runtime_footer``): segments joined by
 # ``" · "`` on a single line. Used only for the *unflagged* footer capture heuristic —
 # pre-flag Hermes cores (<= v1.0.6) send the footer as a plain trailing message.
@@ -809,6 +977,21 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             meta.get("_interim_send")
             and not isinstance(explicit_card, str)
             and _is_working_heartbeat_text(content or "")
+        ):
+            virtual_id = await self._stream_manager.update_status_notice(
+                chat_id,
+                (content or "").strip(),
+                thread_id=thread_id,
+            )
+            if virtual_id:
+                return SendResult(success=True, message_id=virtual_id)
+        if (
+            not isinstance(explicit_card, str)
+            and not meta.get("title")
+            and not meta.get("template")
+            and not meta.get("notify")
+            and not footer
+            and _is_busy_ack_notice(content or "")
         ):
             virtual_id = await self._stream_manager.update_status_notice(
                 chat_id,

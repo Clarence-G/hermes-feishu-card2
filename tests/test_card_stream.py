@@ -22,7 +22,7 @@ if "hermes_feishu_card2" not in sys.modules:
     spec.loader.exec_module(mod)
 
 from gateway.config import PlatformConfig  # noqa: E402
-from hermes_feishu_card2.adapter import FeishuCard2Adapter  # noqa: E402
+from hermes_feishu_card2.adapter import FeishuCard2Adapter, _is_busy_ack_notice  # noqa: E402
 from hermes_feishu_card2.card_stream import (  # noqa: E402
     ERR_BODY_TOO_LARGE,
     ERR_CARD_PERMISSION_OR_LIMIT,
@@ -1693,6 +1693,65 @@ class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
             ok = await session_503.handle_frame("Recovered after 503 and 429", finalize=False)
             self.assertTrue(ok)
             self.assertEqual(session_503.state, StreamState.STREAMING)
+
+
+class TestBusyAckNoticeMatcher(unittest.TestCase):
+    def test_matches_busy_ack_heads_across_locales_with_and_without_detail(self) -> None:
+        from hermes_feishu_card2.adapter import _BUSY_ACK_STATIC_HEADS
+
+        samples = [
+            "↪ Redirected current run",
+            "↪ Redirected current run. I'll adjust using your correction.",
+            "↪ Redirected current run (iteration 4/500). I'll adjust using your correction.",
+            "↪️ Redirected current run (iteration 4/500). I'll adjust using your correction.",
+            "⏩ Steered into current run. Your message arrives after the next tool call.",
+            "⏩ Steered into current run (iteration 4/500). Your message arrives after the next tool call.",
+            "⏩ Steered into current run and its active subagent(s) (iteration 4/500). Your message arrives after their next tool call.",
+            "⏳ Queued for the next turn. I'll respond once the current task finishes.",
+            "⏳ Queued for the next turn (iteration 4/500). I'll respond once the current task finishes.",
+            "⏳ Subagent working (iteration 4/500) — your message is queued for when it finishes.",
+            "⏳ Compressing context (iteration 4/500) — your message is queued for when it finishes.",
+            "⚡ Interrupting current task. I'll respond to your message shortly.",
+            "⚡ Interrupting current task (iteration 4/500). I'll respond to your message shortly.",
+            "↪ 已重定向当前运行。我会根据你的更正进行调整。",
+            "↪ 已重定向当前运行 (iteration 4/500)。我会根据你的更正进行调整。",
+            "⏩ 已引导至当前运行及其活跃的子代理 (iteration 4/500)。",
+            "⏳ 已排队至下一回合。当前任务完成后我会回复。",
+            "⚡ 正在中断当前任务（iteration 4/500）。",
+            "↪ 已重新導向目前的執行。",
+            "⏳ 子代理工作中。",
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(_is_busy_ack_notice(sample))
+
+        # Every built-in locale head matches bare and with Hermes's detail/tail suffixes.
+        self.assertEqual(len(_BUSY_ACK_STATIC_HEADS), 17 * 7)
+        for head in _BUSY_ACK_STATIC_HEADS:
+            for suffix in ("", " (iteration 4/500)", ". tail"):
+                with self.subTest(head=head, suffix=suffix):
+                    self.assertTrue(_is_busy_ack_notice(head + suffix))
+
+    def test_rejects_non_busy_ack_messages(self) -> None:
+        rejected = [
+            "",
+            "   ",
+            "↪ Redirected current run.\n\nQueue messages while busy with /busy queue.",
+            "↪ Redirected current run (iteration 4/500).\n\nQueue messages while busy.",
+            "⏳ Agent is running — `/model` can't run mid-turn. Wait for the current response or `/stop` first.",
+            "⏳ Gateway is restarting — queued for the next turn after it comes back.",
+            "⏳ This agent is draining for a maintenance action and isn't accepting new turns right now.",
+            "⏳ Working — 3 min — iteration 22/500, terminal",
+            "⏳ Working — 3 min — receiving stream response",
+            "⏳ Saved and will be answered when the current run finishes.",
+            "⏳ Here is an ordinary assistant reply that happens to start with an emoji.",
+            "⚡ Here's a fun fact for you.",
+            "↪ Redirected current run (iteration 4/500). " + ("x" * 260),
+            "not a busy ack",
+        ]
+        for sample in rejected:
+            with self.subTest(sample=sample[:80]):
+                self.assertFalse(_is_busy_ack_notice(sample))
 
 
 if __name__ == "__main__":
