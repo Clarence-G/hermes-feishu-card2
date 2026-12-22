@@ -547,6 +547,7 @@ class CardStreamSession:
         self._archived_all_tools: int = 0
         self._active_tools: dict[str, list[int]] = {}
         self._active_subagents: dict[str, int] = {}
+        self._had_background_subagent: bool = False
         self._seen_terminal_tool: bool = False
         self._status_notice: str = ""
         self._footer_note: str = ""
@@ -862,7 +863,21 @@ class CardStreamSession:
             parts = [self._gateway_footer, self._stats_tools]
         else:
             parts = [self._stats_elapsed, self._stats_tools]
+        badge = self._background_badge_text()
+        if badge:
+            parts.append(badge)
         return " · ".join(part for part in parts if part)
+
+    def _background_badge_text(self) -> str:
+        """Background subagent segment for the ``footer_stats`` line (empty on normal turns)."""
+        if not self.footer_stats:
+            return ""
+        running = len(self._active_subagents)
+        if running > 0:
+            return t("subagent_badge_running", self.language, count=running)
+        if self._had_background_subagent:
+            return t("subagent_badge_done", self.language)
+        return ""
 
     def _panel_post_kwargs(self) -> dict[str, str]:
         """Keyword args (target_element_id, insert_type) for inserting panel via POST /elements."""
@@ -1250,6 +1265,7 @@ class CardStreamSession:
         self._tool_entries.append({"tool": label, "preview": preview, "status": "running"})
         key = (child_id or "").strip() or f"{clean_role}:{idx}"
         self._active_subagents[key] = idx
+        self._had_background_subagent = True
         self._active_tools.setdefault(label, []).append(idx)
         await self._maybe_flush_panel()
 
@@ -1322,6 +1338,13 @@ class CardStreamSession:
         """In-place update of a finalized card's collapsed panel when a background subagent finishes."""
         if not self.card_id:
             return
+        if self.footer_stats:
+            tools = self._count_footer_tools()
+            new_tools_text = t("footer_stats_tools", self.language, count=tools) if tools else ""
+            if new_tools_text != self._stats_tools:
+                self._stats_tools = new_tools_text
+            # Refresh tool count and background badge in a single write; no-op when unchanged.
+            await self._write_footer_note_locked()
         thinking_md, tools_md = self._prepare_panel_sections(budget_override=budget_override)
         has_thinking = bool(self.show_thinking and thinking_md)
         has_tools = bool(tools_md)
@@ -1359,12 +1382,6 @@ class CardStreamSession:
                 getattr(res, "code", None),
                 getattr(res, "msg", ""),
             )
-        elif self.footer_stats and self._footer_note:
-            tools = self._count_footer_tools()
-            new_tools_text = t("footer_stats_tools", self.language, count=tools) if tools else ""
-            if new_tools_text != self._stats_tools:
-                self._stats_tools = new_tools_text
-                await self._write_footer_note_locked()
 
     async def record_compaction_notice(self) -> None:
         if not self.can_accept_status_notice():

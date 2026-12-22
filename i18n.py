@@ -141,6 +141,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Tools #{count}",
         "zh": "工具 #{count}",
     },
+    "subagent_badge_running": {
+        "en": "🔄 {count} background",
+        "zh": "🔄 {count} 个后台任务运行中",
+    },
+    "subagent_badge_done": {
+        "en": "✓ background done",
+        "zh": "✓ 后台任务已完成",
+    },
     "heartbeat_min_markers": {
         "en": " min",
         "zh": "分钟|分鐘",
