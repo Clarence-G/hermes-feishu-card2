@@ -1265,7 +1265,6 @@ class CardStreamSession:
         self._tool_entries.append({"tool": label, "preview": preview, "status": "running"})
         key = (child_id or "").strip() or f"{clean_role}:{idx}"
         self._active_subagents[key] = idx
-        self._had_background_subagent = True
         self._active_tools.setdefault(label, []).append(idx)
         await self._maybe_flush_panel()
 
@@ -1877,6 +1876,8 @@ class CardStreamSession:
             self._status_notice = ""
             self._approval_notice_active = False
             # Async background subagents outlive this parent turn; show 🔄 instead of stuck ⏳.
+            if self._active_subagents:
+                self._had_background_subagent = True
             for sub_idx in self._active_subagents.values():
                 if 0 <= sub_idx < len(self._tool_entries) and self._tool_entries[sub_idx].get("status") == "running":
                     self._tool_entries[sub_idx]["status"] = "background"

@@ -102,9 +102,9 @@ class BackgroundSubagentBadgeTest(unittest.IsolatedAsyncioTestCase):
         await s.handle_frame("Delegating...", finalize=False)
         await s.record_subagent_start(role="researcher", goal="topic A", child_id="c1")
         await s.record_subagent_start(role="researcher", goal="topic B", child_id="c2")
-        self.assertTrue(s._had_background_subagent)
         self.assertTrue(await s.handle_frame("Initial summary.", finalize=True))
         self.assertEqual(s.state, StreamState.CLOSED)
+        self.assertTrue(s._had_background_subagent)
         self.assertIn("🔄 2 background", s._footer_note)
         self.assertEqual(len(_footer_inserts(tr)), 1, "badge rides the single footer_stats write at close")
         self.assertEqual(_footer_patches(tr), [], "finalize must not issue an extra footer PATCH")
@@ -153,6 +153,18 @@ class BackgroundSubagentBadgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_footer_inserts(tr), [])
         self.assertEqual(_footer_patches(tr), [])
         self.assertEqual(s._footer_note, "")
+
+    async def test_sync_subagent_finished_before_close_omits_background_badge(self):
+        tr = _FakeTransport()
+        s = self._make_session(tr, language="en")
+        await s.handle_frame("Delegating synchronously...", finalize=False)
+        await s.record_subagent_start(role="researcher", goal="sync task", child_id="c_sync")
+        await s.record_subagent_stop(role="researcher", child_id="c_sync")
+        self.assertTrue(await s.handle_frame("All done synchronously.", finalize=True))
+        self.assertEqual(s.state, StreamState.CLOSED)
+        self.assertFalse(s._had_background_subagent)
+        self.assertNotIn("background", s._footer_note)
+        self.assertEqual(s._footer_note, "Tools #1")
 
     def test_no_new_config_key_added(self):
         yaml_text = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
