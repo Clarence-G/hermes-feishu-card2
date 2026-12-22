@@ -56,7 +56,9 @@ class HookNameCompatTest(unittest.TestCase):
         self.assertNotIn("on_tool_start", hooks)
 
     def test_keeps_on_tool_start_when_supported(self):
-        hooks = _register_with_valid_hooks({"pre_llm_call", "on_tool_start", "pre_tool_call", "post_tool_call"})
+        hooks = _register_with_valid_hooks(
+            {"pre_llm_call", "on_tool_start", "pre_tool_call", "post_tool_call"}
+        )
         self.assertIn("on_tool_start", hooks)
 
     def test_keeps_on_tool_start_when_valid_hooks_unavailable(self):

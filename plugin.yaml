@@ -145,7 +145,7 @@ config_schema:
     type: bool
     default: false
     label: "Send completion push message after card finishes"
-    description: "After card finalization, send a separate completion text reply (triggers Feishu push; non-blocking)"
+    description: "After card finalization, send a separate completion reply (triggers push; non-blocking)"
   completion_notify_min_seconds:
     type: int
     default: 0
