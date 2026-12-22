@@ -512,9 +512,7 @@ class TestManifestConfigParity(unittest.TestCase):
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
         self.assertEqual(manifest["version"], pyproject["project"]["version"])
-        # provides_hooks also declares pre_tool_call (fallback alias used on older Hermes cores)
-        expected_hooks = _HOOK_NAMES[:2] + ("pre_tool_call",) + _HOOK_NAMES[2:]
-        self.assertEqual(tuple(manifest["provides_hooks"]), expected_hooks)
+        self.assertEqual(tuple(manifest["provides_hooks"]), _HOOK_NAMES)
 
         req_env = [item["name"] for item in manifest["requires_env"]]
         opt_env = [item["name"] for item in manifest["optional_env"]]

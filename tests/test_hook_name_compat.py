@@ -1,13 +1,14 @@
-"""Tests for on_tool_start -> pre_tool_call fallback on older Hermes cores (stdlib unittest)."""
+"""Tests for dual on_tool_start + pre_tool_call registration and deduplication (stdlib unittest)."""
 from __future__ import annotations
 
+import asyncio
 import builtins
 import importlib.util
 import sys
-import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT.parent) not in sys.path:
@@ -25,14 +26,18 @@ if "hermes_feishu_card2" not in sys.modules:
     spec.loader.exec_module(mod)
 
 import hermes_feishu_card2 as entry_mod  # noqa: E402
+from hermes_feishu_card2.turn_registry import TurnContextRegistry  # noqa: E402
 
 
-def _register_with_valid_hooks(valid_hooks):
-    fake_plugins = types.ModuleType("hermes_cli.plugins")
-    fake_plugins.VALID_HOOKS = set(valid_hooks)
-    fake_cli = types.ModuleType("hermes_cli")
-    fake_cli.plugins = fake_plugins
-    with patch.dict(sys.modules, {"hermes_cli": fake_cli, "hermes_cli.plugins": fake_plugins}):
+class HookNameCompatTest(unittest.TestCase):
+    def test_registers_both_tool_hooks_without_importing_hermes_cli_plugins(self) -> None:
+        orig_import = builtins.__import__
+
+        def forbid_private_import(name, *args, **kwargs):
+            if name == "hermes_cli.plugins" or name.startswith("hermes_cli.plugins."):
+                raise AssertionError(f"Private core import should not occur: {name}")
+            return orig_import(name, *args, **kwargs)
+
         hooks = {}
 
         class FakeCtx:
@@ -45,44 +50,88 @@ def _register_with_valid_hooks(valid_hooks):
             def get_config(self, key, default=None):
                 return default
 
-        entry_mod.register(FakeCtx())
-        return hooks
+        with patch.object(builtins, "__import__", side_effect=forbid_private_import):
+            entry_mod.register(FakeCtx())
 
-
-class HookNameCompatTest(unittest.TestCase):
-    def test_falls_back_to_pre_tool_call_when_on_tool_start_unknown(self):
-        hooks = _register_with_valid_hooks({"pre_llm_call", "pre_tool_call", "post_tool_call"})
+        self.assertIn("on_tool_start", hooks)
         self.assertIn("pre_tool_call", hooks)
-        self.assertNotIn("on_tool_start", hooks)
 
-    def test_keeps_on_tool_start_when_supported(self):
-        hooks = _register_with_valid_hooks(
-            {"pre_llm_call", "on_tool_start", "pre_tool_call", "post_tool_call"}
-        )
-        self.assertIn("on_tool_start", hooks)
-
-    def test_keeps_on_tool_start_when_valid_hooks_unavailable(self):
-        orig_import = builtins.__import__
-
-        def fake_import(name, *args, **kwargs):
-            if name == "hermes_cli.plugins":
-                raise ImportError("no module")
-            return orig_import(name, *args, **kwargs)
-
+    def test_pre_tool_call_survives_when_core_rejects_on_tool_start(self) -> None:
         hooks = {}
-        with patch.object(builtins, "__import__", side_effect=fake_import):
-            class Ctx:
-                def register_platform(self, **kw):
-                    pass
 
-                def register_hook(self, n, fn):
-                    hooks[n] = fn
+        class LegacyCtx:
+            def register_platform(self, **kwargs):
+                pass
 
-                def get_config(self, k, d=None):
-                    return d
+            def register_hook(self, name, fn):
+                if name == "on_tool_start":
+                    raise ValueError("unknown hook: on_tool_start")
+                hooks[name] = fn
 
-            entry_mod.register(Ctx())
-        self.assertIn("on_tool_start", hooks)
+            def get_config(self, key, default=None):
+                return default
+
+        entry_mod.register(LegacyCtx())
+        self.assertNotIn("on_tool_start", hooks)
+        self.assertIn("pre_tool_call", hooks)
+
+
+class PairedToolStartDedupTest(unittest.IsolatedAsyncioTestCase):
+    def _make_registry_and_session(self):
+        reg = TurnContextRegistry()
+        session = SimpleNamespace(
+            loop=asyncio.get_running_loop(),
+            record_tool_start=AsyncMock(),
+        )
+        reg.register_stream(session, chat_id="oc_chat", turn_id="turn_1")
+        reg.bind_session_id("sess_1", session)
+        return reg, session
+
+    async def test_paired_hooks_with_same_tool_call_id_record_once(self) -> None:
+        reg, session = self._make_registry_and_session()
+        payload = {
+            "session_id": "sess_1",
+            "tool_name": "terminal",
+            "args": {"command": "ls"},
+            "tool_call_id": "call_abc",
+        }
+        reg.dispatch_hook("pre_tool_call", payload)
+        reg.dispatch_hook("on_tool_start", payload)
+        await asyncio.sleep(0.02)
+        session.record_tool_start.assert_awaited_once_with("terminal", {"command": "ls"})
+
+    async def test_paired_hooks_without_tool_call_id_record_once(self) -> None:
+        reg, session = self._make_registry_and_session()
+        payload = {
+            "session_id": "sess_1",
+            "tool_name": "web_search",
+            "args": {"query": "hermes"},
+        }
+        reg.dispatch_hook("pre_tool_call", payload)
+        reg.dispatch_hook("on_tool_start", payload)
+        await asyncio.sleep(0.02)
+        session.record_tool_start.assert_awaited_once_with("web_search", {"query": "hermes"})
+
+    async def test_same_hook_repeated_identical_calls_both_recorded(self) -> None:
+        reg, session = self._make_registry_and_session()
+        payload = {
+            "session_id": "sess_1",
+            "tool_name": "terminal",
+            "args": {"command": "pwd"},
+        }
+        reg.dispatch_hook("on_tool_start", payload)
+        reg.dispatch_hook("on_tool_start", payload)
+        await asyncio.sleep(0.02)
+        self.assertEqual(session.record_tool_start.await_count, 2)
+
+    async def test_legacy_pre_tool_call_only_records_normally(self) -> None:
+        reg, session = self._make_registry_and_session()
+        reg.dispatch_hook(
+            "pre_tool_call",
+            {"session_id": "sess_1", "tool_name": "read_file", "args": {"path": "a.py"}},
+        )
+        await asyncio.sleep(0.02)
+        session.record_tool_start.assert_awaited_once_with("read_file", {"path": "a.py"})
 
 
 if __name__ == "__main__":

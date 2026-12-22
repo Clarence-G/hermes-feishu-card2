@@ -1910,6 +1910,7 @@ class CardStreamSession:
                             "text",
                             payload,
                             receive_id_type=rid_type,
+                            req_uuid=req_uuid,
                         )
                     res = await asyncio.wait_for(coro, timeout=8.0)
                     if not getattr(res, "ok", False):

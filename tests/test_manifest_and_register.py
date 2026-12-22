@@ -100,11 +100,8 @@ class TestManifestAndRegister(unittest.TestCase):
                 registered_hooks.append((name, fn))
 
         import hermes_feishu_card2 as pkg
-        import hermes_cli.plugins as _hp
 
-        valid_with_on_tool = set(getattr(_hp, "VALID_HOOKS", set())) | {"on_tool_start"}
-        with patch.object(_hp, "VALID_HOOKS", valid_with_on_tool):
-            pkg.register(FakeCtx())
+        pkg.register(FakeCtx())
         self.assertEqual(len(registered_platforms), 1)
         entry = registered_platforms[0]
         self.assertEqual(entry["name"], "feishu_card2")
@@ -112,12 +109,13 @@ class TestManifestAndRegister(unittest.TestCase):
         self.assertEqual(entry["allowed_users_env"], "FEISHU_CARD2_ALLOWED_USERS")
         self.assertEqual(entry["allow_all_env"], "FEISHU_CARD2_ALLOW_ALL_USERS")
         self.assertEqual(entry["group_allowed_chats_env"], "FEISHU_CARD2_GROUP_ALLOWED_CHATS")
-        self.assertEqual(len(registered_hooks), 12)
+        self.assertEqual(len(registered_hooks), 13)
         self.assertEqual(
             [h[0] for h in registered_hooks],
             [
                 "pre_llm_call",
                 "on_tool_start",
+                "pre_tool_call",
                 "post_tool_call",
                 "on_stream_start",
                 "on_stream_delta",

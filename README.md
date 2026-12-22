@@ -154,8 +154,6 @@ No plugin setting is required — with the gateway footer off, behaviour is byte
 
 ```bash
 hermes config set plugins.entries.feishu-card2.settings.footer_capture_unflagged false
-hermes config set plugins.entries.feishu-card2.settings.completion_notify false           # 卡片完成后额外发一条带 @ 的完成提醒消息（触发飞书推送，默认关闭；开启后异步发送不影响卡片收尾）
-hermes config set plugins.entries.feishu-card2.settings.completion_notify_min_seconds 0   # 完成提醒最短用时门槛（秒，0 = 每轮都发；例如设 30 则仅超过 30 秒的轮次提醒）
 ```
 
 ### Footer stats (default on)
@@ -321,6 +319,8 @@ hermes config set plugins.entries.feishu-card2.settings.panel_throttle_ms 500   
 hermes config set plugins.entries.feishu-card2.settings.thinking_preview_lines 2    # fixed-window 模式下思考预览最大锁死行数（1–6）
 hermes config set plugins.entries.feishu-card2.settings.footer_stats true           # 回复卡片底部灰色一行统计（耗时 · 工具数，默认开启；与 Hermes runtime footer 同行合并展示，false 关闭）
 hermes config set plugins.entries.feishu-card2.settings.footer_capture_unflagged true # 捕获未打标的 runtime footer（旧版 Hermes 核心会把 footer 作为单独消息发送，card2 将其并入刚定稿卡片的灰色页脚，默认开启；false 关闭）
+hermes config set plugins.entries.feishu-card2.settings.completion_notify false       # 卡片完成后额外异步发送一条带 @ 的完成提醒消息（触发飞书推送，默认关闭；不影响卡片收尾）
+hermes config set plugins.entries.feishu-card2.settings.completion_notify_min_seconds 0 # 完成提醒最短用时门槛（秒，0 = 每轮都发；例如设 30 则仅耗时 >= 30 秒的轮次提醒）
 ```
 
 > 说明：

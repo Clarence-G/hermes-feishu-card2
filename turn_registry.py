@@ -13,7 +13,7 @@ import logging
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Optional
 
@@ -66,6 +66,11 @@ class TurnContextRegistry:
         # delegation result cards automatically quote their original dispatch card without overwriting each other.
         self._pending_subagent_anchors: dict[tuple[str, str], deque[tuple[str, float]]] = _state.setdefault(
             "pending_subagent_anchors", {}
+        )
+        # Paired tool-start deduplication (pre_tool_call + on_tool_start both register without private core imports).
+        self._tool_start_ids: dict[int, OrderedDict[str, str]] = _state.setdefault("tool_start_ids", {})
+        self._recent_tool_starts: dict[int, deque[tuple[str, str, str, float]]] = _state.setdefault(
+            "recent_tool_starts", {}
         )
 
     def register_stream(
@@ -129,7 +134,10 @@ class TurnContextRegistry:
     def unregister_stream(self, session: Any) -> None:
         """Remove all index references pointing to ``session``."""
         with self._lock:
-            self._created_at.pop(id(session), None)
+            sid = id(session)
+            self._created_at.pop(sid, None)
+            self._tool_start_ids.pop(sid, None)
+            self._recent_tool_starts.pop(sid, None)
             for key in [k for k, v in self._by_route.items() if v is session]:
                 self._by_route.pop(key, None)
             for key in [k for k, v in self._by_reply_to.items() if v is session]:
@@ -428,6 +436,9 @@ class TurnContextRegistry:
         if hook_name in {"on_tool_start", "pre_tool_call"}:
             tool_name = str(kwargs.get("tool_name") or "tool")
             args = kwargs.get("args")
+            tool_call_id = str(kwargs.get("tool_call_id") or "").strip()
+            if self._is_duplicate_paired_tool_start(session, hook_name, tool_name, args, tool_call_id):
+                return None
             _schedule_on_session_loop(session, session.record_tool_start(tool_name, args))
             return None
 
@@ -494,6 +505,55 @@ class TurnContextRegistry:
 
         return None
 
+    def _is_duplicate_paired_tool_start(
+        self,
+        session: Any,
+        hook_name: str,
+        tool_name: str,
+        args: Any,
+        tool_call_id: str,
+    ) -> bool:
+        """Deduplicate paired pre_tool_call / on_tool_start firings for the same tool call.
+
+        Only skips when the *other* hook in the pair already recorded the same tool invocation;
+        repeated invocations from the same hook name are always preserved.
+        """
+        sid = id(session)
+        with self._lock:
+            if tool_call_id:
+                seen = self._tool_start_ids.get(sid)
+                if seen is None:
+                    seen = OrderedDict()
+                    self._tool_start_ids[sid] = seen
+                first_hook = seen.get(tool_call_id)
+                if first_hook is not None and first_hook != hook_name:
+                    return True
+                seen[tool_call_id] = hook_name
+                seen.move_to_end(tool_call_id)
+                while len(seen) > 256:
+                    seen.popitem(last=False)
+                return False
+
+            now = time.monotonic()
+            try:
+                args_sig = repr(args)
+            except Exception:
+                args_sig = ""
+            recent = self._recent_tool_starts.get(sid)
+            if recent is None:
+                recent = deque()
+                self._recent_tool_starts[sid] = recent
+            while recent and now - recent[0][3] > 2.0:
+                recent.popleft()
+            for idx, (prev_hook, prev_tool, prev_args, _ts) in enumerate(recent):
+                if prev_hook != hook_name and prev_tool == tool_name and prev_args == args_sig:
+                    del recent[idx]
+                    return True
+            recent.append((hook_name, tool_name, args_sig, now))
+            while len(recent) > 32:
+                recent.popleft()
+            return False
+
     def _evict_expired_locked(self) -> None:
         now = time.monotonic()
         for child_sid, (_sess, ts) in list(self._active_child_sessions.items()):
@@ -506,6 +566,8 @@ class TurnContextRegistry:
         expired_set = set(expired_ids)
         for sid in expired_ids:
             self._created_at.pop(sid, None)
+            self._tool_start_ids.pop(sid, None)
+            self._recent_tool_starts.pop(sid, None)
         for key in [k for k, v in self._by_route.items() if id(v) in expired_set]:
             self._by_route.pop(key, None)
         for key in [k for k, v in self._by_reply_to.items() if id(v) in expired_set]:

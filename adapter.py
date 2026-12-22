@@ -634,37 +634,51 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         return self._bot_open_id
 
     async def _canonical_forum_thread_id(
-        self, chat_id: str, thread_id: Optional[str], root_id: str, message_id: str, is_group: bool
+        self,
+        chat_id: str,
+        thread_id: Optional[str],
+        root_id: str,
+        message_id: str,
+        is_group: bool,
+        *,
+        chat_type: str = "",
     ) -> Optional[str]:
-        """Return canonical om_ thread_id for forum topic posts; otherwise unchanged.
+        """Return canonical om_ thread_id for forum topic posts; leave plain groups unchanged.
 
         Must only be called after mention gating and inbound authorization pass.
         In a topic (forum) group, the root post has no root_id while replies carry
         root_id = root post's om_ message ID. Keying topic sessions by thread_id = message_id
         (om_...) unifies root posts and replies into the same om_ session key, which also
         works directly with /reply anchors, Cron delivery and approval replies (zero message lookups).
+
+        Plain non-forum group quote-replies also carry root_id (om_...) with an empty native
+        thread_id; those must remain thread_id=None and must never be promoted to threads.
         """
         if not (is_group and chat_id and message_id):
             return thread_id
+        if thread_id and str(thread_id).strip().startswith("om_"):
+            return str(thread_id).strip()
         root_om = str(root_id or "").strip()
-        if root_om.startswith("om_"):
-            return root_om
-        cached = self._forum_chat_cache.get(chat_id)
-        if cached is None:
+
+        is_forum: Optional[bool] = True if str(chat_type or "").strip().lower() == "forum" else None
+        if is_forum is None:
+            with self._cache_lock:
+                is_forum = self._forum_chat_cache.get(chat_id)
+        if is_forum is None:
             if self.transport is None:
                 return thread_id
-            cached = False
             try:
-                info = await self.get_chat_info(chat_id)
-                if isinstance(info, dict) and str(info.get("type") or "") == "forum":
-                    cached = True
+                info = await asyncio.wait_for(self.get_chat_info(chat_id), timeout=4.0)
             except Exception:
-                cached = False
-            if len(self._forum_chat_cache) >= 512:
-                self._forum_chat_cache.clear()
-            self._forum_chat_cache[chat_id] = cached
-        if cached:
-            return message_id
+                # Transient lookup failure: leave uncached so a later turn can retry.
+                return thread_id
+            is_forum = isinstance(info, dict) and str(info.get("type") or "").strip().lower() == "forum"
+            with self._cache_lock:
+                if len(self._forum_chat_cache) >= 512 and chat_id not in self._forum_chat_cache:
+                    self._forum_chat_cache.pop(next(iter(self._forum_chat_cache)))
+                self._forum_chat_cache[chat_id] = is_forum
+        if is_forum:
+            return root_om if root_om.startswith("om_") else message_id
         return thread_id
 
     def remember_message_thread(self, message_id: Optional[str], thread_id: Optional[str]) -> None:
@@ -1565,7 +1579,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if fetch_allowed and is_group and message_id:
             # Post-gating only: unify topic root posts and replies under canonical om_ root message_id.
             thread_id = await self._canonical_forum_thread_id(
-                chat_id, thread_id, raw_root_id, message_id, is_group
+                chat_id, thread_id, raw_root_id, message_id, is_group, chat_type=chat_type
             )
 
         msg_type = str(getattr(message, "message_type", "") or "text").lower()

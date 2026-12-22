@@ -123,6 +123,42 @@ class ForumThreadIdUnificationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(src)
         self.assertIsNone(src.thread_id)
 
+    async def test_plain_non_forum_group_quote_reply_does_not_become_thread(self):
+        adp = self._make_adapter(forum=False)
+        src = await self._send_and_get_source(
+            adp,
+            _make_ws_data("om_quote_reply", root_id="om_prev_msg", parent_id="om_prev_msg", native_thread=None),
+        )
+        self.assertIsNotNone(src)
+        self.assertIsNone(src.thread_id)
+
+    async def test_forum_chat_type_on_ws_event_unifies_without_rest_lookup(self):
+        adp = self._make_adapter(forum=True)
+        src = await self._send_and_get_source(
+            adp,
+            _make_ws_data("om_forum_root", root_id=None, native_thread=None, chat_type="forum"),
+        )
+        self.assertIsNotNone(src)
+        self.assertEqual(src.thread_id, "om_forum_root")
+        adp.get_chat_info.assert_not_called()
+
+    async def test_transient_get_chat_info_error_is_not_cached_as_non_forum(self):
+        adp = self._make_adapter(forum=True)
+        adp.get_chat_info = AsyncMock(
+            side_effect=[RuntimeError("transient timeout"), {"type": "forum"}]
+        )
+        src1 = await self._send_and_get_source(
+            adp, _make_ws_data("om_root_try1", root_id=None, native_thread=None)
+        )
+        self.assertIsNone(src1.thread_id)
+        self.assertNotIn("oc_forum", adp._forum_chat_cache)
+
+        src2 = await self._send_and_get_source(
+            adp, _make_ws_data("om_root_try2", root_id=None, native_thread=None)
+        )
+        self.assertEqual(src2.thread_id, "om_root_try2")
+        self.assertEqual(adp.get_chat_info.await_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
