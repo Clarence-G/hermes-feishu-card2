@@ -567,6 +567,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
     """Feishu / Lark gateway adapter built for Card JSON 2.0 and CardKit v1."""
 
     SUPPORTS_NATIVE_STREAMING = True
+    # Opt-out of Hermes core closing/degrading the native stream on Approval boundaries
+    # (core capability flag NATIVE_STREAM_KEEP_OPEN_ON_APPROVAL; inert until core support lands).
+    NATIVE_STREAM_KEEP_OPEN_ON_APPROVAL = True
     supports_code_blocks = True
     splits_long_messages = True
 
