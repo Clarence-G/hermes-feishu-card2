@@ -1961,6 +1961,35 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return describe_other_message(msg_type, raw_content), MessageType.TEXT, []
         return raw_content.strip(), MessageType.TEXT, []
 
+    @staticmethod
+    def _exec_approval_core_notes(prompt: Any, command: str) -> list[str]:
+        """Core notice lines carried in ``prompt.text`` (preview cut / deny-only, deadline, smart deny).
+
+        The card renders command and reason itself, so only these core-owned notices are lifted from the
+        shared prompt text, in core's order; a line core did not emit is never invented.
+        """
+        text = str(getattr(prompt, "text", "") or "")
+        if not text:
+            return []
+        try:
+            from agent.i18n import t as core_t
+            from gateway.platforms.base_exec_approval import (
+                approval_timeout_seconds,
+                ea_smart_deny_line_text,
+                format_approval_deadline_line,
+            )
+
+            candidates = [
+                core_t("gateway.exec_approval.truncated_deny_only", total=len(command)),
+                core_t("gateway.exec_approval.truncated_full_above", total=len(command)),
+                format_approval_deadline_line(approval_timeout_seconds()),
+                ea_smart_deny_line_text(),
+            ]
+        except Exception as exc:  # older cores: keep the card, just without the notices
+            logger.debug("[feishu_card2] exec approval notices unavailable: %s", exc)
+            return []
+        return [line for line in candidates if line and line in text]
+
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Send standalone Card 2.0 execution approval prompt (never shares active CardKit stream)."""
         command = getattr(prompt, "command", "") or getattr(prompt, "text", "") or ""
@@ -1979,6 +2008,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             session_key=session_key,
             request_id=request_id,
             actions=getattr(prompt, "actions", None),
+            notes=self._exec_approval_core_notes(prompt, command),
             lang=self.behavior_settings.language,
         )
         meta = dict(getattr(prompt, "metadata", None) or {})
@@ -2001,7 +2031,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         meta = dict(metadata or {})
         if meta.get("chat_type"):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
-        multi_select = bool(meta.get("multi_select"))
+        multi_select = bool(meta.get("multi_select")) or self._clarify_pending_multi_select(clarify_id)
         option_value_map: dict[str, str] = {}
         if multi_select and choices:
             _opts, option_value_map = normalize_clarify_multi_options(choices)
@@ -2024,6 +2054,16 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 option_value_map=option_value_map,
             )
         return res
+
+    @staticmethod
+    def _clarify_pending_multi_select(clarify_id: str) -> bool:
+        """Core keeps the multi-select flag on the pending clarify entry, not in send metadata."""
+        from . import card_actions as _card_actions
+
+        try:
+            return bool(getattr(_card_actions.get_pending(clarify_id), "multi_select", False))
+        except Exception:
+            return False
 
     async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:
         """Patch expired/completed clarify card with a buttonless retired notice."""

@@ -216,6 +216,8 @@ class CardActionRouter:
     _MAX_SLASH_CONFIRM_ENTRIES = 256
     _MAX_RESOLVED_SLASH_CONFIRMS = 512
     _MAX_VAULT_CODE_ENTRIES = 128
+    _MAX_HANDLED_RESULTS = 512
+    _HANDLED_RESULT_TTL_SECONDS = 1800.0
 
     def __init__(self, adapter: Any) -> None:
         self._adapter = adapter
@@ -229,6 +231,38 @@ class CardActionRouter:
         self._vault_codes: OrderedDict[str, ActiveVaultCodeState] = OrderedDict()
         self._active_update_prompt: Optional[tuple[str, str]] = None  # (prompt_id, chat_id)
         self._answered_recovered_update_prompts: OrderedDict[str, float] = OrderedDict()
+        # "<kind>:<id>" -> (handled_at, chat_id, rendered result card); replayed on duplicate clicks.
+        self._handled_results: OrderedDict[str, tuple[float, str, dict[str, Any]]] = OrderedDict()
+
+    def _remember_handled_result(self, kind: str, key: Optional[str], chat_id: str, card: dict[str, Any]) -> None:
+        """Keep the rendered result card so a duplicate click/redelivery re-renders it instead of 'expired'."""
+        if not key:
+            return
+        now = time.monotonic()
+        with self._lock:
+            cache_key = f"{kind}:{key}"
+            self._handled_results[cache_key] = (now, str(chat_id or "").strip(), card)
+            self._handled_results.move_to_end(cache_key)
+            while self._handled_results:
+                oldest_key, (ts, _cid, _card) = next(iter(self._handled_results.items()))
+                if len(self._handled_results) > self._MAX_HANDLED_RESULTS or now - ts > self._HANDLED_RESULT_TTL_SECONDS:
+                    self._handled_results.pop(oldest_key, None)
+                    continue
+                break
+
+    def _handled_result_response(self, kind: str, key: Optional[str], chat_id: str) -> Any:
+        """Response replaying the stored result card for ``kind:key`` in ``chat_id``; None when unknown."""
+        if not key:
+            return None
+        with self._lock:
+            entry = self._handled_results.get(f"{kind}:{key}")
+            if entry is not None and time.monotonic() - entry[0] > self._HANDLED_RESULT_TTL_SECONDS:
+                self._handled_results.pop(f"{kind}:{key}", None)
+                entry = None
+        if entry is None or not chat_id or entry[1] != str(chat_id).strip():
+            return None
+        # Card only (no toast): the clicker sees the same settled result, nothing is re-resolved.
+        return build_callback_response(card_dict=entry[2])
 
     @property
     def _language(self) -> str:
@@ -521,6 +555,10 @@ class CardActionRouter:
                 toast_type="warning",
             )
 
+        replay = self._handled_result_response("approval", request_id, ctx.chat_id) if admitted else None
+        if replay is not None:
+            return replay
+
         resolved_count = resolve_gateway_approval_card(
             session_key,
             choice,
@@ -564,6 +602,7 @@ class CardActionRouter:
             approved=(choice != "deny"),
             lang=lang,
         )
+        self._remember_handled_result("approval", request_id, ctx.chat_id, card)
         return build_callback_response(
             card_dict=card,
             toast_text=t("approval_result_toast", lang, decision=decision_label),
@@ -581,6 +620,10 @@ class CardActionRouter:
         admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
         if not admitted:
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+
+        replay = self._handled_result_response("clarify", clarify_id, ctx.chat_id)
+        if replay is not None:
+            return replay
 
         extra = self._adapter_extra()
         refusal = clarify_refusal(
@@ -641,14 +684,17 @@ class CardActionRouter:
                 items.append(option_map.get(raw_item, raw_item))
             if custom:
                 items.append(custom)
-            answer = ", ".join(items) if items else ""
-            if not answer:
+            if not items:
                 return build_callback_response(
                     toast_text=t("clarify_empty_selection_toast", lang),
                     toast_type="warning",
                 )
+            # Core decodes a multi-select answer only from a JSON array string (``clarify_tool._clean_answer``).
+            answer = json.dumps(items, ensure_ascii=False)
+            display_answer = ", ".join(items)
         else:
-            answer = str(ctx.action_value.get("choice_label") or ctx.action_value.get("choice_value") or "").strip()
+            answer = self._resolve_single_clarify_choice(pending, ctx.action_value)
+            display_answer = answer
             if not answer:
                 return build_callback_response(
                     toast_text=t("clarify_empty_choice_toast", lang),
@@ -666,11 +712,38 @@ class CardActionRouter:
             )
         with self._lock:
             self._clarify_messages.pop(clarify_id, None)
+        card = build_clarify_resolved_card(question, display_answer, ctx.clicker_id, lang=lang)
+        self._remember_handled_result("clarify", clarify_id, ctx.chat_id, card)
         return build_callback_response(
-            card_dict=build_clarify_resolved_card(question, answer, ctx.clicker_id, lang=lang),
+            card_dict=card,
             toast_text=t("clarify_submitted_toast", lang),
             toast_type="success",
         )
+
+    @staticmethod
+    def _resolve_single_clarify_choice(pending: Any, action_value: dict[str, Any]) -> str:
+        """Answer for a single-choice tap: the full server-side choice at ``choice_index``.
+
+        Card values carry truncated labels; core maps an answer back to its raw choice only on an exact
+        match, so the pending entry's own choice is authoritative. Without server-side choices (legacy
+        cores / test doubles) fall back to the card value. An invalid index yields ``""``.
+        """
+        choices = getattr(pending, "choices", None)
+        if isinstance(choices, (list, tuple)) and choices:
+            raw_idx = action_value.get("choice_index")
+            if isinstance(raw_idx, bool):
+                return ""
+            try:
+                idx = int(raw_idx)
+            except (TypeError, ValueError):
+                return ""
+            if not 0 <= idx < len(choices):
+                return ""
+            item = choices[idx]
+            if isinstance(item, dict):
+                item = item.get("value") or item.get("label") or ""
+            return str(item or "").strip()
+        return str(action_value.get("choice_label") or action_value.get("choice_value") or "").strip()
 
     def _handle_picker(self, ctx: CardCallbackContext) -> Any:
         lang = self._language
@@ -686,6 +759,9 @@ class CardActionRouter:
                 self._pickers.pop(picker_id, None)
                 state = None
         if state is None:
+            replay = self._handled_result_response("picker", picker_id, ctx.chat_id)
+            if replay is not None:
+                return replay
             return build_callback_response(
                 card_dict=build_clarify_retired_card(t("picker_expired_notice", lang), lang=lang),
                 toast_text=t("picker_expired_toast", lang),
@@ -764,6 +840,9 @@ class CardActionRouter:
         with self._lock:
             popped_state = self._pickers.pop(picker_id, None)
         if popped_state is None:
+            replay = self._handled_result_response("picker", picker_id, ctx.chat_id)
+            if replay is not None:
+                return replay
             return build_callback_response(
                 card_dict=build_clarify_retired_card(t("picker_expired_notice", lang), lang=lang),
                 toast_text=t("picker_expired_toast", lang),
@@ -778,8 +857,10 @@ class CardActionRouter:
             message_id=message_id,
         )
 
+        card = build_picker_resolved_card(popped_state.title, chosen_label, ctx.clicker_id, lang=lang)
+        self._remember_handled_result("picker", picker_id, ctx.chat_id, card)
         return build_callback_response(
-            card_dict=build_picker_resolved_card(popped_state.title, chosen_label, ctx.clicker_id, lang=lang),
+            card_dict=card,
             toast_text=t("picker_selected_toast", lang, label=chosen_label),
             toast_type="success",
         )
