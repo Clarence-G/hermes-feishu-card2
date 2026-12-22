@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -20,7 +21,11 @@ if "hermes_feishu_card2" not in sys.modules:
     sys.modules["hermes_feishu_card2"] = mod
     spec.loader.exec_module(mod)
 
-from hermes_feishu_card2.card_stream import CardStreamManager, StreamState  # noqa: E402
+from hermes_feishu_card2.card_stream import (  # noqa: E402
+    CardStreamManager,
+    StreamState,
+    _SESSION_IDLE_TTL_S,
+)
 
 
 def _session(*, active_tools: dict, awaiting_approval: bool = False):
@@ -91,6 +96,18 @@ class PendingFinalFallbackGuardTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.2)
         s.handle_frame.assert_awaited_once_with("✅", finalize=True)
         self.assertNotIn(key, mgr._pending_final_cards)
+
+    async def test_idle_ttl_expired_busy_card_closes_instead_of_rescheduling_forever(self):
+        mgr = self._manager()
+        s = _session(active_tools={"terminal": [3]}, awaiting_approval=True)
+        s._last_activity_at = time.monotonic() - (_SESSION_IDLE_TTL_S + 5.0)
+        key = ("oc_1", "om_root")
+        mgr._pending_final_cards[key] = s
+        mgr._schedule_pending_final_fallback(key, s, delay_s=0.05)
+        await asyncio.sleep(0.2)
+        s.handle_frame.assert_awaited_once_with("✅", finalize=True)
+        self.assertNotIn(key, mgr._pending_final_cards)
+        self.assertNotIn(key, mgr._pending_final_timers)
 
 
 if __name__ == "__main__":
