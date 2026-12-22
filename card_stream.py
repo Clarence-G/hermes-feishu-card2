@@ -100,6 +100,8 @@ _PRIMARY_ARG_KEYS = (
 _TRAILING_CURSORS = (" ▉", "▉", " ▍", "▍", " ▌", "▌", " ■", "■", " █", "█")
 _TRANSIENT_GATEWAY_CODES = frozenset({429, 502, 503, 504})
 _MAX_TRANSIENT_RETRIES = 2
+_MAX_TRANSPORT_EXCEPTION_RETRIES = 2
+_TRANSPORT_EXCEPTION_RETRY_BASE_S = 0.4
 _TRANSIENT_RETRY_BASE_DELAY_S = 0.25
 _PROGRESS_REPEAT_LINE_RE = re.compile(r"^\([×x]\d+\)$")
 _TOOL_PROGRESS_LINE_RE = re.compile(
@@ -2558,6 +2560,7 @@ class CardStreamSession:
         retried_seq = False
         retried_interacting = False
         transient_retries = 0
+        transport_exc_retries = 0
         while True:
             await self._bucket.acquire()
             req_body = dict(body) if body is not None else {}
@@ -2574,10 +2577,28 @@ class CardStreamSession:
                     body=req_body,
                 )
             except Exception as exc:
-                logger.warning("[feishu_card2] CardKit %s %s exception: %s", method, uri, exc)
-                return FeishuApiResult(ok=False, code=-1, msg=str(exc))
+                logger.warning("[feishu_card2] CardKit %s %s exception (%s): %s", method, uri, type(exc).__name__, exc)
+                if transport_exc_retries < _MAX_TRANSPORT_EXCEPTION_RETRIES:
+                    delay_s = _TRANSPORT_EXCEPTION_RETRY_BASE_S * (2 ** transport_exc_retries)
+                    transport_exc_retries += 1
+                    logger.warning(
+                        "[feishu_card2] CardKit %s %s transport exception; retrying (%d/%d) in %.2fs",
+                        method, uri, transport_exc_retries, _MAX_TRANSPORT_EXCEPTION_RETRIES, delay_s,
+                    )
+                    await asyncio.sleep(delay_s)
+                    continue
+                return FeishuApiResult(ok=False, code=-1, msg=str(exc) or type(exc).__name__)
             if not getattr(res, "ok", False):
                 code = getattr(res, "code", None)
+                if code == -1 and transport_exc_retries < _MAX_TRANSPORT_EXCEPTION_RETRIES:
+                    delay_s = _TRANSPORT_EXCEPTION_RETRY_BASE_S * (2 ** transport_exc_retries)
+                    transport_exc_retries += 1
+                    logger.warning(
+                        "[feishu_card2] CardKit %s %s transport code=-1 (msg=%s); retrying (%d/%d) in %.2fs",
+                        method, uri, str(getattr(res, "msg", ""))[:80], transport_exc_retries, _MAX_TRANSPORT_EXCEPTION_RETRIES, delay_s,
+                    )
+                    await asyncio.sleep(delay_s)
+                    continue
                 if with_sequence and not retried_seq and code == ERR_SEQUENCE_CONFLICT:
                     retried_seq = True
                     self._sequence += 10
@@ -2665,6 +2686,12 @@ class CardStreamSession:
         self._last_put_failed_code = getattr(res, "code", None)
         if res.code == ERR_BODY_TOO_LARGE:
             return "rollover"
+
+        if res.code == -1:
+            # Transport/network failure persisted through PUT retries; try one in-place PATCH rescue on the same card.
+            patch_result = await self._patch_element_content_with_retry(element_id, content)
+            if patch_result in ("ok", "rollover"):
+                return patch_result
 
         if res.code in {ERR_CARD_INTERACTING, ERR_CARD_STREAMING_CLOSED} or not res.ok:
             logger.warning(
