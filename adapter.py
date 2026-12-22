@@ -1630,7 +1630,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, chat_type)
             self.remember_message_thread(message_id, thread_id)
             if thread_id and str(thread_id).startswith("om_"):
-                # Index thread root/parent too so frames anchored to root_id resolve via lookup_thread_for_reply.
+                # Also index root/parent so stream frames resolve via lookup_thread_for_reply.
                 for _tid_anchor in (parent_id, raw_root_id):
                     if _tid_anchor and str(_tid_anchor).startswith("om_"):
                         self.remember_message_thread(str(_tid_anchor), thread_id)
