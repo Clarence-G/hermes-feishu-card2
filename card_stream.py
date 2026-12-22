@@ -429,6 +429,50 @@ def _is_progress_overlay_block(
     return (saw_tool_header or (allow_bare_code_blocks and saw_code_block)) and not in_fence
 
 
+def _current_session_key() -> str:
+    """``HERMES_SESSION_KEY`` bound to the running turn's task context, or ``""`` outside a turn.
+
+    Reads only the turn-local contextvar: the process-wide ``os.environ`` mirror may hold another
+    session's key and must never attribute a card to it.
+    """
+    try:
+        from gateway.session_context import bound_session_env
+    except ImportError:  # older cores: no unbound-safe reader, so no ownership checks
+        return ""
+    try:
+        return str(bound_session_env("HERMES_SESSION_KEY") or "").strip()
+    except Exception:  # noqa: BLE001 - ownership is best-effort; never fail a frame over it
+        return ""
+
+
+def _owner_session_key(session: Any) -> str:
+    return str(getattr(session, "_owner_session_key", "") or "")
+
+
+def _owned_by_other(session: Any, caller_key: str) -> bool:
+    """True when ``session`` belongs to a Hermes session other than ``caller_key``.
+
+    Sessions opened without a bound key (older cores, unbound callers) have no owner and keep the
+    route-key behaviour; an owned session never matches an unbound (``""``) caller.
+    """
+    owner = _owner_session_key(session)
+    return bool(owner) and owner != caller_key
+
+
+def _final_send_belongs_to(session: Any, reply_to: Optional[str], caller_key: str) -> bool:
+    """Whether a final ``adapter.send()`` may be adopted into ``session``'s card.
+
+    The core sends a turn's final with the same reply anchor its stream consumer opened the card
+    with, so the anchor identifies the turn even after the turn's session context is cleared.
+    Without both anchors, fall back to the bound session key.
+    """
+    card_anchor = str(getattr(session, "reply_to", "") or "").strip()
+    send_anchor = str(reply_to or "").strip()
+    if card_anchor and send_anchor:
+        return card_anchor == send_anchor
+    return not _owned_by_other(session, caller_key)
+
+
 def _is_approval_boundary_text(text: str) -> bool:
     """Detect Hermes Gateway approval-boundary placeholders so Card 1 stays open."""
     s = (text or "").strip().lower()
@@ -3070,6 +3114,10 @@ class CardStreamManager:
         if owner and owner != turn_id:
             if not getattr(session, "awaiting_approval_resume", False):
                 return None
+            # Approval resume continues the SAME Hermes session; in a non-topic group every user's
+            # session shares this route key, so another session must never take the card over.
+            if _owned_by_other(session, _current_session_key()):
+                return None
             session._owner_turn_id = turn_id
         else:
             session._owner_turn_id = turn_id
@@ -3176,13 +3224,17 @@ class CardStreamManager:
                 completion_notify=getattr(settings, "completion_notify", False),
                 completion_notify_min_seconds=getattr(settings, "completion_notify_min_seconds", 0),
             )
+            session._owner_session_key = _current_session_key()
             occupied = self._sessions.get(key)
             if (
                 occupied is None
                 or occupied.state == StreamState.CLOSED
                 or not turn_id
                 or getattr(occupied, "_owner_turn_id", None) in (None, turn_id)
-                or getattr(occupied, "awaiting_approval_resume", False)
+                or (
+                    getattr(occupied, "awaiting_approval_resume", False)
+                    and not _owned_by_other(occupied, session._owner_session_key)
+                )
             ):
                 self._sessions[key] = session
             if turn_id:
@@ -3288,7 +3340,10 @@ class CardStreamManager:
         """Return the active or parked session for exact ``(chat_id, thread_id)`` matching ``card_message_id``."""
         key = self._key(chat_id, thread_id)
         expected_mid = (card_message_id or "").strip()
-        for candidate in (self._sessions.get(key), self._pending_final_cards.get(key)):
+        candidates = [self._sessions.get(key), self._pending_final_cards.get(key)]
+        if expected_mid:  # a card's message_id is unique: concurrent turn-only cards are eligible too
+            candidates += self._route_sessions(key)
+        for candidate in candidates:
             if candidate is None or candidate.state == StreamState.CLOSED:
                 continue
             cand_mid = str(getattr(candidate, "card_message_id", "") or "").strip()
@@ -3304,26 +3359,52 @@ class CardStreamManager:
         reason: Optional[str] = None,
         *,
         expected_card_message_id: Optional[str] = None,
+        session_key: Optional[str] = None,
     ) -> None:
+        """Interrupt the card(s) on ``(chat_id, thread_id)``.
+
+        ``session_key`` (the interrupted Hermes session) narrows the target to that session's
+        cards: a non-topic group shares one route key across users, so ``/stop`` from one user must
+        not close another user's card. Cards opened without an owner keep route-key matching.
+        """
         key = self._key(chat_id, thread_id)
         expected_mid = (expected_card_message_id or "").strip()
+        owner_key = (session_key or "").strip()
+
+        def _eligible(sess: Any) -> bool:
+            cand_mid = str(getattr(sess, "card_message_id", "") or "").strip()
+            if expected_mid and cand_mid != expected_mid:
+                return False
+            return not (owner_key and _owned_by_other(sess, owner_key))
+
+        if owner_key or expected_mid:
+            # Concurrent turn-only cards never occupy ``_sessions[key]``; reach them directly.
+            primary = self._sessions.get(key)
+            for sess in self._route_sessions(key):
+                if sess is primary or sess is self._pending_final_cards.get(key):
+                    continue
+                if not _eligible(sess) or (owner_key and _owner_session_key(sess) != owner_key):
+                    continue
+                self._drop_turn_session(sess)
+                try:
+                    await sess.interrupt(reason=reason)
+                finally:
+                    self._registry.unregister_stream(sess)
 
         pending = self._pending_final_cards.get(key)
-        if pending is not None:
-            cand_mid = str(getattr(pending, "card_message_id", "") or "").strip()
-            if not expected_mid or cand_mid == expected_mid:
-                self._cancel_pending_final_timer(key)
-                if self._pending_final_cards.get(key) is pending:
-                    self._pending_final_cards.pop(key, None)
-                self._recent_final_cards.pop(key, None)
-                await pending.interrupt(reason=reason)
+        if pending is not None and _eligible(pending):
+            self._cancel_pending_final_timer(key)
+            if self._pending_final_cards.get(key) is pending:
+                self._pending_final_cards.pop(key, None)
+            self._recent_final_cards.pop(key, None)
+            await pending.interrupt(reason=reason)
 
         session = self._sessions.get(key)
         if session is not None:
-            cand_mid = str(getattr(session, "card_message_id", "") or "").strip()
-            if not expected_mid or cand_mid == expected_mid:
+            if _eligible(session):
                 if self._sessions.get(key) is session:
                     self._sessions.pop(key, None)
+                self._drop_turn_session(session)
                 self._recent_final_cards.pop(key, None)
                 try:
                     await session.interrupt(reason=reason)
@@ -3360,19 +3441,35 @@ class CardStreamManager:
         *,
         thread_id: Optional[str] = None,
         footer_note: str | None = None,
+        reply_to: Optional[str] = None,
     ) -> Optional[str]:
-        """Deliver a final ``adapter.send()`` into a parked or approval-suspended Card 1."""
+        """Deliver a final ``adapter.send()`` into a parked or approval-suspended Card 1.
+
+        Only the turn that owns the card may finish it (see ``_final_send_belongs_to``): in a
+        non-topic group another user's reply, a ``/status`` answer or a cron push shares the route.
+        """
         key = self._key(chat_id, thread_id)
-        self._cancel_pending_final_timer(key)
-        session = self._pending_final_cards.pop(key, None)
+        caller_key = _current_session_key()
+        session = None
+        parked = self._pending_final_cards.get(key)
+        # A refused parked card keeps its own fallback timer.
+        if parked is not None and _final_send_belongs_to(parked, reply_to, caller_key):
+            self._cancel_pending_final_timer(key)
+            session = self._pending_final_cards.pop(key, None)
         if session is None:
-            candidate = self._sessions.get(key)
-            if (
-                candidate is not None
-                and candidate.awaiting_approval_resume
-                and candidate.state in {StreamState.CREATING, StreamState.STREAMING}
-            ):
-                session = self._sessions.pop(key, None)
+            waiting = [
+                cand
+                for cand in self._route_sessions(key)
+                if cand.awaiting_approval_resume
+                and cand.state in {StreamState.CREATING, StreamState.STREAMING}
+                and _final_send_belongs_to(cand, reply_to, caller_key)
+            ]
+            waiting.sort(key=lambda cand: _owner_session_key(cand) != caller_key)  # caller's own card first
+            if waiting:
+                session = waiting[0]
+                if self._sessions.get(key) is session:
+                    self._sessions.pop(key, None)
+                self._drop_turn_session(session)
                 self._registry.unregister_stream(session)
         if session is not None and session.state == StreamState.CREATING:
             await session.flush_panel_now()
@@ -3407,17 +3504,58 @@ class CardStreamManager:
             return session.card_message_id or "__adopted__"
         return None
 
+    def _route_sessions(self, key: tuple[str, str]) -> list[CardStreamSession]:
+        """Open sessions on ``key``: the route slot first, then concurrent turn-only sessions."""
+        found: list[CardStreamSession] = []
+        primary = self._sessions.get(key)
+        if primary is not None and primary.state != StreamState.CLOSED:
+            found.append(primary)
+        for sess in list((self.__dict__.get("_turn_sessions") or {}).values()):
+            if sess.state == StreamState.CLOSED or any(sess is f for f in found):
+                continue
+            if self._key(sess.chat_id, sess.thread_id) == key:
+                found.append(sess)
+        return found
+
+    def _drop_turn_session(self, session: Any) -> None:
+        turn_map = self.__dict__.get("_turn_sessions")
+        if turn_map:
+            for tid, tsess in list(turn_map.items()):
+                if tsess is session:
+                    turn_map.pop(tid, None)
+
     def _find_active_session(
         self,
         chat_id: str,
         thread_id: Optional[str] = None,
     ) -> Optional[CardStreamSession]:
-        """Return the active stream session for the exact ``(chat_id, thread_id)`` scope only."""
+        """Return the caller's active stream session for the exact ``(chat_id, thread_id)`` scope.
+
+        Inside a turn (bound ``HERMES_SESSION_KEY``) only that session's card, or an unowned one,
+        qualifies, so heartbeats and footers never land on a concurrent user's card. Unbound
+        callers keep the route-slot behaviour.
+        """
         key = self._key(chat_id, thread_id)
-        session = self._sessions.get(key)
-        if session is not None and session.can_accept_status_notice():
-            return session
+        caller_key = _current_session_key()
+        if not caller_key:
+            session = self._sessions.get(key)
+            if session is not None and session.can_accept_status_notice():
+                return session
+            return None
+        candidates = [s for s in self._route_sessions(key) if s.can_accept_status_notice()]
+        for sess in candidates:
+            if _owner_session_key(sess) == caller_key:
+                return sess
+        for sess in candidates:
+            if not _owner_session_key(sess):
+                return sess
         return None
+
+    def _session_for_virtual_id(self, virtual_id: str) -> Optional[CardStreamSession]:
+        """Resolve a status virtual id; inside a turn this is the caller's own card on the route."""
+        body = virtual_id[len(VIRTUAL_STATUS_MSG_PREFIX) :]
+        chat_id, _, thread_id = body.partition("|")
+        return self._find_active_session(chat_id, thread_id or None)
 
     async def update_status_notice(
         self,
@@ -3469,10 +3607,8 @@ class CardStreamManager:
     async def update_status_notice_by_virtual_id(self, virtual_id: str, text: str) -> bool:
         if not virtual_id.startswith(VIRTUAL_STATUS_MSG_PREFIX):
             return False
-        body = virtual_id[len(VIRTUAL_STATUS_MSG_PREFIX) :]
-        chat_id, _, thread_id = body.partition("|")
-        session = self._find_active_session(chat_id, thread_id or None)
-        if session is None:
+        session = self._session_for_virtual_id(virtual_id)
+        if session is None or not session.can_accept_status_notice():
             return False
         self._touch_registry_session(session)
         return await session.set_status_notice(text)
@@ -3483,6 +3619,8 @@ class CardStreamManager:
         body = virtual_id[len(VIRTUAL_STATUS_MSG_PREFIX) :]
         chat_id, _, thread_id = body.partition("|")
         session = self._sessions.get((chat_id, thread_id))
+        if _current_session_key():
+            session = self._session_for_virtual_id(virtual_id) or session
         if session is not None:
             await session.clear_status_notice()
         return True

@@ -952,6 +952,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             chat_id,
             thread_id=thread_id,
             reason=t("stream_interrupted", self.behavior_settings.language),
+            session_key=session_key,
         )
 
     async def send(
@@ -1086,6 +1087,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 content,
                 thread_id=thread_id,
                 footer_note=footer or None,
+                reply_to=reply_to,
             )
             if adopted_id:
                 return SendResult(
