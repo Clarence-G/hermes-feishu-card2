@@ -2813,6 +2813,7 @@ class CardStreamManager:
         self._adapter = adapter
         self._registry = registry
         self._sessions: dict[tuple[str, str], CardStreamSession] = {}
+        self._turn_sessions: dict[str, CardStreamSession] = {}
         self._pending_final_cards: dict[tuple[str, str], CardStreamSession] = {}
         self._pending_final_timers: dict[tuple[str, str], asyncio.Task[Any]] = {}
         # Recently finalized stream cards (runtime footer attachment after finalize):
@@ -2831,8 +2832,6 @@ class CardStreamManager:
 
     def _prune_stale_sessions(self, *, ttl_s: float = _SESSION_IDLE_TTL_S) -> None:
         """Evict idle/abandoned stream sessions that never received ``finalize=True``."""
-        if not self._sessions:
-            return
         now = time.monotonic()
         for key, sess in list(self._sessions.items()):
             last_act = getattr(sess, "_last_activity_at", getattr(sess, "_created_at", now))
@@ -2844,6 +2843,20 @@ class CardStreamManager:
                     sess.state = StreamState.CLOSED
                 self._registry.unregister_stream(sess)
 
+        # Turn-only concurrent sessions intentionally do not occupy a slot in self._sessions;
+        # prune them by CLOSED state or idle TTL only (never by absence from _sessions).
+        turn_map = self.__dict__.get("_turn_sessions")
+        if turn_map:
+            for tid, tsess in list(turn_map.items()):
+                last_act = getattr(tsess, "_last_activity_at", getattr(tsess, "_created_at", now))
+                if tsess.state == StreamState.CLOSED or (now - last_act > ttl_s):
+                    if turn_map.get(tid) is tsess:
+                        turn_map.pop(tid, None)
+                    tsess._cancel_timers()
+                    if tsess.state != StreamState.CLOSED:
+                        tsess.state = StreamState.CLOSED
+                    self._registry.unregister_stream(tsess)
+
     async def close_all(self) -> None:
         """Shut down all active/parked sessions, cancel timers, and unregister cleanly on disconnect."""
         for key in list(self._pending_final_timers.keys()):
@@ -2852,7 +2865,8 @@ class CardStreamManager:
 
         seen_ids: set[int] = set()
         sessions_to_close: list[CardStreamSession] = []
-        for sess in list(self._sessions.values()) + list(self._pending_final_cards.values()):
+        turn_map = self.__dict__.get("_turn_sessions") or {}
+        for sess in list(self._sessions.values()) + list(self._pending_final_cards.values()) + list(turn_map.values()):
             if id(sess) not in seen_ids:
                 seen_ids.add(id(sess))
                 sessions_to_close.append(sess)
@@ -2860,6 +2874,8 @@ class CardStreamManager:
         self._sessions.clear()
         self._pending_final_cards.clear()
         self._recent_final_cards.clear()
+        if "_turn_sessions" in self.__dict__:
+            self._turn_sessions.clear()
 
         for sess in sessions_to_close:
             sess._cancel_timers()
@@ -2978,6 +2994,29 @@ class CardStreamManager:
 
         self._pending_final_timers[key] = loop.create_task(_timeout_close())
 
+    def _claim_session_for_turn(
+        self, session: Optional[CardStreamSession], turn_id: Optional[str]
+    ) -> Optional[CardStreamSession]:
+        """Bind an active stream session to ``turn_id`` when provided, refusing cross-turn sharing.
+
+        Anonymous frames without ``turn_id`` keep legacy behavior. Approval-parked sessions may
+        rebind to the resuming ``turn_id`` so approval continuation reuses the same card.
+        """
+        if session is None:
+            return None
+        if not turn_id:
+            return session
+        turn_map = self.__dict__.setdefault("_turn_sessions", {})
+        owner = getattr(session, "_owner_turn_id", None)
+        if owner and owner != turn_id:
+            if not getattr(session, "awaiting_approval_resume", False):
+                return None
+            session._owner_turn_id = turn_id
+        else:
+            session._owner_turn_id = turn_id
+        turn_map[turn_id] = session
+        return session
+
     async def handle_stream_frame(
         self,
         text: str,
@@ -2999,12 +3038,23 @@ class CardStreamManager:
             except TypeError:
                 thread_id = thread_id or lookup_thread(reply_to)
         key = self._key(chat_id, thread_id)
-        session = self._sessions.get(key)
+        own = (
+            self._claim_session_for_turn(self.__dict__.get("_turn_sessions", {}).get(turn_id), turn_id)
+            if turn_id
+            else None
+        )
+        if own is not None and own.state != StreamState.CLOSED and own.chat_id == chat_id:
+            session = own
+            if session.thread_id and thread_id != session.thread_id:
+                thread_id = session.thread_id
+                key = self._key(chat_id, thread_id)
+        else:
+            session = self._claim_session_for_turn(self._sessions.get(key), turn_id)
 
         if session is None or session.state == StreamState.CLOSED:
             await self._flush_stale_pending_final(key)
             # Re-check after await in case a concurrent frame already created a session for this key.
-            session = self._sessions.get(key)
+            session = self._claim_session_for_turn(self._sessions.get(key), turn_id)
 
         if session is None or session.state == StreamState.CLOSED:
             if not reply_to:
@@ -3019,7 +3069,7 @@ class CardStreamManager:
                                 thread_id = new_thread_id
                                 key = self._key(chat_id, thread_id)
                                 await self._flush_stale_pending_final(key)
-                                existing = self._sessions.get(key)
+                                existing = self._claim_session_for_turn(self._sessions.get(key), turn_id)
                                 if existing is not None and existing.state != StreamState.CLOSED:
                                     session = existing
 
@@ -3067,7 +3117,18 @@ class CardStreamManager:
                 completion_notify=getattr(settings, "completion_notify", False),
                 completion_notify_min_seconds=getattr(settings, "completion_notify_min_seconds", 0),
             )
-            self._sessions[key] = session
+            occupied = self._sessions.get(key)
+            if (
+                occupied is None
+                or occupied.state == StreamState.CLOSED
+                or not turn_id
+                or getattr(occupied, "_owner_turn_id", None) in (None, turn_id)
+                or getattr(occupied, "awaiting_approval_resume", False)
+            ):
+                self._sessions[key] = session
+            if turn_id:
+                session._owner_turn_id = turn_id
+                self.__dict__.setdefault("_turn_sessions", {})[turn_id] = session
             try:
                 self._registry.register_stream(
                     session,
@@ -3146,6 +3207,14 @@ class CardStreamManager:
             if finalize or session.state == StreamState.CLOSED:
                 if self._sessions.get(key) is session:
                     self._sessions.pop(key, None)
+                skey = self._key(chat_id, session.thread_id)
+                if skey != key and self._sessions.get(skey) is session:
+                    self._sessions.pop(skey, None)
+                turn_map = self.__dict__.get("_turn_sessions")
+                if turn_map:
+                    for tid, tsess in list(turn_map.items()):
+                        if tsess is session:
+                            turn_map.pop(tid, None)
                 self._registry.unregister_stream(session)
                 self._record_recent_final_card(session)
         return ok
