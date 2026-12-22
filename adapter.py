@@ -589,6 +589,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         self._dedup = MessageDeduplicator()
         self._bot_open_id: str = ""
         self._bot_name: str = ""
+        # Lazy bot identity re-probe after a failed connect-time probe (monotonic deadline + backoff).
+        self._bot_probe_next_at: float = 0.0
+        self._bot_probe_backoff: float = 0.0
         self._lock_acquired: bool = False
         self._main_loop: Optional[asyncio.AbstractEventLoop] = None
         # Thread-safe lock guarding cross-thread LRU caches read from the WS callback thread.
@@ -672,11 +675,13 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if self.transport is None:
                 return thread_id
             try:
-                info = await asyncio.wait_for(self.get_chat_info(chat_id), timeout=4.0)
+                info = await asyncio.wait_for(self._fetch_chat_info_strict(chat_id), timeout=4.0)
             except Exception:
+                info = None
+            if not isinstance(info, dict):
                 # Transient lookup failure: leave uncached so a later turn can retry.
                 return thread_id
-            is_forum = isinstance(info, dict) and str(info.get("type") or "").strip().lower() == "forum"
+            is_forum = str(info.get("type") or "").strip().lower() == "forum"
             with self._cache_lock:
                 if len(self._forum_chat_cache) >= 512 and chat_id not in self._forum_chat_cache:
                     self._forum_chat_cache.pop(next(iter(self._forum_chat_cache)))
@@ -801,8 +806,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 self._bot_open_id = bot_info.get("open_id", "")
                 self._bot_name = bot_info.get("app_name", "")
             if not self._bot_open_id:
+                # Retry lazily on the next group inbound instead of dropping every @mention.
+                self._bot_probe_next_at = 0.0
+                self._bot_probe_backoff = 0.0
                 logger.warning(
-                    "[feishu_card2] Bot identity probe returned no open_id; group @mention detection will not match unknown mentions"
+                    "[feishu_card2] Bot identity probe returned no open_id; will re-probe on group inbound"
                 )
             try:
                 self.transport.start_ws(
@@ -832,10 +840,38 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 self._bot_open_id or "unknown",
             )
             return True
+        except asyncio.CancelledError:
+            # Runner connect timeout cancels us: release the HTTP client and platform lock first.
+            try:
+                await asyncio.shield(self.disconnect())
+            except BaseException as exc:
+                logger.debug("[feishu_card2] Cleanup after cancelled connect failed: %s", exc)
+            raise
         except Exception as exc:
             logger.error("[feishu_card2] Failed to connect: %s", exc, exc_info=True)
             await self.disconnect()
             return False
+
+    async def _ensure_bot_identity(self) -> None:
+        """Re-probe the bot open_id after a failed connect-time probe (rate-limited, never raises)."""
+        if self._bot_open_id or self.transport is None:
+            return
+        now = time.monotonic()
+        if now < getattr(self, "_bot_probe_next_at", 0.0):
+            return
+        backoff = min(max(getattr(self, "_bot_probe_backoff", 0.0) * 2, 30.0), 600.0)
+        self._bot_probe_backoff = backoff
+        self._bot_probe_next_at = now + backoff
+        try:
+            bot_info = await asyncio.wait_for(self.transport.probe_bot_info_raw(), timeout=5.0)
+        except Exception as exc:
+            logger.debug("[feishu_card2] Bot identity re-probe failed: %s", exc)
+            return
+        if bot_info and bot_info.get("open_id"):
+            self._bot_open_id = str(bot_info.get("open_id") or "")
+            self._bot_name = str(bot_info.get("app_name") or "")
+            self._bot_probe_backoff = 0.0
+            logger.info("[feishu_card2] Bot identity resolved on re-probe: %s", self._bot_open_id)
 
     async def _on_ws_unexpected_exit(self, exc: Optional[BaseException] = None) -> None:
         """Report unexpected WebSocket thread termination so GatewayRunner can reconnect."""
@@ -948,11 +984,19 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         metadata: Any = None,
     ) -> None:
         thread_id = metadata.get("thread_id") if isinstance(metadata, dict) else None
-        await self._stream_manager.interrupt_for_chat(
-            chat_id,
-            thread_id=thread_id,
-            reason=t("stream_interrupted", self.behavior_settings.language),
-        )
+        try:
+            # Base sets the session's interrupt guard (has_pending_interrupt) and stops typing.
+            await super().interrupt_session_activity(session_key, chat_id, metadata=metadata)
+        except Exception as exc:
+            logger.debug("[feishu_card2] Base interrupt_session_activity failed: %s", exc)
+        try:
+            await self._stream_manager.interrupt_for_chat(
+                chat_id,
+                thread_id=thread_id,
+                reason=t("stream_interrupted", self.behavior_settings.language),
+            )
+        except Exception as exc:
+            logger.debug("[feishu_card2] Stream interrupt for chat %s failed: %s", chat_id, exc)
 
     async def send(
         self,
@@ -1466,8 +1510,16 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return {"name": "", "type": "dm"}
         if chat_id.startswith("ou_"):
             return {"name": chat_id, "type": "dm"}
-        if self.transport is None:
-            return {"name": chat_id, "type": self.lookup_chat_type(chat_id, default="group" if chat_id.startswith("oc_") else "dm")}
+        if self.transport is not None:
+            info = await self._fetch_chat_info_strict(chat_id)
+            if info is not None:
+                return info
+        return {"name": chat_id, "type": self.lookup_chat_type(chat_id, default="group" if chat_id.startswith("oc_") else "dm")}
+
+    async def _fetch_chat_info_strict(self, chat_id: str) -> Optional[dict[str, Any]]:
+        """Resolve chat name/type via REST; ``None`` on any failure so callers never cache a guess."""
+        if not chat_id or self.transport is None:
+            return None
         try:
             res = await self.transport.get_chat_info(chat_id)
             if res.ok and res.data:
@@ -1489,7 +1541,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 }
         except Exception as exc:
             logger.debug("[feishu_card2] get_chat_info(%s) failed: %s", chat_id, exc)
-        return {"name": chat_id, "type": self.lookup_chat_type(chat_id, default="group" if chat_id.startswith("oc_") else "dm")}
+        return None
 
     def _is_inbound_fetch_authorized(
         self,
@@ -1503,6 +1555,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         sender = str(sender_open_id or "").strip()
         chat_kind = str(chat_type or "").lower()
         chat = str(chat_id or "").strip()
+
+        if chat_kind in {"group", "forum", "topic"} and not self._allow_all_group_admitted(sender, chat):
+            return False
 
         parent_check = getattr(self, "_is_sender_authorized", None)
         if callable(parent_check):
@@ -1534,6 +1589,42 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return True
         return False
 
+    def _allow_all_group_admitted(self, sender_open_id: str, chat_id: str) -> bool:
+        """Keep ``allow_all_users`` DM-only: core admits everyone once it is set, so groups re-check here.
+
+        With the switch on, group/topic traffic is admitted exactly as core would with it off:
+        the chat is in ``group_allowed_chats`` or the sender is in ``allowed_users``; neither -> deny.
+        With the switch off core's own verdict already applies, so this returns True.
+        """
+        creds = resolve_credentials(getattr(self, "config", None))
+        if not creds.allow_all_users:
+            return True
+        chats = list(creds.group_allowed_chats or [])
+        users = list(creds.allowed_users or [])
+        if chat_id and ("*" in chats or chat_id in chats):
+            return True
+        return bool(sender_open_id and ("*" in users or sender_open_id in users))
+
+    def _is_pending_clarify_reply(
+        self, *, chat_id: str, chat_type: str, sender_open_id: str, thread_id: Optional[str]
+    ) -> bool:
+        """True when ``sender`` is the requester of a clarify awaiting free text in this session."""
+        if not sender_open_id:
+            return False
+        try:
+            from tools.clarify_gateway import get_pending_for_session
+
+            source = self.build_source(
+                chat_id=chat_id, chat_type=chat_type, user_id=sender_open_id, thread_id=thread_id
+            )
+            pending = get_pending_for_session(self._source_session_key(source))
+            authority = getattr(pending, "authority", None) if pending is not None else None
+            requester = str(authority.get("requester_id") or "").strip() if isinstance(authority, dict) else ""
+            return bool(requester) and requester == sender_open_id
+        except Exception as exc:
+            logger.debug("[feishu_card2] pending clarify lookup failed: %s", exc)
+            return False
+
     async def _on_ws_message(self, data: Any) -> None:
         event_obj = getattr(data, "event", None)
         if event_obj is None:
@@ -1544,6 +1635,10 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return
 
         message_id = str(getattr(message, "message_id", "") or "").strip()
+        # Feishu redelivers an unacked event with the same header.event_id; key it too (namespaced).
+        event_id = str(getattr(getattr(data, "header", None), "event_id", "") or "").strip()
+        if event_id and self._dedup.is_duplicate(f"evt:{event_id}"):
+            return
         if message_id and self._dedup.is_duplicate(message_id):
             return
 
@@ -1572,8 +1667,20 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         mention_free_ids = set(parse_csv_list(getattr(settings, "mention_free_chat_ids", "")))
         need_mention = settings.require_mention_in_group and (chat_id not in mention_free_ids)
         if is_group and need_mention:
-            if not self._bot_mentioned(mentions):
+            if not self._bot_open_id and mentions:
+                await self._ensure_bot_identity()
+            if not self._bot_mentioned(mentions) and not self._is_pending_clarify_reply(
+                chat_id=chat_id, chat_type=chat_type, sender_open_id=sender_open_id, thread_id=thread_id
+            ):
                 return
+        if is_group and not self._allow_all_group_admitted(sender_open_id, chat_id):
+            # allow_all_users is DM-only; core would admit this group sender, so drop here (fail-closed).
+            logger.debug(
+                "[feishu_card2] Dropping group message from non-allowlisted chat=%s sender=%s",
+                chat_id,
+                sender_open_id,
+            )
+            return
 
         fetch_allowed = self._is_inbound_fetch_authorized(
             sender_open_id=sender_open_id,
