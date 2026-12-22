@@ -86,6 +86,7 @@ hermes gateway setup
 | `footer_capture_unflagged` | `true` | Capture unflagged Hermes runtime footer sends into the just-finalized card footer |
 | `completion_notify` | `false` | After card finalization, send a separate completion text reply (with `@user` mention; triggers Feishu push notification; non-blocking) |
 | `completion_notify_min_seconds` | `0` | Only send `completion_notify` when turn duration reaches this many seconds (`0` = all turns) |
+| `panels_position` | `"top"` | Position of the reasoning/tool execution panel relative to reply body: `"top"` (above body) or `"bottom"` (below body, above footer stats) |
 
 ## Configuration: `language` Setting (English-First)
 
@@ -321,6 +322,7 @@ hermes config set plugins.entries.feishu-card2.settings.footer_stats true       
 hermes config set plugins.entries.feishu-card2.settings.footer_capture_unflagged true # 捕获未打标的 runtime footer（旧版 Hermes 核心会把 footer 作为单独消息发送，card2 将其并入刚定稿卡片的灰色页脚，默认开启；false 关闭）
 hermes config set plugins.entries.feishu-card2.settings.completion_notify false       # 卡片完成后额外异步发送一条带 @ 的完成提醒消息（触发飞书推送，默认关闭；不影响卡片收尾）
 hermes config set plugins.entries.feishu-card2.settings.completion_notify_min_seconds 0 # 完成提醒最短用时门槛（秒，0 = 每轮都发；例如设 30 则仅耗时 >= 30 秒的轮次提醒）
+hermes config set plugins.entries.feishu-card2.settings.panels_position top                  # 思考/工具面板位置（top = 正文上方，bottom = 正文下方、底部统计上方；仅对新轮次生效，热读取无需重启）
 ```
 
 > 说明：
