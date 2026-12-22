@@ -593,6 +593,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         # preserves Feishu thread anchors even when the core stream consumer omits thread_id.
         self._message_threads: OrderedDict[str, str] = OrderedDict()
         self._max_thread_cache = 2048
+        # Bounded cache of chat_id -> is_forum for canonical om_ root thread_id resolution (post-auth).
+        self._forum_chat_cache: dict[str, bool] = {}
         # Bounded cache mapping inbound message_id -> sender open_id for Stop-button ownership in groups.
         self._message_senders: OrderedDict[str, str] = OrderedDict()
         self._max_sender_cache = 2048
@@ -630,6 +632,40 @@ class FeishuCard2Adapter(BasePlatformAdapter):
     @property
     def bot_open_id(self) -> str:
         return self._bot_open_id
+
+    async def _canonical_forum_thread_id(
+        self, chat_id: str, thread_id: Optional[str], root_id: str, message_id: str, is_group: bool
+    ) -> Optional[str]:
+        """Return canonical om_ thread_id for forum topic posts; otherwise unchanged.
+
+        Must only be called after mention gating and inbound authorization pass.
+        In a topic (forum) group, the root post has no root_id while replies carry
+        root_id = root post's om_ message ID. Keying topic sessions by thread_id = message_id
+        (om_...) unifies root posts and replies into the same om_ session key, which also
+        works directly with /reply anchors, Cron delivery and approval replies (zero message lookups).
+        """
+        if not (is_group and chat_id and message_id):
+            return thread_id
+        root_om = str(root_id or "").strip()
+        if root_om.startswith("om_"):
+            return root_om
+        cached = self._forum_chat_cache.get(chat_id)
+        if cached is None:
+            if self.transport is None:
+                return thread_id
+            cached = False
+            try:
+                info = await self.get_chat_info(chat_id)
+                if isinstance(info, dict) and str(info.get("type") or "") == "forum":
+                    cached = True
+            except Exception:
+                cached = False
+            if len(self._forum_chat_cache) >= 512:
+                self._forum_chat_cache.clear()
+            self._forum_chat_cache[chat_id] = cached
+        if cached:
+            return message_id
+        return thread_id
 
     def remember_message_thread(self, message_id: Optional[str], thread_id: Optional[str]) -> None:
         if not message_id or not thread_id:
@@ -1525,6 +1561,12 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             chat_id=chat_id,
             thread_id=thread_id,
         )
+        raw_root_id = str(getattr(message, "root_id", "") or "").strip()
+        if fetch_allowed and is_group and message_id:
+            # Post-gating only: unify topic root posts and replies under canonical om_ root message_id.
+            thread_id = await self._canonical_forum_thread_id(
+                chat_id, thread_id, raw_root_id, message_id, is_group
+            )
 
         msg_type = str(getattr(message, "message_type", "") or "text").lower()
         raw_content = str(getattr(message, "content", "") or "")
@@ -1587,6 +1629,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if fetch_allowed:
             self.remember_chat_type(chat_id, chat_type)
             self.remember_message_thread(message_id, thread_id)
+            if thread_id and str(thread_id).startswith("om_"):
+                # Index thread root/parent too so frames anchored to root_id resolve via lookup_thread_for_reply.
+                for _tid_anchor in (parent_id, raw_root_id):
+                    if _tid_anchor and str(_tid_anchor).startswith("om_"):
+                        self.remember_message_thread(str(_tid_anchor), thread_id)
             self.remember_message_sender(message_id, sender_open_id)
 
         reply_to_text: Optional[str] = None
