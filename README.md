@@ -84,6 +84,8 @@ hermes gateway setup
 | `processing_reactions` | `true` | React `Typing` while processing and `CrossMark` on failure |
 | `footer_stats` | `true` | Append grey one-line elapsed time & tool count footer to finished reply cards |
 | `footer_capture_unflagged` | `true` | Capture unflagged Hermes runtime footer sends into the just-finalized card footer |
+| `completion_notify` | `false` | After card finalization, send a separate completion text reply (with `@user` mention; triggers Feishu push notification; non-blocking) |
+| `completion_notify_min_seconds` | `0` | Only send `completion_notify` when turn duration reaches this many seconds (`0` = all turns) |
 
 ## Configuration: `language` Setting (English-First)
 
@@ -152,6 +154,8 @@ No plugin setting is required — with the gateway footer off, behaviour is byte
 
 ```bash
 hermes config set plugins.entries.feishu-card2.settings.footer_capture_unflagged false
+hermes config set plugins.entries.feishu-card2.settings.completion_notify false           # 卡片完成后额外发一条带 @ 的完成提醒消息（触发飞书推送，默认关闭；开启后异步发送不影响卡片收尾）
+hermes config set plugins.entries.feishu-card2.settings.completion_notify_min_seconds 0   # 完成提醒最短用时门槛（秒，0 = 每轮都发；例如设 30 则仅超过 30 秒的轮次提醒）
 ```
 
 ### Footer stats (default on)

@@ -100,8 +100,11 @@ class TestManifestAndRegister(unittest.TestCase):
                 registered_hooks.append((name, fn))
 
         import hermes_feishu_card2 as pkg
+        import hermes_cli.plugins as _hp
 
-        pkg.register(FakeCtx())
+        valid_with_on_tool = set(getattr(_hp, "VALID_HOOKS", set())) | {"on_tool_start"}
+        with patch.object(_hp, "VALID_HOOKS", valid_with_on_tool):
+            pkg.register(FakeCtx())
         self.assertEqual(len(registered_platforms), 1)
         entry = registered_platforms[0]
         self.assertEqual(entry["name"], "feishu_card2")
