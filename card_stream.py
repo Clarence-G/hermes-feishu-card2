@@ -3000,6 +3000,15 @@ class CardStreamManager:
                 return
             current = self._pending_final_cards.get(key)
             if current is session:
+                # ``record_tool_end`` drains inner queues but leaves empty lists as keys, so
+                # check non-empty queues (not dict truthiness) before treating tools as running.
+                _has_running_tools = any(bool(q) for q in (getattr(session, "_active_tools", None) or {}).values())
+                if session.state == StreamState.STREAMING and (
+                    _has_running_tools or getattr(session, "awaiting_approval_resume", False)
+                ):
+                    # Turn is paused on tools or approval, not finished: re-check after a fresh window.
+                    self._schedule_pending_final_fallback(key, session, delay_s=delay_s)
+                    return
                 self._pending_final_cards.pop(key, None)
                 self._pending_final_timers.pop(key, None)
                 if session.state == StreamState.STREAMING:
