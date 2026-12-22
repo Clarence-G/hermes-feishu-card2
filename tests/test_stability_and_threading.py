@@ -248,20 +248,52 @@ class TestCR03WsIsolationAndTimeout(unittest.IsolatedAsyncioTestCase):
 
 
 class TestCR04CardKitExceptionAndZombieCleanup(unittest.IsolatedAsyncioTestCase):
-    async def test_put_content_timeout_degrades_smoothly_to_fallback_static(self) -> None:
+    async def test_transient_put_timeout_recovers_in_same_card(self) -> None:
         tr = _RecordingCardKitTransport()
         tr.fail_first_put_exc = TimeoutError("socket read timeout")
         session = CardStreamSession(transport=tr, chat_id="oc_timeout", throttle_ms=0, qps_limit=1000.0)
 
-        await session.handle_frame("Part 1", finalize=False)
-        self.assertEqual(session.state, StreamState.FALLBACK_STATIC)
-        ok = await session.handle_frame("Part 1 Final Answer", finalize=True)
+        orig_sleep = asyncio.sleep
+        async def _fast_sleep(s):
+            return await orig_sleep(0)
+        asyncio.sleep = _fast_sleep
+        try:
+            await session.handle_frame("Part 1", finalize=False)
+            self.assertEqual(session.state, StreamState.STREAMING)
+            ok = await session.handle_frame("Part 1 Final Answer", finalize=True)
+        finally:
+            asyncio.sleep = orig_sleep
         self.assertTrue(ok)
         self.assertEqual(session.state, StreamState.CLOSED)
 
-        im_sends = [c for c in tr.calls if c["method"] == "IM_SEND"]
-        self.assertEqual(len(im_sends), 2)  # initial card ref + static fallback
-        self.assertIn("Part 1 Final Answer", im_sends[-1]["content"])
+        im_sends = [c for c in tr.calls if c["method"] in ("IM_SEND", "IM_REPLY")]
+        self.assertEqual(len(im_sends), 1)  # same card only — no static fallback card spawned
+
+    async def test_persistent_put_failure_degrades_smoothly_to_fallback_static(self) -> None:
+        class _PersistentFailTransport(_RecordingCardKitTransport):
+            async def request_json(self, method: str, uri: str, *, body=None, paths=None, queries=None):
+                if uri == "/open-apis/cardkit/v1/cards" and method == "POST":
+                    return await super().request_json(method, uri, body=body, paths=paths, queries=queries)
+                raise TimeoutError("socket read timeout")
+
+        tr = _PersistentFailTransport()
+        session = CardStreamSession(transport=tr, chat_id="oc_timeout", throttle_ms=0, qps_limit=1000.0)
+
+        orig_sleep = asyncio.sleep
+        async def _fast_sleep(s):
+            return await orig_sleep(0)
+        asyncio.sleep = _fast_sleep
+        try:
+            await session.handle_frame("Part 1", finalize=False)
+            self.assertEqual(session.state, StreamState.FALLBACK_STATIC)
+            ok = await session.handle_frame("Part 1 Final Answer", finalize=True)
+        finally:
+            asyncio.sleep = orig_sleep
+        self.assertTrue(ok)
+        self.assertEqual(session.state, StreamState.CLOSED)
+        im_msgs = [c for c in tr.calls if c["method"] in ("IM_SEND", "IM_REPLY", "IM_PATCH")]
+        self.assertTrue(im_msgs)
+        self.assertTrue(any("Part 1 Final Answer" in str(c.get("content", "")) for c in im_msgs))
 
     async def test_finalize_exception_cleans_up_manager_and_registry_without_zombie(self) -> None:
         tr = _RecordingCardKitTransport()
