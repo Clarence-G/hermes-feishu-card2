@@ -1496,12 +1496,44 @@ class CardStreamSession:
             if (self.reply_to and self.reply_to.strip().startswith("om_") and not self.reply_to.strip().startswith("omt_"))
             else (self.thread_anchor.strip() if (self.thread_anchor and self.thread_anchor.strip().startswith("om_") and not self.thread_anchor.strip().startswith("omt_")) else None)
         )
+        if not anchor and self.thread_id and str(self.thread_id).startswith("omt_"):
+            # /reply only accepts om_ message IDs; resolve an om_ anchor for the omt_ thread.
+            try:
+                th_res = await self.transport.request_json(
+                    "GET",
+                    "/im/v1/messages",
+                    queries=[
+                        ("container_id_type", "thread"),
+                        ("container_id", str(self.thread_id)),
+                        ("page_size", "1"),
+                    ],
+                )
+                if getattr(th_res, "ok", False) and isinstance(getattr(th_res, "data", None), dict):
+                    items = th_res.data.get("items") or []
+                    if items and isinstance(items[0], dict):
+                        cand = str(items[0].get("message_id") or "").strip()
+                        if cand.startswith("om_") and not cand.startswith("omt_"):
+                            anchor = cand
+                            self.thread_anchor = cand
+            except Exception as exc:
+                logger.debug("[feishu_card2] thread anchor REST lookup failed (%s): %s", self.thread_id, exc)
         if anchor:
             return await self.transport.reply_message(
                 anchor,
                 msg_type,
                 content,
                 reply_in_thread=bool(self.thread_id),
+            )
+        if self.thread_id and str(self.thread_id).startswith("omt_"):
+            # Never flat-send into chat root for a thread-bound stream (would open a new topic).
+            logger.warning(
+                "[feishu_card2] thread anchor unavailable for thread=%s; refusing flat send",
+                self.thread_id,
+            )
+            from types import SimpleNamespace
+            from types import SimpleNamespace
+            return SimpleNamespace(
+                ok=False, data={}, code=-1, msg="thread anchor unavailable"
             )
         receive_id_type = "open_id" if self.chat_id.startswith("ou_") else "chat_id"
         return await self.transport.send_message(
@@ -2760,6 +2792,7 @@ class CardStreamManager:
         self._adapter = adapter
         self._registry = registry
         self._sessions: dict[tuple[str, str], CardStreamSession] = {}
+        self._turn_sessions: dict[str, CardStreamSession] = {}
         self._pending_final_cards: dict[tuple[str, str], CardStreamSession] = {}
         self._pending_final_timers: dict[tuple[str, str], asyncio.Task[Any]] = {}
         # Recently finalized stream cards (runtime footer attachment after finalize):
@@ -2925,6 +2958,22 @@ class CardStreamManager:
 
         self._pending_final_timers[key] = loop.create_task(_timeout_close())
 
+    def _claim_session_for_turn(
+        self,
+        session: Optional[CardStreamSession],
+        turn_id: Optional[str],
+    ) -> Optional[CardStreamSession]:
+        """Never hand an active session owned by another turn to a different turn_id."""
+        if session is None:
+            return None
+        if not turn_id:
+            return session
+        owner = getattr(session, "_owner_turn_id", None)
+        if owner in (None, turn_id) or getattr(session, "awaiting_approval_resume", False):
+            session._owner_turn_id = turn_id
+            return session
+        return None
+
     async def handle_stream_frame(
         self,
         text: str,
@@ -2946,45 +2995,43 @@ class CardStreamManager:
             except TypeError:
                 thread_id = thread_id or lookup_thread(reply_to)
         key = self._key(chat_id, thread_id)
-        session = self._sessions.get(key)
-        if (session is None or session.state == StreamState.CLOSED) and turn_id:
-            by_turn = getattr(self._registry, "_by_turn_id", None)
-            lock = getattr(self._registry, "_lock", None)
-            cand = None
-            if isinstance(by_turn, dict):
-                if lock is not None:
-                    with lock:
-                        cand = by_turn.get(turn_id)
-                else:
-                    cand = by_turn.get(turn_id)
-            if cand is not None and cand.state != StreamState.CLOSED and getattr(cand, "chat_id", None) == chat_id:
+        turn_map = self.__dict__.setdefault("_turn_sessions", {})
+        session = None
+        if turn_id:
+            own = turn_map.get(turn_id)
+            if own is not None and own.state != StreamState.CLOSED and own.chat_id == chat_id:
+                session = own
+                if session.thread_id:
+                    thread_id = session.thread_id
+                    key = self._key(chat_id, thread_id)
+
+        if session is None:
+            cand = self._claim_session_for_turn(self._sessions.get(key), turn_id)
+            if cand is not None and cand.state != StreamState.CLOSED:
                 session = cand
-                thread_id = session.thread_id
-                key = self._key(chat_id, thread_id)
-                if reply_to and not session.reply_to:
-                    session.reply_to = reply_to
+            elif cand is None or cand.state == StreamState.CLOSED:
+                # Only flush stale parked finals if slot is not held by a live other-owner session
+                if cand is None and key in self._pending_final_cards:
+                    await self._flush_stale_pending_final(key)
+                    cand2 = self._claim_session_for_turn(self._sessions.get(key), turn_id)
+                    if cand2 is not None and cand2.state != StreamState.CLOSED:
+                        session = cand2
 
-        if session is None or session.state == StreamState.CLOSED:
-            await self._flush_stale_pending_final(key)
-            # Re-check after await in case a concurrent frame already created a session for this key.
-            session = self._sessions.get(key)
-
-        if session is None or session.state == StreamState.CLOSED:
-            if not reply_to:
-                pop_anchor = getattr(self._registry, "pop_subagent_reply_anchor", None)
-                if callable(pop_anchor):
-                    anchored = pop_anchor(chat_id, thread_id)
-                    if anchored:
-                        reply_to = anchored
-                        if not thread_id:
-                            new_thread_id = self._adapter.lookup_thread_for_reply(reply_to)
-                            if new_thread_id:
-                                thread_id = new_thread_id
-                                key = self._key(chat_id, thread_id)
-                                await self._flush_stale_pending_final(key)
-                                existing = self._sessions.get(key)
-                                if existing is not None and existing.state != StreamState.CLOSED:
-                                    session = existing
+        if session is None and not reply_to:
+            pop_anchor = getattr(self._registry, "pop_subagent_reply_anchor", None)
+            if callable(pop_anchor):
+                anchored = pop_anchor(chat_id, thread_id)
+                if anchored:
+                    reply_to = anchored
+                    if not thread_id:
+                        new_thread_id = self._adapter.lookup_thread_for_reply(reply_to)
+                        if new_thread_id:
+                            thread_id = new_thread_id
+                            key = self._key(chat_id, thread_id)
+                            await self._flush_stale_pending_final(key)
+                            existing = self._claim_session_for_turn(self._sessions.get(key), turn_id)
+                            if existing is not None and existing.state != StreamState.CLOSED:
+                                session = existing
 
         if session is None or session.state == StreamState.CLOSED:
             settings = self._adapter.behavior_settings
@@ -3033,7 +3080,10 @@ class CardStreamManager:
                     or (reply_to if (reply_to and str(reply_to).startswith("om_")) else None)
                 ),
             )
-            self._sessions[key] = session
+            session._owner_turn_id = turn_id
+            turn_map[turn_id] = session
+            if self._sessions.get(key) is None or self._sessions.get(key) is session:
+                self._sessions[key] = session
             try:
                 self._registry.register_stream(
                     session,
@@ -3055,6 +3105,10 @@ class CardStreamManager:
             ta = get_ta(thread_id) if callable(get_ta) else None
             if ta:
                 session.thread_anchor = ta
+        if turn_id:
+            turn_map[turn_id] = session
+        if self._sessions.get(key) is None or self._sessions.get(key) is session:
+            self._sessions[key] = session
         self._touch_registry_session(session)
 
         if session.awaiting_approval_resume and not finalize:
@@ -3115,6 +3169,8 @@ class CardStreamManager:
             raise
         finally:
             if finalize or session.state == StreamState.CLOSED:
+                if turn_id and turn_map.get(turn_id) is session:
+                    turn_map.pop(turn_id, None)
                 if self._sessions.get(key) is session:
                     self._sessions.pop(key, None)
                 self._registry.unregister_stream(session)

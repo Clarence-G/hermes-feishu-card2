@@ -108,14 +108,17 @@ async def test_handle_stream_frame_binds_by_turn_id_when_thread_omitted():
     mgr._adapter = SimpleNamespace(transport=SimpleNamespace(), behavior_settings=SimpleNamespace(language="zh"),
                                    get_thread_reply_anchor=lambda _t: "om_anc_A")
     mgr._sessions = {("oc_1", "omt_A"): existing}
-    mgr._registry = SimpleNamespace(_by_turn_id={"turn-1": existing}, _lock=threading.Lock())
+    mgr._turn_sessions = {"turn-1": existing}
+    mgr._registry = SimpleNamespace(_by_turn_id={"turn-1": existing}, _lock=threading.Lock(), touch_stream=lambda _s: None, unregister_stream=lambda _s: None)
     mgr._prune_stale_sessions = lambda: None
     mgr._touch_registry_session = lambda _s: None
+    mgr._pending_final_cards = {}
 
     async def _noop_flush(_k):
         return None
 
     mgr._flush_stale_pending_final = _noop_flush
+    mgr._cancel_pending_final_timer = lambda _k: None
     ok = await mgr.handle_stream_frame("hi", finalize=False, chat_id="oc_1", thread_id=None, reply_to=None, turn_id="turn-1")
     assert ok is True
     assert handled == [("hi", False)]

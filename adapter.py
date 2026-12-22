@@ -867,6 +867,14 @@ class FeishuCard2Adapter(BasePlatformAdapter):
     ) -> bool:
         meta = kwargs.get("metadata") if isinstance(kwargs.get("metadata"), dict) else {}
         raw_thread_id = kwargs.get("thread_id") or meta.get("thread_id")
+        if not raw_thread_id:
+            try:
+                from gateway.session_context import get_session_env as _get_sess_env
+                _env_tid = str(_get_sess_env("HERMES_SESSION_THREAD_ID", "") or "").strip()
+                if _env_tid:
+                    raw_thread_id = _env_tid
+            except Exception:
+                pass
         explicit_thread_id = str(raw_thread_id).strip() if raw_thread_id else None
         if reply_to and explicit_thread_id:
             self.remember_message_thread(reply_to, explicit_thread_id)
@@ -1596,6 +1604,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if fetch_allowed:
             self.remember_chat_type(chat_id, chat_type)
             self.remember_message_thread(message_id, thread_id)
+            if thread_id:
+                _r_id = str(getattr(message, 'root_id', '') or '').strip()
+                for _anchor_mid in (parent_id, _r_id):
+                    if _anchor_mid and _is_valid_message_id(_anchor_mid):
+                        self.remember_message_thread(_anchor_mid, thread_id)
             self.remember_message_sender(message_id, sender_open_id)
 
         reply_to_text: Optional[str] = None
