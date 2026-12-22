@@ -593,6 +593,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         # preserves Feishu thread anchors even when the core stream consumer omits thread_id.
         self._message_threads: OrderedDict[str, str] = OrderedDict()
         self._max_thread_cache = 2048
+        self._message_omt: OrderedDict[str, str] = OrderedDict()
+        self._forum_chat_cache: OrderedDict[str, bool] = OrderedDict()
         # Bounded cache mapping inbound message_id -> sender open_id for Stop-button ownership in groups.
         self._message_senders: OrderedDict[str, str] = OrderedDict()
         self._max_sender_cache = 2048
@@ -1510,7 +1512,12 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         is_group = chat_type != "dm"
 
         parent_id = str(getattr(message, "parent_id", "") or "").strip() or None
-        thread_id = _resolve_inbound_thread_id(message, is_group=is_group)
+        thread_id = await self._resolve_omt_thread_id(
+            message,
+            chat_id=chat_id,
+            message_id=message_id,
+            is_group=is_group,
+        )
         reply_to_message_id = parent_id if _is_valid_message_id(parent_id) else None
 
         mentions = getattr(message, "mentions", None) or []
@@ -1620,6 +1627,75 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             reply_to_is_own_message=reply_to_is_own_message,
         )
         await self.handle_message(evt)
+
+    async def _is_forum_group_chat(self, chat_id: str) -> bool:
+        with self._cache_lock:
+            if chat_id in self._forum_chat_cache:
+                return self._forum_chat_cache[chat_id]
+        try:
+            info = await asyncio.wait_for(self.get_chat_info(chat_id), timeout=4.0)
+            is_forum = str((info or {}).get("type") or "").lower() == "forum"
+        except Exception:
+            return False
+        with self._cache_lock:
+            self._forum_chat_cache[chat_id] = is_forum
+            while len(self._forum_chat_cache) > 512:
+                self._forum_chat_cache.popitem(last=False)
+        return is_forum
+
+    async def _resolve_omt_thread_id(
+        self,
+        message: Any,
+        *,
+        chat_id: str,
+        message_id: str,
+        is_group: bool,
+    ) -> Optional[str]:
+        """Resolve thread_id with canonical omt_ preference for topic messages.
+
+        Native thread_id (omt_...) always wins over root_id (om_...): mixing root_id into
+        thread_id splits one Feishu topic into separate sessions for root posts vs replies.
+        For topic-group root posts whose WS payload omits thread_id, do one cached REST lookup.
+        Plain non-forum group fallback behavior stays unchanged.
+        """
+        if not is_group:
+            return None
+        fallback_tid = _resolve_inbound_thread_id(message, is_group=True)
+        raw_native = str(getattr(message, "thread_id", "") or "").strip()
+        root_id = str(getattr(message, "root_id", "") or "").strip()
+        if raw_native:
+            with self._cache_lock:
+                if message_id:
+                    self._message_omt[message_id] = raw_native
+            return raw_native
+
+        if not await self._is_forum_group_chat(chat_id):
+            return fallback_tid
+
+        with self._cache_lock:
+            for key in (message_id, root_id):
+                if key and key in self._message_omt:
+                    return self._message_omt[key]
+
+        get_msg_fn: Any = getattr(self.transport, "get_message", None) if self.transport is not None else None
+        if callable(get_msg_fn) and message_id:
+            try:
+                res = await asyncio.wait_for(get_msg_fn(message_id), timeout=4.0)
+                if getattr(res, "ok", False) and isinstance(getattr(res, "data", None), dict):
+                    items = res.data.get("items")
+                    item = items[0] if (isinstance(items, list) and items and isinstance(items[0], dict)) else res.data
+                    tid = str(item.get("thread_id") or "").strip()
+                    if tid.startswith("omt_"):
+                        with self._cache_lock:
+                            self._message_omt[message_id] = tid
+                            if root_id:
+                                self._message_omt[root_id] = tid
+                            while len(self._message_omt) > 4096:
+                                self._message_omt.popitem(last=False)
+                        return tid
+            except Exception as exc:  # noqa: BLE001 - fall back gracefully
+                logger.debug("[feishu_card2] topic thread_id lookup failed (%s): %s", message_id, exc)
+        return fallback_tid
 
     async def _fetch_quoted_message_context(
         self,
