@@ -82,7 +82,7 @@ hermes gateway setup
 | `panel_throttle_ms` | `500` | Minimum interval in ms between live panel / compact status bar updates (`100`–`5000`) |
 | `thinking_preview_lines` | `2` | Maximum lines clamped for live reasoning preview in `fixed-window` mode (`1`–`6`) |
 | `processing_reactions` | `true` | React `Typing` while processing and `CrossMark` on failure |
-| `footer_stats` | `true` | Append grey one-line elapsed time & tool count footer to finished reply cards |
+| `footer_stats` | `true` | Append grey one-line elapsed time & tool count footer to finished reply cards (also shows a live 🔄 background-subagent badge that updates in place and turns into ✓ when they finish) |
 | `footer_capture_unflagged` | `true` | Capture unflagged Hermes runtime footer sends into the just-finalized card footer |
 | `completion_notify` | `false` | After card finalization, send a separate completion text reply (with `@user` mention; triggers Feishu push notification; non-blocking) |
 | `completion_notify_min_seconds` | `0` | Only send `completion_notify` when turn duration reaches this many seconds (`0` = all turns) |
