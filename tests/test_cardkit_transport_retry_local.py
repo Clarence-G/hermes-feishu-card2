@@ -123,5 +123,53 @@ class TransportNetErrRetryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sess._test_calls["n"], 1, "non-transient Feishu business code must not be blindly retried")
 
 
+
+    async def test_non_idempotent_post_is_not_retried_on_transport_timeout(self):
+        # POST batch_update/elements insertion must never auto-retry on timeout (server may have applied it)
+        sess = self._session([TimeoutError("post timeout")])
+        orig_sleep = asyncio.sleep
+        async def fast_sleep(s):
+            return await orig_sleep(0)
+        asyncio.sleep = fast_sleep
+        try:
+            res = await sess._cardkit_request(
+                "POST",
+                "/open-apis/cardkit/v1/cards/:card_id/batch_update",
+                paths={"card_id": sess.card_id},
+                body={"actions": []},
+            )
+        finally:
+            asyncio.sleep = orig_sleep
+        self.assertFalse(res.ok)
+        self.assertEqual(sess._test_calls["n"], 1, "non-idempotent POST must only attempt once on transport timeout")
+
+    async def test_put_transport_retries_keep_increasing_sequence(self):
+        bodies = []
+        async def fake_req(method, uri, **kw):
+            bodies.append(dict(kw.get("body") or {}))
+            if len(bodies) < 3:
+                raise TimeoutError("")
+            return FakeRes(True, 0)
+        sess = self._session([TimeoutError("")])
+        sess.transport = type("T", (), {"request_json": staticmethod(fake_req)})()
+        orig_sleep = asyncio.sleep
+        async def fast_sleep(s):
+            return await orig_sleep(0)
+        asyncio.sleep = fast_sleep
+        try:
+            res = await sess._cardkit_request(
+                "PUT",
+                "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content",
+                paths={"card_id": sess.card_id, "element_id": "md_1"},
+                body={"content": "full text"},
+            )
+        finally:
+            asyncio.sleep = orig_sleep
+        self.assertTrue(res.ok)
+        self.assertEqual(len(bodies), 3)
+        seqs = [b["sequence"] for b in bodies]
+        self.assertTrue(seqs[0] < seqs[1] < seqs[2], f"sequence must monotonically increase, got {seqs}")
+
+
 if __name__ == "__main__":
     unittest.main()
