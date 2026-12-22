@@ -151,3 +151,9 @@ config_schema:
     default: 0
     label: "Minimum turn duration for completion push (seconds)"
     description: "Only send completion_notify for turns lasting at least this many seconds (0 = all)"
+  panels_position:
+    type: str
+    default: "top"
+    choices: ["top", "bottom"]
+    label: "Thinking and tool panel position (top / bottom)"
+    description: "Where to place reasoning/tool panels: top above reply body, bottom below reply body"

@@ -58,6 +58,7 @@ from .config import (
     MAX_FIXED_WINDOW_TOOL_SLOTS,
     normalize_language,
     normalize_panel_streaming_mode,
+    normalize_panels_position,
 )
 from .i18n import t
 from .transport import FeishuApiResult
@@ -485,6 +486,7 @@ class CardStreamSession:
         thinking_max_chars: int = DEFAULT_THINKING_MAX_CHARS,
         panel_max_bytes: int = DEFAULT_PANEL_MAX_BYTES,
         panel_streaming_mode: str = DEFAULT_PANEL_STREAMING_MODE,
+        panels_position: str = "top",
         thinking_preview_lines: int = DEFAULT_THINKING_PREVIEW_LINES,
         fallback_send_fn: Optional[Callable[[str, str, Optional[str], Optional[str]], Awaitable[bool]]] = None,
         on_card_created: Optional[Callable[[str, Optional[str]], None]] = None,
@@ -514,6 +516,7 @@ class CardStreamSession:
         self.thinking_max_chars = max(0, int(thinking_max_chars))
         self.panel_max_bytes = min(max(512, int(panel_max_bytes)), max(2048, self.max_card_bytes // 2))
         self.panel_streaming_mode = normalize_panel_streaming_mode(panel_streaming_mode)
+        self.panels_position = normalize_panels_position(panels_position)
         self.thinking_preview_lines = max(1, min(6, int(thinking_preview_lines)))
         self._fallback_send_fn = fallback_send_fn
         self._on_card_created = on_card_created
@@ -861,6 +864,35 @@ class CardStreamSession:
             parts = [self._stats_elapsed, self._stats_tools]
         return " · ".join(part for part in parts if part)
 
+    def _panel_post_kwargs(self) -> dict[str, str]:
+        """Keyword args (target_element_id, insert_type) for inserting panel via POST /elements."""
+        if getattr(self, "panels_position", "top") == "bottom":
+            if getattr(self, "_footer_note", ""):
+                return {"target_element_id": EL_FOOTER_NOTE, "insert_type": "insert_before"}
+            return {"target_element_id": EL_MD_BODY, "insert_type": "insert_after"}
+        return {"target_element_id": EL_MD_BODY, "insert_type": "insert_before"}
+
+    def _panel_add_params(self, elements: list[dict[str, Any]]) -> dict[str, Any]:
+        """CardKit batch add_elements params placing the panel at the configured position."""
+        kw = self._panel_post_kwargs()
+        return {
+            "type": kw["insert_type"],
+            "target_element_id": kw["target_element_id"],
+            "elements": elements,
+        }
+
+    def _insert_panel_into_elements(self, elements: list[dict[str, Any]], panel: dict[str, Any]) -> None:
+        """Insert panel into a rebuilt card element list at top, or above footer/stop bar at bottom."""
+        if getattr(self, "panels_position", "top") == "bottom":
+            insert_at = len(elements)
+            for idx, el in enumerate(elements):
+                if isinstance(el, dict) and el.get("element_id") in (EL_FOOTER_NOTE, EL_STOP_BAR):
+                    insert_at = idx
+                    break
+            elements.insert(insert_at, panel)
+        else:
+            elements.insert(0, panel)
+
     async def _write_footer_note_locked(self) -> bool:
         """Insert or patch the grey ``footer_note`` element with the combined text.
 
@@ -877,7 +909,11 @@ class CardStreamSession:
             res = await self._patch_element_safe(EL_FOOTER_NOTE, {"content": content})
         else:
             res = await self._post_elements_safe(
-                target_element_id=EL_MD_BODY,
+                target_element_id=(
+                    EL_THINKING_PANEL
+                    if (getattr(self, "panels_position", "top") == "bottom" and self._panel_inserted)
+                    else EL_MD_BODY
+                ),
                 elements=[{"tag": "markdown", "element_id": EL_FOOTER_NOTE, "content": content}],
                 insert_type="insert_after",
             )
@@ -934,7 +970,7 @@ class CardStreamSession:
             if precomputed_panel is not None:
                 elements = card.get("body", {}).get("elements")
                 if isinstance(elements, list):
-                    elements.insert(0, precomputed_panel)
+                    self._insert_panel_into_elements(elements, precomputed_panel)
         elif self._panel_inserted or self._has_live_panel_activity():
             thinking_md, tools_md = self._prepare_panel_sections()
             has_thinking = bool(self.show_thinking and thinking_md)
@@ -950,7 +986,7 @@ class CardStreamSession:
                 )
                 elements = card.get("body", {}).get("elements")
                 if isinstance(elements, list):
-                    elements.insert(0, panel)
+                    self._insert_panel_into_elements(elements, panel)
         if self.footer_stats or self._gateway_footer or self._footer_note:
             elements = card.get("body", {}).get("elements")
             if isinstance(elements, list):
@@ -1303,9 +1339,8 @@ class CardStreamSession:
             res = await self._put_element_safe(EL_THINKING_PANEL, panel)
         else:
             res = await self._post_elements_safe(
-                target_element_id=EL_MD_BODY,
+                **self._panel_post_kwargs(),
                 elements=[panel],
-                insert_type="insert_before",
             )
             if res.ok:
                 self._panel_inserted = True
@@ -2117,9 +2152,8 @@ class CardStreamSession:
                 lang=self.language,
             )
             res = await self._post_elements_safe(
-                target_element_id=EL_MD_BODY,
+                **self._panel_post_kwargs(),
                 elements=[panel],
-                insert_type="insert_before",
             )
             if res.ok:
                 self._panel_inserted = True
@@ -2416,11 +2450,7 @@ class CardStreamSession:
             actions.append(
                 {
                     "action": "add_elements",
-                    "params": {
-                        "type": "insert_before",
-                        "target_element_id": EL_MD_BODY,
-                        "elements": [final_panel],
-                    },
+                    "params": self._panel_add_params([final_panel]),
                 }
             )
             res = await self._batch_update_safe(actions)
@@ -2447,9 +2477,8 @@ class CardStreamSession:
 
         if not self._panel_inserted:
             res = await self._post_elements_safe(
-                target_element_id=EL_MD_BODY,
+                **self._panel_post_kwargs(),
                 elements=[final_panel],
-                insert_type="insert_before",
             )
             if res.ok:
                 self._panel_inserted = True
@@ -3029,6 +3058,7 @@ class CardStreamManager:
                 tool_timeline_max_entries=settings.tool_timeline_max_entries,
                 thinking_max_chars=settings.thinking_max_chars,
                 panel_streaming_mode=settings.panel_streaming_mode,
+                panels_position=getattr(settings, "panels_position", "top"),
                 thinking_preview_lines=settings.thinking_preview_lines,
                 fallback_send_fn=_fallback_send,
                 on_card_created=getattr(self._adapter, "remember_message_thread", None),
