@@ -2561,6 +2561,7 @@ class CardStreamSession:
         retried_interacting = False
         transient_retries = 0
         transport_exc_retries = 0
+        idempotent_method = method.upper() in ("PUT", "PATCH")
         while True:
             await self._bucket.acquire()
             req_body = dict(body) if body is not None else {}
@@ -2578,7 +2579,7 @@ class CardStreamSession:
                 )
             except Exception as exc:
                 logger.warning("[feishu_card2] CardKit %s %s exception (%s): %s", method, uri, type(exc).__name__, exc)
-                if transport_exc_retries < _MAX_TRANSPORT_EXCEPTION_RETRIES:
+                if idempotent_method and transport_exc_retries < _MAX_TRANSPORT_EXCEPTION_RETRIES:
                     delay_s = _TRANSPORT_EXCEPTION_RETRY_BASE_S * (2 ** transport_exc_retries)
                     transport_exc_retries += 1
                     logger.warning(
@@ -2590,7 +2591,7 @@ class CardStreamSession:
                 return FeishuApiResult(ok=False, code=-1, msg=str(exc) or type(exc).__name__)
             if not getattr(res, "ok", False):
                 code = getattr(res, "code", None)
-                if code == -1 and transport_exc_retries < _MAX_TRANSPORT_EXCEPTION_RETRIES:
+                if idempotent_method and code == -1 and transport_exc_retries < _MAX_TRANSPORT_EXCEPTION_RETRIES:
                     delay_s = _TRANSPORT_EXCEPTION_RETRY_BASE_S * (2 ** transport_exc_retries)
                     transport_exc_retries += 1
                     logger.warning(
