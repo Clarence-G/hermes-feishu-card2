@@ -280,6 +280,7 @@ async def standalone_send(
             outcome.landed(res.data.get("message_id"))
 
         return {
+            "success": True,
             "message_id": outcome.message_ids[-1] if outcome.message_ids else "",
             "chat_id": chat_id,
             **outcome.split_fields(),
