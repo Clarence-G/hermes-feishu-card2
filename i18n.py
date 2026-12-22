@@ -7,6 +7,15 @@ from typing import Any, Optional
 from .config import DEFAULT_LANGUAGE, normalize_language
 
 MESSAGES: dict[str, dict[str, str]] = {
+    # Post-card completion push notification (opt-in)
+    "completion_notify_done": {
+        "en": "Reply completed",
+        "zh": "本轮回复结束",
+    },
+    "completion_notify_duration_suffix": {
+        "en": " (took {duration})",
+        "zh": "（用时 {duration}）",
+    },
     # Streaming & panels
     "stream_status_thinking": {
         "en": "Thinking and preparing response...",

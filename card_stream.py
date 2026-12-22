@@ -490,12 +490,16 @@ class CardStreamSession:
         on_card_created: Optional[Callable[[str, Optional[str]], None]] = None,
         initiator_id: Optional[str] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
+        completion_notify: bool = False,
+        completion_notify_min_seconds: int = 0,
     ) -> None:
         self.transport = transport
         self.chat_id = chat_id
         self.reply_to = reply_to
         self.thread_id = thread_id
         self.initiator_id = (initiator_id or "").strip() or None
+        self.completion_notify = bool(completion_notify)
+        self.completion_notify_min_seconds = max(0, int(completion_notify_min_seconds or 0))
         self.show_thinking = show_thinking
         self.show_tool_timeline = show_tool_timeline
         self.footer_stats = bool(footer_stats)
@@ -1842,7 +1846,60 @@ class CardStreamSession:
                     )
             self.state = StreamState.CLOSED
             self._cancel_timers()
+            self._schedule_completion_notify()
             return True
+
+    def _schedule_completion_notify(self) -> None:
+        """Optionally send an '@user' completion push after the card has already closed.
+
+        Fire-and-forget and bounded by an 8s timeout so notification failures or slow
+        Feishu responses never delay card finalization.
+        """
+        try:
+            if not self.completion_notify or self._interrupted or not self.reply_to:
+                return
+            if not (self.card_message_id or self.full_text.strip()):
+                return
+            elapsed_s = max(0.0, time.monotonic() - self._created_at)
+            if elapsed_s < self.completion_notify_min_seconds:
+                return
+            duration_text = _format_stats_duration(elapsed_s) if elapsed_s >= 1.0 else ""
+            suffix = (
+                t("completion_notify_duration_suffix", self.language, duration=duration_text) if duration_text else ""
+            )
+            initiator = self.initiator_id or ""
+            mention = f'<at user_id="{initiator}"></at> ' if initiator.startswith("ou_") else ""
+            text = f"{mention}{t('completion_notify_done', self.language)}{suffix}"
+            reply_to = self.reply_to
+            req_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"fc2-complete:{self.card_id or reply_to}"))
+            transport = self.transport
+            loop = (
+                self.loop if (self.loop is not None and self.loop.is_running()) else asyncio.get_running_loop()
+            )
+
+            async def _send() -> None:
+                try:
+                    res = await asyncio.wait_for(
+                        transport.reply_message(
+                            reply_to,
+                            "text",
+                            json.dumps({"text": text}, ensure_ascii=False),
+                            req_uuid=req_uuid,
+                        ),
+                        timeout=8.0,
+                    )
+                    if not getattr(res, "ok", False):
+                        logger.debug(
+                            "[feishu_card2] completion notify rejected: code=%s", getattr(res, "code", None)
+                        )
+                except Exception as exc:  # noqa: BLE001 - notify must never affect card delivery
+                    logger.debug("[feishu_card2] completion notify failed: %s", exc)
+
+            task = loop.create_task(_send())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+        except Exception as exc:  # noqa: BLE001 - never break finalization
+            logger.debug("[feishu_card2] completion notify schedule skipped: %s", exc)
 
     async def _flush_fallback_static(self) -> bool:
         """Level 2 & 3 fallback: send remaining text as static Card 2.0 chunks or plain text."""
@@ -2951,6 +3008,8 @@ class CardStreamManager:
                 on_card_created=getattr(self._adapter, "remember_message_thread", None),
                 initiator_id=initiator_id,
                 loop=loop,
+                completion_notify=getattr(settings, "completion_notify", False),
+                completion_notify_min_seconds=getattr(settings, "completion_notify_min_seconds", 0),
             )
             self._sessions[key] = session
             try:

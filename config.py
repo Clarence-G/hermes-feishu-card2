@@ -237,6 +237,8 @@ class FeishuCard2BehaviorSettings:
     thinking_preview_lines: int = DEFAULT_THINKING_PREVIEW_LINES
     processing_reactions: bool = True
     show_stop_button: bool = True
+    completion_notify: bool = False
+    completion_notify_min_seconds: int = 0
 
 
 def _extract_extra(config: Any) -> dict[str, Any]:
@@ -327,6 +329,10 @@ def resolve_behavior_settings(
         ),
         processing_reactions=parse_bool(reader("processing_reactions", True), True),
         show_stop_button=parse_bool(reader("show_stop_button", True), True),
+        completion_notify=parse_bool(reader("completion_notify", False), False),
+        completion_notify_min_seconds=parse_int(
+            reader("completion_notify_min_seconds", 0), 0, min_value=0, max_value=86400
+        ),
     )
 
 

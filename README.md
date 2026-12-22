@@ -84,6 +84,8 @@ hermes gateway setup
 | `processing_reactions` | `true` | React `Typing` while processing and `CrossMark` on failure |
 | `footer_stats` | `true` | Append grey one-line elapsed time & tool count footer to finished reply cards |
 | `footer_capture_unflagged` | `true` | Capture unflagged Hermes runtime footer sends into the just-finalized card footer |
+| `completion_notify` | `false` | After the card is finalized, send a separate `@user` completion text message (triggers Feishu push notification; non-blocking) |
+| `completion_notify_min_seconds` | `0` | Only send `completion_notify` when the turn duration reaches this many seconds (`0` = all turns) |
 
 ## Configuration: `language` Setting (English-First)
 
