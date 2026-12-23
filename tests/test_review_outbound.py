@@ -30,8 +30,13 @@ if "hermes_feishu_card2" not in sys.modules:
 
 import httpx
 from gateway.config import PlatformConfig
+from gateway.platforms.base import BasePlatformAdapter, SendResult
 from hermes_feishu_card2 import card_budget
-from hermes_feishu_card2.adapter import FeishuCard2Adapter, _classify_feishu_send_error
+from hermes_feishu_card2.adapter import (
+    FeishuCard2Adapter,
+    _classify_feishu_send_error,
+    _make_send_error_result,
+)
 from hermes_feishu_card2.standalone import standalone_send
 from hermes_feishu_card2.transport import FeishuApiResult
 
@@ -179,16 +184,106 @@ class RetryIdempotencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res.retryable)
 
     async def test_resent_logical_message_reuses_request_uuid(self) -> None:
+        # Ambiguous/retryable failure (5xx) -> retry reuses uuid; after success a repeat gets a fresh uuid.
         tr = RecordingTransport()
         adapter = _make_adapter(tr)
-        await adapter.send("oc_x", "same body", reply_to="om_user_1", metadata={"_skip_adopt": True})
-        await adapter.send("oc_x", "same body", reply_to="om_user_1", metadata={"_skip_adopt": True})
-        await adapter.send("oc_x", "other body", reply_to="om_user_1", metadata={"_skip_adopt": True})
+        ok_res = FeishuApiResult(ok=True, code=0, data={"message_id": "om_ok"})
+        outcomes = [
+            FeishuApiResult(ok=False, code=500, msg="server error"),
+            ok_res,
+            ok_res,
+        ]
+
+        async def _fake_reply(message_id, msg_type, content, *, reply_in_thread=False, req_uuid=None):
+            tr.calls.append({"op": "REPLY", "to": message_id, "msg_type": msg_type, "content": content, "uuid": req_uuid})
+            return outcomes.pop(0)
+
+        tr.reply_message = _fake_reply
+        r1 = await adapter.send("oc_x", "same body", reply_to="om_user_1", metadata={"_skip_adopt": True})
+        r2 = await adapter.send("oc_x", "same body", reply_to="om_user_1", metadata={"_skip_adopt": True})
+        r3 = await adapter.send("oc_x", "same body", reply_to="om_user_1", metadata={"_skip_adopt": True})
+        self.assertFalse(r1.success)
+        self.assertTrue(r2.success)
+        self.assertTrue(r3.success)
         uuids = [c["uuid"] for c in tr.calls]
         self.assertTrue(all(uuids), uuids)
-        self.assertEqual(uuids[0], uuids[1])
+        self.assertEqual(uuids[0], uuids[1], "retry after ambiguous 500 must reuse req_uuid")
+        self.assertNotEqual(uuids[1], uuids[2], "fresh UUID expected for a repeat after success")
         self.assertNotEqual(uuids[0], uuids[2])
         self.assertLessEqual(len(uuids[0]), 50)
+        self.assertNotIn(uuids[2], uuids[:2])
+
+    async def test_request_uuid_reused_after_exception_and_429_then_evicted(self) -> None:
+        for outcome in (
+            httpx.ConnectError("connection reset"),
+            FeishuApiResult(ok=False, code=429, msg="rate limited"),
+            FeishuApiResult(ok=False, code=99991400, msg="frequency limit"),
+        ):
+            with self.subTest(outcome=outcome):
+                tr = RecordingTransport()
+                adapter = _make_adapter(tr)
+                ok_res = FeishuApiResult(ok=True, code=0, data={"message_id": "om_ok"})
+                outcomes = [outcome, ok_res, ok_res]
+                calls = []
+
+                async def _fake_send(
+                    receive_id, msg_type, content, *, receive_id_type="chat_id", req_uuid=None,
+                    _calls=calls, _outcomes=outcomes,
+                ):
+                    _calls.append(req_uuid)
+                    nxt = _outcomes.pop(0)
+                    if isinstance(nxt, BaseException):
+                        raise nxt
+                    return nxt
+
+                tr.send_message = _fake_send
+                await adapter.send("oc_x", "OK", reply_to=None, metadata={"_skip_adopt": True})
+                await adapter.send("oc_x", "OK", reply_to=None, metadata={"_skip_adopt": True})
+                await adapter.send("oc_x", "OK", reply_to=None, metadata={"_skip_adopt": True})
+                self.assertEqual(calls[0], calls[1], f"retry after {outcome!r} must reuse req_uuid")
+                self.assertNotEqual(calls[1], calls[2], "repeat after success must use a fresh req_uuid")
+
+    async def test_terminal_business_error_evicts_request_uuid(self) -> None:
+        tr = RecordingTransport()
+        adapter = _make_adapter(tr)
+        uuids = []
+
+        async def _fake_reply(message_id, msg_type, content, *, reply_in_thread=False, req_uuid=None):
+            uuids.append(req_uuid)
+            if len(uuids) == 1:
+                return FeishuApiResult(ok=False, code=230002, msg="forbidden")
+            return FeishuApiResult(ok=True, code=0, data={"message_id": "om_ok"})
+
+        tr.reply_message = _fake_reply
+        r1 = await adapter.send("oc_x", "OK", reply_to="om_user_1", metadata={"_skip_adopt": True})
+        r2 = await adapter.send("oc_x", "OK", reply_to="om_user_1", metadata={"_skip_adopt": True})
+        self.assertFalse(r1.success)
+        self.assertTrue(r2.success)
+        self.assertTrue(all(uuids))
+        self.assertNotEqual(uuids[0], uuids[1])
+
+    async def test_bare_timeout_exceptions_include_type_name_for_core_detection(self) -> None:
+        for exc in (httpx.ReadTimeout(""), httpx.WriteTimeout("")):
+            with self.subTest(exc=type(exc).__name__):
+                res = _make_send_error_result(exc=exc)
+                self.assertFalse(res.retryable)
+                self.assertIn(type(exc).__name__, res.error or "")
+                self.assertTrue(BasePlatformAdapter._is_timeout_error(res.error))
+
+    async def test_bare_timeout_send_does_not_trigger_core_plain_fallback(self) -> None:
+        for exc in (httpx.ReadTimeout(""), httpx.WriteTimeout("")):
+            with self.subTest(exc=type(exc).__name__):
+                tr = RecordingTransport()
+                adapter = _make_adapter(tr)
+                tr.send_message = AsyncMock(side_effect=exc)
+                adapter._send_plain_fallback = AsyncMock(
+                    return_value=SendResult(success=True, message_id="om_fallback")
+                )
+                res = await adapter._send_with_retry(
+                    chat_id="oc_x", content="hello", metadata={"_skip_adopt": True}
+                )
+                self.assertFalse(res.success)
+                adapter._send_plain_fallback.assert_not_awaited()
 
     async def test_split_chunks_get_distinct_request_uuids(self) -> None:
         tr = RecordingTransport()

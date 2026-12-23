@@ -116,9 +116,9 @@ def _make_send_result(**kwargs: Any) -> SendResult:
 _OUTCOME_UNKNOWN_ERRORS = frozenset({"ReadTimeout", "WriteTimeout"})
 # Connection never established: nothing reached Feishu, a resend is safe.
 _NEVER_SENT_ERRORS = frozenset({"ConnectTimeout", "ConnectError", "PoolTimeout"})
-# A resend of the same logical message (core ``_send_with_retry`` re-calling ``send``) within this
-# window reuses its Feishu request ``uuid`` so the server dedupes it. Bounded so a legitimately
-# repeated identical message much later (e.g. a periodic cron report) still posts.
+# A retry after an ambiguous/retryable failure (exception, 5xx, 429) within this window reuses its
+# Feishu request ``uuid`` so the server dedupes it. Successful sends and terminal business errors evict
+# the entry immediately, so a legitimately repeated identical message still posts.
 _SEND_UUID_REUSE_WINDOW_S = 180.0
 _SEND_UUID_CACHE_MAX = 512
 # How many other known in-topic messages to try when a reply anchor was recalled.
@@ -199,7 +199,14 @@ def _make_send_error_result(
     if retryable_override is not None:
         retryable = retryable_override
     if error is None:
-        error = str(exc) if exc is not None else f"Feishu error {code}: {msg}"
+        if exc is not None:
+            exc_name = type(exc).__name__
+            exc_msg = str(exc)
+            # Core's _is_timeout_error checks the error string for "readtimeout"/"writetimeout";
+            # bare httpx.ReadTimeout("") / WriteTimeout("") have an empty message.
+            error = exc_msg if exc_name in exc_msg else (f"{exc_name}: {exc_msg}" if exc_msg else exc_name)
+        else:
+            error = f"Feishu error {code}: {msg}"
     return _make_send_result(
         success=False,
         error=error,
@@ -729,9 +736,13 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         skip = {str(x).strip() for x in exclude if x}
         return [m for m in dict.fromkeys(out) if _is_valid_message_id(m) and m not in skip]
 
+    @staticmethod
+    def _logical_send_key(*parts: Any) -> str:
+        return hashlib.sha256("\x1f".join(str(p or "") for p in parts).encode("utf-8")).hexdigest()
+
     def _logical_send_uuid(self, *parts: Any) -> str:
-        """Feishu request ``uuid`` reused for resends of the same logical message (see window)."""
-        key = hashlib.sha256("\x1f".join(str(p or "") for p in parts).encode("utf-8")).hexdigest()
+        """Feishu request ``uuid`` reused for retries of an ambiguously failed message."""
+        key = self._logical_send_key(*parts)
         now = time.monotonic()
         with self._cache_lock:
             cache = self.__dict__.setdefault("_send_uuid_cache", OrderedDict())
@@ -744,6 +755,14 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             while len(cache) > _SEND_UUID_CACHE_MAX:
                 cache.popitem(last=False)
             return value
+
+    def _evict_logical_send_uuid(self, *parts: Any) -> None:
+        """Drop a cached ``uuid`` so a future identical message is not deduplicated by Feishu."""
+        key = self._logical_send_key(*parts)
+        with self._cache_lock:
+            cache = self.__dict__.get("_send_uuid_cache")
+            if cache:
+                cache.pop(key, None)
 
     def lookup_thread_for_reply(self, reply_to: Optional[str], explicit_thread_id: Optional[str] = None) -> Optional[str]:
         if explicit_thread_id:
@@ -1556,9 +1575,10 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if known:
                 anchor = known[0]
                 force_in_thread = True
-        # Stable per logical request: a core-level resend after an ambiguous failure reuses the
-        # uuid, so Feishu dedupes it instead of posting a duplicate message.
-        req_uuid = self._logical_send_uuid(chat_id, anchor, msg_type, content)
+        # Reuse the uuid only across retries of an ambiguous failure (transport exception,
+        # 5xx or 429). Success and terminal business errors evict it so an intentional repeat posts.
+        cache_parts = (chat_id, anchor, msg_type, content)
+        req_uuid = self._logical_send_uuid(*cache_parts)
         if anchor is not None:
             res = await self.transport.reply_message(
                 anchor,
@@ -1582,6 +1602,12 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 receive_id_type=receive_id_type,
                 req_uuid=req_uuid,
             )
+        if res.ok:
+            self._evict_logical_send_uuid(*cache_parts)
+        else:
+            _err_kind, retryable = _classify_feishu_send_error(res.code, res.msg)
+            if not retryable:
+                self._evict_logical_send_uuid(*cache_parts)
         if res.ok and thread_id:
             out_msg_id = str(res.data.get("message_id") or "").strip()
             if out_msg_id:
