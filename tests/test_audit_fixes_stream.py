@@ -617,7 +617,7 @@ class TestCardStreamAuditFixes(unittest.IsolatedAsyncioTestCase):
         reg_ap = TurnContextRegistry()
         adapter_ap = _make_fake_adapter(tr_ap, show_thinking=False, show_tool_timeline=False)
         mgr_ap = CardStreamManager(adapter_ap, reg_ap)
-        await mgr_ap.handle_stream_frame("等待审批", finalize=True, chat_id="oc_ap_off")
+        await mgr_ap.handle_stream_frame("⏸ 等待审批中...", finalize=True, chat_id="oc_ap_off")
         self.assertNotIn(("oc_ap_off", ""), mgr_ap._sessions)
 
     async def test_rollover_dropping_carry_prefix_writes_in_place_without_empty_continuation_card(self) -> None:

@@ -287,5 +287,227 @@ class RateLimitStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, [" two"])
 
 
+class RateLimitCooldownTest(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _put_bodies(tr):
+        return [c["body"]["content"] for c in tr.calls if c["method"] == "PUT" and c["uri"] == CONTENT_URI]
+
+    async def test_delayed_retry_and_cooldown_prevent_stall_and_burst(self):
+        tr = FakeCardKitTransport()
+        clock = [time.monotonic()]
+        real_sleep = asyncio.sleep
+
+        async def _advancing_sleep(d):
+            clock[0] += max(0.0, float(d))
+            await real_sleep(0)
+
+        with (
+            patch("hermes_feishu_card2.card_stream.time", SimpleNamespace(monotonic=lambda: clock[0])),
+            patch("asyncio.sleep", side_effect=_advancing_sleep),
+        ):
+            s = _session(tr, throttle_ms=0)
+            self.assertTrue(await s.handle_frame("part one", finalize=False))
+            self.assertEqual(self._put_bodies(tr), ["part one"])
+
+            # Initial frame gets rate limited: cooldown recorded and a delayed retry scheduled.
+            tr.next_put_codes = [99991400, 99991400, 99991400]
+            self.assertTrue(await s.handle_frame("part one two", finalize=False))
+            self.assertEqual(len(self._put_bodies(tr)), 4)
+            timer1 = s._pending_flush_task
+            self.assertIsNotNone(timer1)
+            self.assertGreater(s._rate_limit_until, clock[0])
+
+            # Delta 10ms later: must NOT cancel timer1 or issue another PUT burst during cooldown.
+            clock[0] += 0.01
+            self.assertTrue(await s.handle_frame("part one two three", finalize=False))
+            self.assertEqual(len(self._put_bodies(tr)), 4)
+            self.assertIs(s._pending_flush_task, timer1)
+            self.assertFalse(timer1.cancelled())
+
+            # Let timer1 run; its own PUT retry is ALSO rate limited. Because _delayed clears
+            # _pending_flush_task first, it must schedule a fresh timer2 instead of stalling.
+            tr.next_put_codes = [99991400, 99991400, 99991400]
+            timer2 = None
+            for _ in range(30):
+                await real_sleep(0)
+                cand = s._pending_flush_task
+                if cand is not None and cand is not timer1:
+                    timer2 = cand
+                    break
+            self.assertIsNotNone(timer2, "rate-limited _delayed() did not reschedule a retry task")
+            self.assertFalse(timer2.done())
+            self.assertEqual(len(self._put_bodies(tr)), 7)
+
+            # Once cooldown expires the next scheduled retry commits the full text.
+            for _ in range(30):
+                await real_sleep(0)
+                if s._last_sent_body == "part one two three":
+                    break
+            self.assertEqual(s._last_sent_body, "part one two three")
+            self.assertEqual(len(self._put_bodies(tr)), 8)  # 1 ok + 3 rl + 3 rl + 1 ok
+            self.assertIsNone(s._pending_flush_task)
+            self.assertEqual(s.state, StreamState.STREAMING)
+
+    async def test_direct_nonfinal_flush_during_cooldown_issues_no_put(self):
+        tr = FakeCardKitTransport()
+        with patch("hermes_feishu_card2.card_stream.asyncio.sleep", side_effect=_no_sleep):
+            s = _session(tr, throttle_ms=0)
+            await s.handle_frame("hello", finalize=False)
+            tr.calls.clear()
+            s._rate_limit_until = time.monotonic() + 30.0
+            self.assertTrue(await s._flush_body_once())
+            self.assertTrue(await s.handle_frame("hello world", finalize=False))
+            self.assertEqual(_calls_for(tr, "PUT", CONTENT_URI), [])
+            self.assertIsNotNone(s._pending_flush_task)
+            s._cancel_timers()
+
+
+class PruneLifecycleRegressionTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tr = FakeCardKitTransport()
+        self.mgr, _ = _manager(self.tr)
+
+    async def test_hard_ttl_force_closes_stuck_tool_and_approval_sessions(self):
+        now = time.monotonic()
+        s_tool = _session(self.tr)
+        s_tool._active_tools = {"terminal": [0]}
+        s_tool._created_at = now - 3 * 3600.0
+        s_tool._last_activity_at = now - 2 * 3600.0 - 30.0  # beyond hard ceiling despite tool flag
+        s_tool.state = StreamState.STREAMING
+        s_tool.card_id = "c_tool"
+
+        s_ap = _session(self.tr)
+        s_ap.awaiting_approval_resume = True
+        s_ap._created_at = now - 3 * 3600.0
+        s_ap._last_activity_at = now - 2 * 3600.0 - 30.0
+        s_ap.state = StreamState.STREAMING
+        s_ap.card_id = "c_ap"
+
+        # Active long task with recent heartbeat (< hard_ttl_s since last activity) is NOT killed.
+        s_live = _session(self.tr)
+        s_live._active_tools = {"terminal": [0]}
+        s_live._created_at = now - 10 * 3600.0
+        s_live._last_activity_at = now - 60.0
+        s_live.state = StreamState.STREAMING
+        s_live.card_id = "c_live"
+
+        # Age 40min is > 30min idle ttl but < 2h hard ceiling: running-tool exemption still applies.
+        s_mid = _session(self.tr)
+        s_mid._active_tools = {"terminal": [0]}
+        s_mid._last_activity_at = now - 40 * 60.0
+        s_mid.state = StreamState.STREAMING
+        s_mid.card_id = "c_mid"
+
+        self.mgr._sessions = {("oc_a", ""): s_tool, ("oc_b", ""): s_ap, ("oc_c", ""): s_live}
+        self.mgr._turn_sessions = {"t_tool": s_tool, "t_ap": s_ap, "t_live": s_live, "t_mid": s_mid}
+
+        self.mgr._prune_stale_sessions()
+        for _ in range(3):
+            if s_tool._bg_tasks:
+                await asyncio.gather(*list(s_tool._bg_tasks), return_exceptions=True)
+            if s_ap._bg_tasks:
+                await asyncio.gather(*list(s_ap._bg_tasks), return_exceptions=True)
+
+        self.assertEqual(s_tool.state, StreamState.CLOSED)
+        self.assertEqual(s_ap.state, StreamState.CLOSED)
+        self.assertNotIn(("oc_a", ""), self.mgr._sessions)
+        self.assertNotIn("t_tool", self.mgr._turn_sessions)
+        self.assertNotIn("t_ap", self.mgr._turn_sessions)
+
+        self.assertEqual(s_live.state, StreamState.STREAMING)
+        self.assertIs(self.mgr._turn_sessions.get("t_live"), s_live)
+        self.assertEqual(s_mid.state, StreamState.STREAMING)
+        self.assertIn("t_mid", self.mgr._turn_sessions)
+
+    async def test_prune_dedupes_dual_map_session_and_unregisters_once(self):
+        unreg: list = []
+        self.mgr._registry.unregister_stream = lambda s: unreg.append(s)
+        s = _session(self.tr)
+        await s.handle_frame("stuck body", finalize=False)
+        self.mgr._sessions[(CHAT, "")] = s
+        self.mgr._turn_sessions["turn-dup"] = s
+        s._last_activity_at = time.monotonic() - 31 * 60.0
+
+        orig_interrupt = s.interrupt
+        interrupt_calls = 0
+
+        async def _counting_interrupt(*a, **kw):
+            nonlocal interrupt_calls
+            interrupt_calls += 1
+            return await orig_interrupt(*a, **kw)
+
+        s.interrupt = _counting_interrupt  # type: ignore[method-assign]
+        self.mgr._prune_stale_sessions()
+        for _ in range(3):
+            if s._bg_tasks:
+                await asyncio.gather(*list(s._bg_tasks), return_exceptions=True)
+        self.assertEqual(interrupt_calls, 1)
+        self.assertEqual(unreg, [s])
+        self.assertEqual(s.state, StreamState.CLOSED)
+        self.assertEqual(self.mgr._sessions, {})
+        self.assertEqual(self.mgr._turn_sessions, {})
+
+    async def test_close_pruned_interrupt_exception_consumed_without_loop_error(self):
+        s = SimpleNamespace(
+            state=StreamState.STREAMING,
+            card_id="c_err",
+            _bg_tasks=set(),
+            _cancel_timers=lambda: None,
+            _interrupted=False,
+        )
+
+        async def _boom(*_a, **_kw):
+            raise RuntimeError("interrupt exploded")
+
+        s.interrupt = _boom
+        loop = asyncio.get_running_loop()
+        unhandled: list[dict] = []
+        prev_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda lp, ctx: unhandled.append(ctx))
+        try:
+            self.mgr._close_pruned_session(s)
+            await asyncio.sleep(0.05)
+        finally:
+            loop.set_exception_handler(prev_handler)
+        self.assertTrue(s._interrupted)
+        self.assertEqual(list(s._bg_tasks), [])
+        self.assertEqual(unhandled, [])
+
+    async def test_close_pruned_creating_session_prevents_orphan_revive(self):
+        tr = FakeCardKitTransport()
+        create_started = asyncio.Event()
+        release_create = asyncio.Event()
+        orig_req = tr.request_json
+
+        async def _slow_req(method, uri, *, body=None, paths=None, queries=None):
+            if method == "POST" and uri == "/open-apis/cardkit/v1/cards":
+                create_started.set()
+                await release_create.wait()
+            return await orig_req(method, uri, body=body, paths=paths, queries=queries)
+
+        tr.request_json = _slow_req  # type: ignore[method-assign]
+        mgr, _ = _manager(tr)
+        frame_task = asyncio.create_task(
+            mgr.handle_stream_frame("in-flight create", finalize=False, chat_id="oc_prune_c")
+        )
+        await create_started.wait()
+        sess = mgr._sessions[("oc_prune_c", "")]
+        self.assertEqual(sess.state, StreamState.CREATING)
+        self.assertIsNone(sess.card_id)
+        sess._last_activity_at = time.monotonic() - 3 * 3600.0
+        sess._active_tools = {"terminal": [0]}
+
+        mgr._prune_stale_sessions()
+        self.assertTrue(sess._interrupted)
+        self.assertEqual(sess.state, StreamState.CLOSED)
+        self.assertNotIn(("oc_prune_c", ""), mgr._sessions)
+        release_create.set()
+        await asyncio.wait_for(frame_task, timeout=2.0)
+        await asyncio.sleep(0.02)
+        self.assertEqual(sess.state, StreamState.CLOSED)
+        self.assertEqual(tr.msg_counter, 0)
+        self.assertEqual(_calls_for(tr, "PUT", CONTENT_URI), [])
+
+
 if __name__ == "__main__":
     unittest.main()

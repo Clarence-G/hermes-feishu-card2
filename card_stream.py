@@ -583,6 +583,7 @@ class CardStreamSession:
         self._live_notice_text: str = ""
         self._last_sent_compact_status: str = ""
         self._last_body_flush_at: float = 0.0
+        self._rate_limit_until: float = 0.0
         self._last_panel_flush_at: float = 0.0
         self._pending_flush_task: Optional[asyncio.Task[Any]] = None
         self._pending_panel_task: Optional[asyncio.Task[Any]] = None
@@ -1189,6 +1190,11 @@ class CardStreamSession:
             return True
 
         now = time.monotonic()
+        cooldown_remaining_s = self._rate_limit_until - now
+        if cooldown_remaining_s > 0:
+            # Rate-limit cooldown: never cancel an already scheduled retry or issue PUTs early.
+            self._schedule_body_flush(max(0.05, cooldown_remaining_s))
+            return True
         elapsed_ms = (now - self._last_body_flush_at) * 1000.0
         if self.throttle_ms <= 0 or elapsed_ms >= self.throttle_ms:
             self._cancel_body_timer()
@@ -1580,6 +1586,12 @@ class CardStreamSession:
             return await self._flush_body_locked(is_final=False)
 
     async def _flush_body_locked(self, *, is_final: bool, _depth: int = 0) -> bool:
+        if not is_final:
+            cooldown_remaining_s = self._rate_limit_until - time.monotonic()
+            if cooldown_remaining_s > 0:
+                # Guard delayed/direct non-final flushes too so no PUT fires during cooldown.
+                self._schedule_body_flush(max(0.05, cooldown_remaining_s))
+                return True
         raw_seg = self._current_raw_segment()
         if not raw_seg.strip():
             return True
@@ -1675,8 +1687,11 @@ class CardStreamSession:
             )
         if res == "fallback":
             if not is_final and self._last_put_failed_code in _RATE_LIMIT_CODES:
-                # Rate limited after retries: skip this tick and retry on the next beat instead of degrading.
-                self._schedule_body_flush(max(1.0, self.throttle_ms / 1000.0))
+                # Rate limited after retries: back off via monotonic cooldown and retry on a timer
+                # instead of degrading. Works both from handle_frame and from _delayed() itself.
+                cooldown_s = max(1.0, self.throttle_ms / 1000.0)
+                self._rate_limit_until = max(self._rate_limit_until, time.monotonic() + cooldown_s)
+                self._schedule_body_flush(max(0.05, self._rate_limit_until - time.monotonic()))
                 return True
             self.state = StreamState.FALLBACK_STATIC
             return False
@@ -2860,6 +2875,9 @@ class CardStreamSession:
         async def _delayed() -> None:
             try:
                 await asyncio.sleep(max(0.01, delay_s))
+                # Release our own slot so a rate-limited flush inside _flush_body_once() can reschedule.
+                if self._pending_flush_task is asyncio.current_task():
+                    self._pending_flush_task = None
                 await self._flush_body_once()
             except asyncio.CancelledError:
                 raise
@@ -2928,40 +2946,63 @@ class CardStreamManager:
             touch(session)
 
     def _prune_stale_sessions(self, *, ttl_s: float = _SESSION_IDLE_TTL_S) -> None:
-        """Evict idle/abandoned stream sessions that never received ``finalize=True``."""
+        """Evict idle/abandoned stream sessions that never received ``finalize=True``.
+
+        Both ``ttl_s`` and ``hard_ttl_s = max(ttl_s * 4, 2 * 3600)`` are measured from last
+        activity (``_last_activity_at``, falling back to ``_created_at``), so heartbeats keep
+        genuinely active long tasks alive. ``hard_ttl_s`` is a ceiling on inactivity for
+        busy/approval-parked sessions: once exceeded, stuck running-tool or approval flags
+        (e.g. after TurnContextRegistry evicts the turn) can no longer exempt the session.
+        """
         now = time.monotonic()
+        hard_ttl_s = max(ttl_s * 4, 2 * 3600.0)
 
         def _expired(sess: Any) -> bool:
             if sess.state == StreamState.CLOSED:
                 return True
             last_act = getattr(sess, "_last_activity_at", getattr(sess, "_created_at", now))
-            if now - last_act <= ttl_s:
+            age_s = now - last_act
+            if age_s > hard_ttl_s:
+                return True
+            if age_s <= ttl_s:
                 return False
             # A long tool run or a pending approval is a paused turn, not an abandoned one.
             running_tools = any(bool(q) for q in (getattr(sess, "_active_tools", None) or {}).values())
             return not (running_tools or getattr(sess, "awaiting_approval_resume", False))
 
+        # A main session can appear in both _sessions and _turn_sessions: close it only once.
+        seen_ids: set[int] = set()
+        to_close: list[Any] = []
         for key, sess in list(self._sessions.items()):
             if _expired(sess):
                 if self._sessions.get(key) is sess:
                     self._sessions.pop(key, None)
-                self._close_pruned_session(sess)
-                self._registry.unregister_stream(sess)
+                if id(sess) not in seen_ids:
+                    seen_ids.add(id(sess))
+                    to_close.append(sess)
 
         # Turn-only concurrent sessions intentionally do not occupy a slot in self._sessions;
-        # prune them by CLOSED state or idle TTL only (never by absence from _sessions).
+        # prune them by CLOSED state or TTL only (never by absence from _sessions).
         turn_map = self.__dict__.get("_turn_sessions")
         if turn_map:
             for tid, tsess in list(turn_map.items()):
                 if _expired(tsess):
                     if turn_map.get(tid) is tsess:
                         turn_map.pop(tid, None)
-                    self._close_pruned_session(tsess)
-                    self._registry.unregister_stream(tsess)
+                    if id(tsess) not in seen_ids:
+                        seen_ids.add(id(tsess))
+                        to_close.append(tsess)
+
+        for sess in to_close:
+            self._close_pruned_session(sess)
+            self._registry.unregister_stream(sess)
 
     def _close_pruned_session(self, sess: Any) -> None:
         """Really close an evicted card (streaming_mode, stop bar, panel) under its lock in the background."""
         sess._cancel_timers()
+        # Mark interrupted synchronously so an in-flight _create_initial_card() cannot revive
+        # the session to STREAMING after this prune, even when card_id is still None.
+        sess._interrupted = True
         if sess.state == StreamState.CLOSED:
             return
         bg_tasks = getattr(sess, "_bg_tasks", None)
@@ -2972,7 +3013,15 @@ class CardStreamManager:
                 task = None
             if task is not None:
                 bg_tasks.add(task)
-                task.add_done_callback(bg_tasks.discard)
+
+                def _on_done(done_task: asyncio.Task[Any]) -> None:
+                    bg_tasks.discard(done_task)
+                    if not done_task.cancelled():
+                        exc = done_task.exception()
+                        if exc is not None:
+                            logger.warning("[feishu_card2] Pruned session interrupt failed: %s", exc)
+
+                task.add_done_callback(_on_done)
                 return
         sess.state = StreamState.CLOSED
 
