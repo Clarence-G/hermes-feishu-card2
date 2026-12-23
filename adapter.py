@@ -12,10 +12,12 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from gateway.config import Platform, PlatformConfig
+from gateway.platforms._shared import get_scoped_secret
 from gateway.platforms.base import BasePlatformAdapter, ExecApprovalPrompt, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 try:
@@ -990,11 +992,21 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         except Exception as exc:
             logger.debug("[feishu_card2] Base interrupt_session_activity failed: %s", exc)
         try:
-            await self._stream_manager.interrupt_for_chat(
-                chat_id,
-                thread_id=thread_id,
-                reason=t("stream_interrupted", self.behavior_settings.language),
-            )
+            reason = t("stream_interrupted", self.behavior_settings.language)
+            try:
+                await self._stream_manager.interrupt_for_chat(
+                    chat_id,
+                    thread_id=thread_id,
+                    reason=reason,
+                    session_key=session_key,
+                )
+            except TypeError:
+                # Older CardStreamManager without session_key narrowing (pre-PR #19).
+                await self._stream_manager.interrupt_for_chat(
+                    chat_id,
+                    thread_id=thread_id,
+                    reason=reason,
+                )
         except Exception as exc:
             logger.debug("[feishu_card2] Stream interrupt for chat %s failed: %s", chat_id, exc)
 
@@ -1561,13 +1573,17 @@ class FeishuCard2Adapter(BasePlatformAdapter):
 
         parent_check = getattr(self, "_is_sender_authorized", None)
         if callable(parent_check):
-            result = parent_check(sender, chat_type, chat_id, thread_id=thread_id)
+            try:
+                result = parent_check(sender, chat_type, chat_id, thread_id=thread_id)
+            except Exception as exc:  # noqa: BLE001 - optional parent check must never break admission fallback
+                logger.debug("[feishu_card2] parent sender authorization check failed: %s", exc)
+                result = None
             if result is True:
                 return True
             if result is False:
                 return False
 
-        creds = resolve_credentials(self.config)
+        creds = self._admission_credentials()
         allowed_users = list(creds.allowed_users or [])
         group_allowed_chats = list(creds.group_allowed_chats or [])
 
@@ -1589,39 +1605,134 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return True
         return False
 
+    def _admission_credentials(self) -> FeishuCard2Credentials:
+        """Resolve admission settings without letting ``__new__`` test adapters read host env implicitly."""
+        config = getattr(self, "config", None)
+        if config is not None:
+            return resolve_credentials(config)
+        cached = getattr(self, "_creds", None)
+        if isinstance(cached, FeishuCard2Credentials):
+            return cached
+        return FeishuCard2Credentials()
+
+    def _is_sender_pairing_approved(self, sender_open_id: str) -> bool:
+        """Check the core pairing store via runner/store attributes (no private core import)."""
+        uid = str(sender_open_id or "").strip()
+        if not uid:
+            return False
+        # Plugin pairing grants are keyed by the registered platform name ("feishu_card2"),
+        # not the fallback Platform enum value used before plugin registration in unit tests.
+        platform_name = PLATFORM_NAME
+
+        store = getattr(self, "pairing_store", None) or getattr(self, "_pairing_store", None)
+        runner = getattr(self, "gateway_runner", None)
+        if store is None and runner is not None:
+            profile_store_fn = getattr(runner, "_pairing_store_for", None)
+            if callable(profile_store_fn):
+                try:
+                    source = self.build_source(chat_id="oc_pairing_check", chat_type="group", user_id=uid)
+                    store = profile_store_fn(source)
+                except Exception as exc:  # noqa: BLE001 - profile store lookup is best-effort
+                    logger.debug("[feishu_card2] runner pairing store lookup failed: %s", exc)
+                    store = None
+            if store is None:
+                profile = getattr(self, "_owner_profile", None)
+                per_profile = getattr(runner, "pairing_stores", None)
+                if profile and isinstance(per_profile, dict):
+                    store = per_profile.get(profile)
+                if store is None:
+                    store = getattr(runner, "pairing_store", None)
+
+        is_approved = getattr(store, "is_approved", None) if store is not None else None
+        if not callable(is_approved):
+            return False
+        try:
+            # Literal True only: a MagicMock store must never auto-truthy into an admission grant.
+            return is_approved(platform_name, uid) is True
+        except Exception as exc:  # noqa: BLE001 - pairing store lookup must fail closed
+            logger.debug("[feishu_card2] pairing store check failed: %s", exc)
+            return False
+
     def _allow_all_group_admitted(self, sender_open_id: str, chat_id: str) -> bool:
         """Keep ``allow_all_users`` DM-only: core admits everyone once it is set, so groups re-check here.
 
-        With the switch on, group/topic traffic is admitted exactly as core would with it off:
-        the chat is in ``group_allowed_chats`` or the sender is in ``allowed_users``; neither -> deny.
+        With the switch on, group/topic traffic is admitted the way core admits groups when
+        ``allow_all`` is off: plugin ``group_allowed_chats`` / ``allowed_users``, core's global
+        ``GATEWAY_ALLOW_ALL_USERS`` / ``GATEWAY_ALLOWED_USERS``, or an approved pairing-store entry.
         With the switch off core's own verdict already applies, so this returns True.
         """
-        creds = resolve_credentials(getattr(self, "config", None))
+        creds = self._admission_credentials()
         if not creds.allow_all_users:
             return True
         chats = list(creds.group_allowed_chats or [])
         users = list(creds.allowed_users or [])
         if chat_id and ("*" in chats or chat_id in chats):
             return True
-        return bool(sender_open_id and ("*" in users or sender_open_id in users))
+        if sender_open_id and ("*" in users or sender_open_id in users):
+            return True
+        global_allow_all = get_scoped_secret("GATEWAY_ALLOW_ALL_USERS", "")
+        if str(global_allow_all or "").strip().lower() in {"true", "1", "yes"}:
+            return True
+        global_users = parse_csv_list(get_scoped_secret("GATEWAY_ALLOWED_USERS", "") or "")
+        if sender_open_id and ("*" in global_users or sender_open_id in global_users):
+            return True
+        return self._is_sender_pairing_approved(sender_open_id)
 
     def _is_pending_clarify_reply(
         self, *, chat_id: str, chat_type: str, sender_open_id: str, thread_id: Optional[str]
     ) -> bool:
-        """True when ``sender`` is the requester of a clarify awaiting free text in this session."""
-        if not sender_open_id:
-            return False
-        try:
-            from tools.clarify_gateway import get_pending_for_session
+        """True when ``sender`` is the requester of an active clarify in ``chat_id``.
 
-            source = self.build_source(
-                chat_id=chat_id, chat_type=chat_type, user_id=sender_open_id, thread_id=thread_id
-            )
-            pending = get_pending_for_session(self._source_session_key(source))
-            authority = getattr(pending, "authority", None) if pending is not None else None
-            requester = str(authority.get("requester_id") or "").strip() if isinstance(authority, dict) else ""
-            return bool(requester) and requester == sender_open_id
-        except Exception as exc:
+        Matches plugin-tracked clarify cards by ``(chat_id, requester_id)`` via public
+        ``get_pending(clarify_id)`` instead of deriving a ``session_key`` here: the mention gate
+        runs before forum thread canonicalization, so pre-auth ``thread_id`` is unreliable.
+        """
+        del chat_type, thread_id  # intentionally unused: chat_id + requester_id identify the clarify
+        cid_chat = str(chat_id or "").strip()
+        sender = str(sender_open_id or "").strip()
+        if not cid_chat or not sender:
+            return False
+        router = getattr(self, "_action_router", None)
+        messages = getattr(router, "_clarify_messages", None) if router is not None else None
+        if not messages:
+            return False
+        lock = getattr(router, "_lock", None)
+        lock_ctx = lock if lock is not None and hasattr(lock, "__enter__") else nullcontext()
+        try:
+            with lock_ctx:
+                candidate_ids = [
+                    key
+                    for key, entry in list(messages.items())
+                    if isinstance(entry, (tuple, list))
+                    and len(entry) >= 3
+                    and str(entry[2] or "").strip() == cid_chat
+                ]
+            if not candidate_ids:
+                return False
+
+            from tools.clarify_gateway import get_pending
+
+            stale_ids: list[str] = []
+            for clarify_id in candidate_ids:
+                pending = get_pending(clarify_id)
+                if pending is None:
+                    stale_ids.append(clarify_id)
+                    continue
+                authority = getattr(pending, "authority", None)
+                requester = (
+                    str(authority.get("requester_id") or "").strip()
+                    if isinstance(authority, dict)
+                    else ""
+                )
+                if requester and requester == sender:
+                    return True
+            if stale_ids:
+                with lock_ctx:
+                    for clarify_id in stale_ids:
+                        if hasattr(messages, "pop"):
+                            messages.pop(clarify_id, None)
+            return False
+        except Exception as exc:  # noqa: BLE001 - clarify lookup must fail closed to mention gate
             logger.debug("[feishu_card2] pending clarify lookup failed: %s", exc)
             return False
 
@@ -1636,7 +1747,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
 
         message_id = str(getattr(message, "message_id", "") or "").strip()
         # Feishu redelivers an unacked event with the same header.event_id; key it too (namespaced).
-        event_id = str(getattr(getattr(data, "header", None), "event_id", "") or "").strip()
+        # Guard isinstance(str) so MagicMock headers never stringify into a shared dedup key.
+        raw_event_id = getattr(getattr(data, "header", None), "event_id", "")
+        event_id = raw_event_id.strip() if isinstance(raw_event_id, str) else ""
         if event_id and self._dedup.is_duplicate(f"evt:{event_id}"):
             return
         if message_id and self._dedup.is_duplicate(message_id):
