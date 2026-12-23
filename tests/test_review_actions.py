@@ -266,7 +266,13 @@ class TestUntrustedTextIsEscaped(unittest.TestCase):
         self._assert_safe(cb.build_picker_resolved_card(self.EVIL, self.EVIL, OWNER))
 
     def test_slash_confirm_message(self) -> None:
-        self._assert_safe(cb.build_slash_confirm_card(confirm_id="c", session_key="s", title="T", message=self.EVIL))
+        card = cb.build_slash_confirm_card(confirm_id="c", session_key="s", title="T", message=self.EVIL)
+        text = "\n".join(_markdown_contents(card))
+        # Core-authored slash_confirm text keeps Markdown, but Feishu/HTML tags are neutralized.
+        self.assertTrue(text)
+        self.assertNotIn("<at", text)
+        self.assertNotIn("<card", text)
+        self.assertIn("&lt;at", text)
 
     def test_escape_keeps_line_breaks_for_multiline_question(self) -> None:
         card = cb.build_clarify_card("c3", "line one\nline two", ["a"])
@@ -307,6 +313,142 @@ class TestApprovalCardKeepsCoreNotices(unittest.IsolatedAsyncioTestCase):
         await adapter._send_exec_approval_prompt(prompt)
         body = _sent_card(tr)["body"]["elements"][0]["content"]
         self.assertNotIn(ea_smart_deny_line_text(), body)
+
+    async def test_zh_and_full_above_notices_extracted_without_private_imports(self) -> None:
+        from hermes_feishu_card2.i18n import t as plugin_t
+
+        adapter, _tr = _adapter()
+        full_above = plugin_t("approval_truncated_full_above_notice", "zh", total=42)
+        deadline = plugin_t("approval_deadline_notice", "zh", window="5 分钟")
+        smart = plugin_t("approval_smart_deny_notice", "zh")
+        prompt = ExecApprovalPrompt(
+            chat_id=CHAT, session_key="sk_zh", text=f"head\n\n{full_above}\n\n{deadline}",
+            actions=[("允许一次", "once", "primary"), ("拒绝", "deny", "danger")],
+            command="x" * 42, description="r", smart_denied=False, request_id="req_zh",
+        )
+        notes = adapter._exec_approval_core_notes(prompt)
+        self.assertEqual(notes, [full_above, deadline])
+        self.assertNotIn(smart, notes)
+
+        # Rule 9: adapter.py must not import core i18n or base_exec_approval anywhere in its AST.
+        import ast
+
+        tree = ast.parse((ROOT / "adapter.py").read_text(encoding="utf-8"))
+        forbidden = {"agent.i18n", "gateway.platforms.base_exec_approval"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                self.assertFalse(
+                    any(node.module == m or node.module.startswith(f"{m}.") for m in forbidden),
+                    node.module,
+                )
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn(alias.name, forbidden)
+
+
+class TestSlashConfirmMarkdownAndTruncNotices(unittest.TestCase):
+    def test_slash_confirm_keeps_core_markdown_and_neutralizes_tags(self) -> None:
+        msg = "**Confirm /reload mcp**\n_Text fallback: reply `/approve`_\n<at id=all></at><card title='x'>"
+        card = cb.build_slash_confirm_card(confirm_id="c", session_key="s", title="T", message=msg)
+        md = "\n".join(_markdown_contents(card))
+        self.assertIn("**Confirm /reload mcp**", md)
+        self.assertIn("`/approve`", md)
+        self.assertNotIn("\\**", md)
+        self.assertNotIn("<at", md)
+        self.assertNotIn("<card", md)
+
+    def test_trunc_notice_appended_unescaped_after_budget_fit(self) -> None:
+        from hermes_feishu_card2.config import MAX_CARD_BYTES
+        from hermes_feishu_card2.i18n import t as plugin_t
+
+        notice = plugin_t("card_content_truncated_notice", "en")
+        self.assertIn("(truncated", notice)
+
+        clr = cb.build_clarify_resolved_card("q" * 3000, "a" * 60000, OWNER, lang="en")
+        clr_md = clr["body"]["elements"][0]["content"]
+        self.assertIn(notice, clr_md)
+        self.assertNotIn("\\(truncated", clr_md)
+
+        cp = cb.build_choice_picker_card(
+            picker_id="cp_big", title="T" * 60000, choices=[{"value": "v", "label": "L"}], lang="en"
+        )
+        cp_md = cp["body"]["elements"][0]["content"]
+        self.assertIn(notice, cp_md)
+        self.assertNotIn("\\(truncated", cp_md)
+
+        from hermes_feishu_card2.card_budget import measure_card_envelope_bytes
+
+        for card in (clr, cp):
+            self.assertLessEqual(measure_card_envelope_bytes(card), MAX_CARD_BYTES)
+
+
+class TestHandledResultCacheDoesNotShadowLiveRequests(_CoreClarifyCase):
+    async def test_live_approval_wins_over_stale_cached_result(self) -> None:
+        adapter, _tr = _adapter()
+        router = adapter._action_router
+        stale_card = {"schema": "2.0", "body": {"elements": [{"tag": "markdown", "content": "STALE"}]}}
+        router._remember_handled_result("approval", "req_reuse", CHAT, stale_card)
+        router.remember_approval(
+            request_id="req_reuse", session_key="sk_reuse", command="echo LIVE_CMD", chat_id=CHAT
+        )
+        # Simulate an entry that survived in cache anyway (e.g. populated after registration).
+        router._remember_handled_result("approval", "req_reuse", CHAT, stale_card)
+        value = {
+            "hermes_route": "approval", "request_id": "req_reuse",
+            "session_key": "sk_reuse", "choice": "once",
+        }
+        with (
+            patch("hermes_feishu_card2.card_actions.approval_refusal", return_value=None),
+            patch(
+                "hermes_feishu_card2.card_actions.resolve_gateway_approval_card",
+                return_value=1,
+            ) as resolve,
+        ):
+            resp = adapter._on_card_action(_trigger(value))
+        self.assertTrue(resolve.called)
+        self.assertIsNotNone(resp.card)
+        self.assertNotEqual(resp.card.data, stale_card)
+        self.assertIn("LIVE_CMD", json.dumps(resp.card.data))
+
+    def test_remember_methods_evict_stale_handled_results(self) -> None:
+        adapter, _tr = _adapter()
+        router = adapter._action_router
+        card = {"schema": "2.0"}
+        router._remember_handled_result("approval", "req_ev", CHAT, card)
+        router._remember_handled_result("clarify", "clr_ev", CHAT, card)
+        router.remember_approval(request_id="req_ev", session_key="sk_ev", command="ls", chat_id=CHAT)
+        router.remember_clarify("clr_ev", "om_ev", "q?", chat_id=CHAT)
+        self.assertNotIn("approval:req_ev", router._handled_results)
+        self.assertNotIn("clarify:clr_ev", router._handled_results)
+
+    async def test_live_pending_clarify_wins_over_stale_cached_result(self) -> None:
+        adapter, _tr = _adapter()
+        cid, old_entry = self._register("Old question?", ["yes", "no"])
+        await adapter.send_clarify(CHAT, "Old question?", ["yes", "no"], cid, old_entry.session_key)
+        old_value = {
+            "hermes_route": "clarify", "clarify_id": cid, "mode": "single",
+            "choice_index": 0, "choice_label": "yes", "choice_value": "yes",
+        }
+        first = adapter._on_card_action(_trigger(old_value))
+        self.assertEqual(first.card.data["header"]["template"], "green")
+
+        # Reuse the same clarify_id for a brand-new pending request; re-seed the stale result card
+        # to prove the pending check itself runs before the cache.
+        new_entry = cg.register(cid, f"sk_{cid}_2", "New question?", ["alpha", "beta"], authority={})
+        self.addCleanup(cg._entries.pop, cid, None)
+        await adapter.send_clarify(CHAT, "New question?", ["alpha", "beta"], cid, new_entry.session_key)
+        stale_card = {"schema": "2.0", "body": {"elements": [{"tag": "markdown", "content": "OLD_RESULT"}]}}
+        adapter._action_router._remember_handled_result("clarify", cid, CHAT, stale_card)
+
+        new_value = {
+            "hermes_route": "clarify", "clarify_id": cid, "mode": "single",
+            "choice_index": 1, "choice_label": "beta", "choice_value": "beta",
+        }
+        resp = adapter._on_card_action(_trigger(new_value))
+        self.assertEqual(resp.card.data["header"]["template"], "green")
+        self.assertNotEqual(resp.card.data, stale_card)
+        self.assertEqual(new_entry.response, "beta")
+        self.assertIsNone(cg.get_pending(cid))
 
 
 class TestEnvIsolationHelper(unittest.TestCase):

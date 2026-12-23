@@ -381,6 +381,11 @@ def _escape_untrusted_block(text: str) -> str:
     return _escape_untrusted_markdown(text, max_len=None, preserve_newlines=True)
 
 
+def _escape_feishu_tags(text: str) -> str:
+    """Neutralize Feishu/HTML tags while keeping core-authored Markdown formatting intact."""
+    return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _close_open_fence(markdown_text: str) -> str:
     """Append a matching closing fence if truncation sliced through a fenced code block."""
     state = _open_fence_state_at(markdown_text)
@@ -930,9 +935,11 @@ def build_clarify_resolved_card(
     raw_q = str(question or "")
     raw_a = str(answer_text or "")
 
-    def _render_clarify_resolved(q_txt: str, a_txt: str) -> str:
-        safe_q = _escape_untrusted_block(q_txt)
-        safe_a = _escape_untrusted_block(a_txt)
+    def _render_clarify_resolved(
+        q_txt: str, a_txt: str, *, q_truncated: bool = False, a_truncated: bool = False
+    ) -> str:
+        safe_q = _escape_untrusted_block(q_txt) + (f"\n{trunc_notice}" if q_truncated else "")
+        safe_a = _escape_untrusted_block(a_txt) + (f"\n{trunc_notice}" if a_truncated else "")
         return (
             f"{t('clarify_question_label', lang)} {safe_q}\n\n"
             f"{t('clarify_answer_label', lang)} {safe_a}\n"
@@ -947,8 +954,11 @@ def build_clarify_resolved_card(
         prepare_markdown=False,
     )
     if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        capped_q = f"{raw_q[:1500].rstrip()}\n{trunc_notice}" if len(raw_q) > 1500 else raw_q
-        card["body"]["elements"][0]["content"] = _render_clarify_resolved(capped_q, raw_a)
+        q_truncated = len(raw_q) > 1500
+        capped_q = raw_q[:1500].rstrip() if q_truncated else raw_q
+        card["body"]["elements"][0]["content"] = _render_clarify_resolved(
+            capped_q, raw_a, q_truncated=q_truncated
+        )
         if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
             _fit_markdown_element_to_budget(
                 card,
@@ -956,7 +966,9 @@ def build_clarify_resolved_card(
                 max_source_len=len(raw_a),
                 render_for_len=lambda n: _render_clarify_resolved(
                     capped_q,
-                    f"{raw_a[:n].rstrip()}\n{trunc_notice}" if n < len(raw_a) else raw_a,
+                    raw_a[:n].rstrip(),
+                    q_truncated=q_truncated,
+                    a_truncated=n < len(raw_a),
                 ),
             )
     return card
@@ -1241,8 +1253,12 @@ def build_choice_picker_card(
     clamped_page = max(0, min(int(page), total_pages - 1))
     page_items = items[clamped_page * safe_page_size : (clamped_page + 1) * safe_page_size]
 
-    def _render_cp_info(title_txt: str) -> str:
+    trunc_notice = t("card_content_truncated_notice", lang)
+
+    def _render_cp_info(title_txt: str, *, truncated: bool = False) -> str:
         safe_title = _escape_untrusted_block(title_txt)
+        if truncated:
+            safe_title = f"{safe_title}\n{trunc_notice}"
         return (
             t("picker_page_info", lang, title=safe_title, page=clamped_page + 1, total_pages=total_pages)
             if total_pages > 1
@@ -1300,15 +1316,13 @@ def build_choice_picker_card(
     }
     card = sanitize_card_schema2(card)
     if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        trunc_notice = t("card_content_truncated_notice", lang)
         _fit_markdown_element_to_budget(
             card,
             element_idx=0,
             max_source_len=len(resolved_title),
             render_for_len=lambda n: _render_cp_info(
-                f"{resolved_title[:n].rstrip()}\n{trunc_notice}"
-                if n < len(resolved_title)
-                else resolved_title
+                resolved_title[:n].rstrip(),
+                truncated=n < len(resolved_title),
             ),
         )
     return card
@@ -1388,7 +1402,7 @@ def build_slash_confirm_card(
                 {
                     "tag": "markdown",
                     "element_id": validate_element_id("sc_body"),
-                    "content": _escape_untrusted_block(raw_message) or " ",
+                    "content": _close_open_fence(_escape_feishu_tags(raw_message)) or " ",
                 },
                 {
                     "tag": "column_set",
@@ -1402,16 +1416,15 @@ def build_slash_confirm_card(
     }
     card = sanitize_card_schema2(card)
     if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
+        def _render_sc_body(n: int) -> str:
+            safe_part = _close_open_fence(_escape_feishu_tags(raw_message[:n].rstrip()))
+            return (f"{safe_part}\n\n{trunc_notice}" if n < len(raw_message) else safe_part) or " "
+
         _fit_markdown_element_to_budget(
             card,
             element_idx=0,
             max_source_len=len(raw_message),
-            render_for_len=lambda n: (
-                f"{_escape_untrusted_block(raw_message[:n])}\n\n{trunc_notice}"
-                if n < len(raw_message)
-                else _escape_untrusted_block(raw_message)
-            )
-            or " ",
+            render_for_len=_render_sc_body,
         )
     return card
 

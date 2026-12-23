@@ -1962,33 +1962,53 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         return raw_content.strip(), MessageType.TEXT, []
 
     @staticmethod
-    def _exec_approval_core_notes(prompt: Any, command: str) -> list[str]:
+    def _exec_approval_core_notes(prompt: Any) -> list[str]:
         """Core notice lines carried in ``prompt.text`` (preview cut / deny-only, deadline, smart deny).
 
         The card renders command and reason itself, so only these core-owned notices are lifted from the
-        shared prompt text, in core's order; a line core did not emit is never invented.
+        shared prompt text, in core's order. Recognition patterns come from our own ``i18n.py`` catalog
+        (no private core imports), while returned lines are verbatim from ``prompt.text`` so core's active
+        locale and timeout wording are preserved. A line core did not emit is never invented.
         """
         text = str(getattr(prompt, "text", "") or "")
         if not text:
             return []
-        try:
-            from agent.i18n import t as core_t
-            from gateway.platforms.base_exec_approval import (
-                approval_timeout_seconds,
-                ea_smart_deny_line_text,
-                format_approval_deadline_line,
-            )
 
-            candidates = [
-                core_t("gateway.exec_approval.truncated_deny_only", total=len(command)),
-                core_t("gateway.exec_approval.truncated_full_above", total=len(command)),
-                format_approval_deadline_line(approval_timeout_seconds()),
-                ea_smart_deny_line_text(),
-            ]
-        except Exception as exc:  # older cores: keep the card, just without the notices
-            logger.debug("[feishu_card2] exec approval notices unavailable: %s", exc)
-            return []
-        return [line for line in candidates if line and line in text]
+        def _patterns(key: str) -> list[re.Pattern[str]]:
+            compiled: list[re.Pattern[str]] = []
+            for locale in ("en", "zh"):
+                parts = re.split(r"(\{[a-z_]+\})", t(key, locale))
+                body = "".join(
+                    (r"\d+" if part == "{total}" else r"[^\n]+?")
+                    if part.startswith("{") and part.endswith("}")
+                    else re.escape(part)
+                    for part in parts
+                )
+                compiled.append(re.compile(f"^{body}$"))
+            return compiled
+
+        cut_patterns = _patterns("approval_truncated_deny_only_notice") + _patterns(
+            "approval_truncated_full_above_notice"
+        )
+        deadline_patterns = _patterns("approval_deadline_notice")
+        smart_patterns = (
+            _patterns("approval_smart_deny_notice") if getattr(prompt, "smart_denied", False) else []
+        )
+
+        notes: list[str] = []
+        seen: set[str] = set()
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line in seen:
+                continue
+            if (
+                any(p.match(line) for p in cut_patterns)
+                or any(p.match(line) for p in deadline_patterns)
+                or (smart_patterns and any(p.match(line) for p in smart_patterns))
+            ):
+                seen.add(line)
+                notes.append(line)
+        return notes
 
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Send standalone Card 2.0 execution approval prompt (never shares active CardKit stream)."""
@@ -2008,7 +2028,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             session_key=session_key,
             request_id=request_id,
             actions=getattr(prompt, "actions", None),
-            notes=self._exec_approval_core_notes(prompt, command),
+            notes=self._exec_approval_core_notes(prompt),
             lang=self.behavior_settings.language,
         )
         meta = dict(getattr(prompt, "metadata", None) or {})

@@ -346,6 +346,7 @@ class CardActionRouter:
         key = req_key or sess_key
         with self._lock:
             if key:
+                self._handled_results.pop(f"approval:{key}", None)
                 self._approvals[key] = (command, cid)
                 self._approvals.move_to_end(key)
                 while len(self._approvals) > self._MAX_APPROVAL_ENTRIES:
@@ -367,6 +368,7 @@ class CardActionRouter:
     ) -> None:
         if clarify_id and message_id:
             with self._lock:
+                self._handled_results.pop(f"clarify:{clarify_id}", None)
                 self._clarify_messages[clarify_id] = (
                     message_id,
                     question,
@@ -555,10 +557,6 @@ class CardActionRouter:
                 toast_type="warning",
             )
 
-        replay = self._handled_result_response("approval", request_id, ctx.chat_id) if admitted else None
-        if replay is not None:
-            return replay
-
         resolved_count = resolve_gateway_approval_card(
             session_key,
             choice,
@@ -572,6 +570,11 @@ class CardActionRouter:
                 if approval_is_list_only(session_key, request_id):
                     return build_callback_response()
                 return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+            # Replay a settled result only when no live approval was resolved; a live request with
+            # a reused ID must never be shadowed by an older cached card.
+            replay = self._handled_result_response("approval", request_id, ctx.chat_id)
+            if replay is not None:
+                return replay
             with self._lock:
                 popped = self._approvals.pop(approval_key, None) if approval_key else None
             saved_cmd = popped[0] if isinstance(popped, tuple) else (popped or "")
@@ -621,10 +624,6 @@ class CardActionRouter:
         if not admitted:
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
 
-        replay = self._handled_result_response("clarify", clarify_id, ctx.chat_id)
-        if replay is not None:
-            return replay
-
         extra = self._adapter_extra()
         refusal = clarify_refusal(
             clarify_id,
@@ -637,6 +636,9 @@ class CardActionRouter:
 
         pending = get_pending(clarify_id)
         if pending is None:
+            replay = self._handled_result_response("clarify", clarify_id, ctx.chat_id)
+            if replay is not None:
+                return replay
             with self._lock:
                 self._clarify_messages.pop(clarify_id, None)
             expired_notice = t("clarify_expired_notice", lang)
