@@ -432,15 +432,18 @@ def _is_progress_overlay_block(
 def _current_session_key() -> str:
     """``HERMES_SESSION_KEY`` bound to the running turn's task context, or ``""`` outside a turn.
 
-    Reads only the turn-local contextvar: the process-wide ``os.environ`` mirror may hold another
-    session's key and must never attribute a card to it.
+    Uses the public ``gateway.session_context.get_session_env`` (Catalog Rule 9). Once a turn
+    binds session vars, core's ``clear_session_vars`` sets the ContextVar to ``""`` (not ``_UNSET``),
+    so ``get_session_env`` returns ``""`` after core clears the turn rather than reading a stale
+    process-wide ``os.environ`` mirror. Only a context that never bound session vars can fall back
+    to ``os.environ`` (legacy CLI single-turn processes, never written by the gateway runner).
     """
     try:
-        from gateway.session_context import bound_session_env
-    except ImportError:  # older cores: no unbound-safe reader, so no ownership checks
+        from gateway.session_context import get_session_env
+    except ImportError:  # older cores without public session context helper: no ownership checks
         return ""
     try:
-        return str(bound_session_env("HERMES_SESSION_KEY") or "").strip()
+        return str(get_session_env("HERMES_SESSION_KEY", "") or "").strip()
     except Exception:  # noqa: BLE001 - ownership is best-effort; never fail a frame over it
         return ""
 
@@ -459,18 +462,26 @@ def _owned_by_other(session: Any, caller_key: str) -> bool:
     return bool(owner) and owner != caller_key
 
 
-def _final_send_belongs_to(session: Any, reply_to: Optional[str], caller_key: str) -> bool:
+def _final_send_belongs_to(session: Any, reply_to: str | None, caller_key: str) -> bool:
     """Whether a final ``adapter.send()`` may be adopted into ``session``'s card.
 
-    The core sends a turn's final with the same reply anchor its stream consumer opened the card
-    with, so the anchor identifies the turn even after the turn's session context is cleared.
-    Without both anchors, fall back to the bound session key.
+    Checks a known caller's session ownership before anchor equality: in a topic group every
+    user shares the thread root anchor (``thread_reply_anchor=True``), so matching ``om_root``
+    must never let one user finish another user's card. Internal/subagent wakes open and send
+    their final with ``reply_to=None``, and core clears ``HERMES_SESSION_KEY`` before
+    ``adapter.send()`` runs — that anchorless pair with ``caller_key == ""`` is their final send.
     """
     card_anchor = str(getattr(session, "reply_to", "") or "").strip()
     send_anchor = str(reply_to or "").strip()
+    if caller_key and _owned_by_other(session, caller_key):
+        return False
     if card_anchor and send_anchor:
         return card_anchor == send_anchor
-    return not _owned_by_other(session, caller_key)
+    if not card_anchor and not send_anchor:
+        return True
+    # Only one side carries an anchor: a bound caller already passed the ownership check above
+    # (owner matches or card is unowned), while an unbound caller may not bridge mismatched anchors.
+    return bool(caller_key) or (not send_anchor and not _owner_session_key(session))
 
 
 def _is_approval_boundary_text(text: str) -> bool:
@@ -3048,11 +3059,21 @@ class CardStreamManager:
         if task is not None and not task.done():
             task.cancel()
 
-    async def _flush_stale_pending_final(self, key: tuple[str, str]) -> None:
+    async def _flush_stale_pending_final(self, key: tuple[str, str], *, caller_key: str | None = None) -> None:
+        stale = self._pending_final_cards.get(key)
+        if stale is None:
+            self._cancel_pending_final_timer(key)
+            return
+        effective_caller = _current_session_key() if caller_key is None else caller_key
+        if _owned_by_other(stale, effective_caller):
+            # Another session's parked card is still waiting for its own final send: leave both
+            # the card and its fallback timer untouched.
+            return
         self._cancel_pending_final_timer(key)
-        stale = self._pending_final_cards.pop(key, None)
-        if stale is not None and stale.state == StreamState.STREAMING:
-            await stale.handle_frame("✅", finalize=True)
+        if self._pending_final_cards.get(key) is stale:
+            self._pending_final_cards.pop(key, None)
+            if stale.state == StreamState.STREAMING:
+                await stale.handle_frame("✅", finalize=True)
 
     def _schedule_pending_final_fallback(
         self,
@@ -3145,23 +3166,48 @@ class CardStreamManager:
             except TypeError:
                 thread_id = thread_id or lookup_thread(reply_to)
         key = self._key(chat_id, thread_id)
+        caller_key = _current_session_key()
+
+        def _lookup_route_session() -> Optional[CardStreamSession]:
+            # For a known ``turn_id`` search the whole route (including concurrent turn-only
+            # cards that never occupied ``_sessions[key]``) so approval resume under a new
+            # ``turn_id`` reclaims its own card and never takes another session's card.
+            if not turn_id:
+                cand = self._sessions.get(key)
+                if cand is not None and caller_key and _owned_by_other(cand, caller_key):
+                    return None
+                return self._claim_session_for_turn(cand, turn_id)
+            candidates = [
+                cand
+                for cand in self._route_sessions(key)
+                if cand.state != StreamState.CLOSED and not (caller_key and _owned_by_other(cand, caller_key))
+            ]
+            candidates.sort(key=lambda cand: bool(caller_key) and _owner_session_key(cand) != caller_key)
+            for cand in candidates:
+                claimed = self._claim_session_for_turn(cand, turn_id)
+                if claimed is not None and claimed.state != StreamState.CLOSED:
+                    return claimed
+            return None
+
         own = (
             self._claim_session_for_turn(self.__dict__.get("_turn_sessions", {}).get(turn_id), turn_id)
             if turn_id
             else None
         )
+        if own is not None and caller_key and _owned_by_other(own, caller_key):
+            own = None
         if own is not None and own.state != StreamState.CLOSED and own.chat_id == chat_id:
             session = own
             if session.thread_id and thread_id != session.thread_id:
                 thread_id = session.thread_id
                 key = self._key(chat_id, thread_id)
         else:
-            session = self._claim_session_for_turn(self._sessions.get(key), turn_id)
+            session = _lookup_route_session()
 
         if session is None or session.state == StreamState.CLOSED:
-            await self._flush_stale_pending_final(key)
+            await self._flush_stale_pending_final(key, caller_key=caller_key)
             # Re-check after await in case a concurrent frame already created a session for this key.
-            session = self._claim_session_for_turn(self._sessions.get(key), turn_id)
+            session = _lookup_route_session()
 
         if session is None or session.state == StreamState.CLOSED:
             if not reply_to:
@@ -3175,8 +3221,8 @@ class CardStreamManager:
                             if new_thread_id:
                                 thread_id = new_thread_id
                                 key = self._key(chat_id, thread_id)
-                                await self._flush_stale_pending_final(key)
-                                existing = self._claim_session_for_turn(self._sessions.get(key), turn_id)
+                                await self._flush_stale_pending_final(key, caller_key=caller_key)
+                                existing = _lookup_route_session()
                                 if existing is not None and existing.state != StreamState.CLOSED:
                                     session = existing
 
@@ -3293,19 +3339,23 @@ class CardStreamManager:
                     if self._sessions.get(key) is session:
                         self._sessions.pop(key, None)
                     self._registry.unregister_stream(session)
-                    if key in self._pending_final_cards and self._pending_final_cards.get(key) is not session:
-                        await self._flush_stale_pending_final(key)
-                    else:
-                        self._cancel_pending_final_timer(key)
-                    self._pending_final_cards[key] = session
-                    self._schedule_pending_final_fallback(key, session)
-                    logger.info(
-                        "[feishu_card2] Parked stream card (%s) for final-send adoption (chat=%s, thread=%s)",
-                        session.card_id,
-                        chat_id,
-                        thread_id or "",
-                    )
-                    return True
+                    slot_owner = self._pending_final_cards.get(key)
+                    if slot_owner is None or slot_owner is session or not _owned_by_other(slot_owner, caller_key):
+                        if slot_owner is not None and slot_owner is not session:
+                            await self._flush_stale_pending_final(key, caller_key=caller_key)
+                        else:
+                            self._cancel_pending_final_timer(key)
+                        self._pending_final_cards[key] = session
+                        self._schedule_pending_final_fallback(key, session)
+                        logger.info(
+                            "[feishu_card2] Parked stream card (%s) for final-send adoption (chat=%s, thread=%s)",
+                            session.card_id,
+                            chat_id,
+                            thread_id or "",
+                        )
+                        return True
+                    # Another session owns the parked slot on this shared route: leave its card
+                    # and timer intact and finalize our card directly below instead of evicting it.
 
         try:
             ok = await session.handle_frame(text, finalize=finalize)
@@ -3391,12 +3441,17 @@ class CardStreamManager:
                 finally:
                     self._registry.unregister_stream(sess)
 
+        def _pop_recent_final_if_eligible() -> None:
+            entry = self._recent_final_cards.get(key)
+            if entry is not None and _eligible(entry[0]):
+                self._recent_final_cards.pop(key, None)
+
         pending = self._pending_final_cards.get(key)
         if pending is not None and _eligible(pending):
             self._cancel_pending_final_timer(key)
             if self._pending_final_cards.get(key) is pending:
                 self._pending_final_cards.pop(key, None)
-            self._recent_final_cards.pop(key, None)
+            _pop_recent_final_if_eligible()
             await pending.interrupt(reason=reason)
 
         session = self._sessions.get(key)
@@ -3405,13 +3460,13 @@ class CardStreamManager:
                 if self._sessions.get(key) is session:
                     self._sessions.pop(key, None)
                 self._drop_turn_session(session)
-                self._recent_final_cards.pop(key, None)
+                _pop_recent_final_if_eligible()
                 try:
                     await session.interrupt(reason=reason)
                 finally:
                     self._registry.unregister_stream(session)
         elif not expected_mid:
-            self._recent_final_cards.pop(key, None)
+            _pop_recent_final_if_eligible()
 
     def has_active_session(self, chat_id: str, thread_id: Optional[str] = None) -> bool:
         return self._find_active_session(chat_id, thread_id) is not None
@@ -3620,7 +3675,7 @@ class CardStreamManager:
         chat_id, _, thread_id = body.partition("|")
         session = self._sessions.get((chat_id, thread_id))
         if _current_session_key():
-            session = self._session_for_virtual_id(virtual_id) or session
+            session = self._session_for_virtual_id(virtual_id)
         if session is not None:
             await session.clear_status_notice()
         return True
