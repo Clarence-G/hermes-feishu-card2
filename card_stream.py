@@ -77,6 +77,7 @@ ERR_CARD_SCHEMA_OR_CONTENT = ERR_CARD_STREAMING_CLOSED  # backward-compatible al
 ERR_SEQUENCE_CONFLICT = 300317
 VIRTUAL_STATUS_MSG_PREFIX = "__feishu_card2_stream_status__:"
 VIRTUAL_PROGRESS_MSG_PREFIX = "__feishu_card2_stream_progress__:"
+VIRTUAL_INTERIM_MSG_PREFIX = "__feishu_card2_stream_interim__:"
 # How long after a stream card finalizes an unflagged Hermes runtime footer send
 # (pre-flag cores) may still be captured into that card's ``footer_note`` slot.
 RECENT_FOOTER_WINDOW_S = 15.0
@@ -614,6 +615,11 @@ class CardStreamSession:
         self._had_background_subagent: bool = False
         self._seen_terminal_tool: bool = False
         self._status_notice: str = ""
+        # Completed unstreamed assistant commentary (core `_interim_send` prose) is buffered
+        # here in order and composed ahead of the live native-stream tail on every non-final
+        # `md_body` write; `finalize=True` clears it and installs the authoritative answer.
+        self._interim_body_parts: list[str] = []
+        self._stream_tail_text: str = ""
         self._footer_note: str = ""
         # Footer stats (grey one-line turn summary, HFC/HLS style): computed at finalize
         # from the session's own clock and tool timeline; ``_gateway_footer`` holds the
@@ -654,7 +660,11 @@ class CardStreamSession:
     def _current_raw_segment(self) -> str:
         tail = self.full_text[self.segment_start_offset :]
         if self._carry_prefix:
-            return f"{self._carry_prefix}{tail}"
+            tail = f"{self._carry_prefix}{tail}"
+        # Interim commentary is composed only at render time on the first card; keeping
+        # ``full_text`` pure stream text preserves rollover offset/prefix accounting.
+        if self._interim_body_parts and self.segment_start_offset == 0:
+            return self._compose_interim_body(tail)
         return tail
 
     def _format_hidden_tools_line(self, count: int) -> str:
@@ -1159,8 +1169,22 @@ class CardStreamSession:
             if old_idx in old_to_new
         }
 
+    def _compose_interim_body(self, stream_text: str) -> str:
+        """Ordered interim commentary followed by the live native-stream tail (exact-match deduped)."""
+        tail = (stream_text or "").strip()
+        parts = [p for p in self._interim_body_parts if p.strip() and p.strip() != tail]
+        if tail:
+            parts.append(tail)
+        return "\n\n".join(parts)
+
     def _update_full_text(self, clean_text: str, *, finalize: bool) -> None:
         """Update cumulative ``full_text``, handling post-rollover replacement/shorter text safely."""
+        if finalize:
+            # Authoritative final answer replaces any interim commentary shown during tools.
+            self._interim_body_parts = []
+            self._stream_tail_text = ""
+        else:
+            self._stream_tail_text = clean_text or ""
         if self.segment_start_offset > 0:
             prefix_probe = self.full_text[: min(64, self.segment_start_offset)]
             if len(clean_text) < self.segment_start_offset or (
@@ -1175,6 +1199,48 @@ class CardStreamSession:
                 self.full_text = clean_text
                 return
         self.full_text = clean_text
+
+    async def append_interim_body(self, text: str) -> bool:
+        """Append completed unstreamed assistant commentary to the live ``md_body``.
+
+        Returns False when no live card can accept it (caller falls back to a real send),
+        including after a rollover where prepending interim parts would corrupt offsets.
+        """
+        if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC} or self.segment_start_offset > 0:
+            return False
+        self._touch_activity()
+        clean = _strip_stream_cursor(text or "").strip()
+        if not clean:
+            return True
+        if clean in self._interim_body_parts or clean == (self._stream_tail_text or "").strip():
+            return True
+        async with self._card_lock:
+            if self.state == StreamState.IDLE:
+                created = await self._create_initial_card()
+                if not created:
+                    return False
+            # Re-check after awaiting card creation: a concurrent finalize/interrupt may have
+            # moved the session out of STREAMING (never overwrite a final answer with interim text).
+            if self.state != StreamState.STREAMING or self.segment_start_offset > 0:
+                return False
+            if clean in self._interim_body_parts or clean == (self._stream_tail_text or "").strip():
+                return True
+            self._interim_body_parts.append(clean)
+        if not self._current_raw_segment().strip():
+            return True
+
+        now = time.monotonic()
+        cooldown_remaining_s = self._rate_limit_until - now
+        if cooldown_remaining_s > 0:
+            self._schedule_body_flush(max(0.05, cooldown_remaining_s))
+            return True
+        elapsed_ms = (now - self._last_body_flush_at) * 1000.0
+        if self.throttle_ms <= 0 or elapsed_ms >= self.throttle_ms:
+            self._cancel_body_timer()
+            await self._flush_body_once()
+            return True
+        self._schedule_body_flush((self.throttle_ms - elapsed_ms) / 1000.0)
+        return True
 
     async def handle_frame(self, text: str, *, finalize: bool = False) -> bool:
         """Process one ``send_stream_frame`` invocation from GatewayStreamConsumer.
@@ -1210,14 +1276,25 @@ class CardStreamSession:
                             return True
             else:
                 self._cancel_timers()
-                if clean_text.strip() in {"", "✅"}:
-                    # Neither thinking/tools nor real text ever arrived: emit nothing so
-                    # Gateway run_turn delivers the single authoritative answer cleanly.
-                    self.state = StreamState.CLOSED
-                    return True
-                self.full_text = clean_text
-                self.state = StreamState.FALLBACK_STATIC
-                return await self._finalize_stream()
+                fallback_finalize = False
+                async with self._card_lock:
+                    if self.state == StreamState.IDLE:
+                        if clean_text.strip() in {"", "✅"}:
+                            # Neither thinking/tools nor real text ever arrived: emit nothing so
+                            # Gateway run_turn delivers the single authoritative answer cleanly.
+                            self._interim_body_parts = []
+                            self._stream_tail_text = ""
+                            self.state = StreamState.CLOSED
+                            return True
+                        self._interim_body_parts = []
+                        self._stream_tail_text = ""
+                        self.full_text = clean_text
+                        self.state = StreamState.FALLBACK_STATIC
+                        fallback_finalize = True
+                if fallback_finalize:
+                    return await self._finalize_stream()
+                # A concurrent append_interim_body() created the card while we waited for the
+                # lock: fall through so the finalize path below still closes with the final answer.
 
         if self.state == StreamState.FALLBACK_STATIC:
             if clean_text and not (finalize and clean_text.strip() == "✅" and self.full_text.strip()):
@@ -1230,6 +1307,10 @@ class CardStreamSession:
         if finalize:
             self._cancel_timers()
             if clean_text.strip() == "✅":
+                # Empty terminal frame (e.g. pure MEDIA: reply): do not leave interim
+                # commentary as the closed card's body.
+                self._interim_body_parts = []
+                self._stream_tail_text = ""
                 if not self.full_text.strip() and (
                     self._tool_entries or self.thinking_text.strip() or self.card_id
                 ):
@@ -1610,6 +1691,10 @@ class CardStreamSession:
         if self._interrupted:
             # Message was already sent; keep card_id set so interrupt() (waiting on _card_lock) closes it cleanly.
             return True
+        if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+            # A concurrent finalize/interrupt already settled this session while the card was
+            # being created; never resurrect it into STREAMING.
+            return False
         self.state = StreamState.STREAMING
         return True
 
@@ -1873,13 +1958,21 @@ class CardStreamSession:
             tool_prefix_len=tool_snap,
         )
 
-        if effective_cut > len(self._carry_prefix):
-            consumed_from_full = effective_cut - len(self._carry_prefix)
-        elif skip_head_write or effective_cut == 0:
+        interim_prefix_len = 0
+        if self.segment_start_offset == 0 and self._interim_body_parts:
+            # ``raw_seg`` had interim commentary prepended for rendering; those characters are
+            # not part of ``full_text`` and must never advance ``segment_start_offset``.
+            interim_prefix_len = max(0, len(raw_seg) - len(self.full_text) - len(self._carry_prefix))
+        if effective_cut > len(self._carry_prefix) + interim_prefix_len:
+            consumed_from_full = effective_cut - len(self._carry_prefix) - interim_prefix_len
+        elif skip_head_write or effective_cut == 0 or interim_prefix_len:
             consumed_from_full = 0
         else:
             consumed_from_full = 1
         self.segment_start_offset = min(len(self.full_text), self.segment_start_offset + consumed_from_full)
+        if interim_prefix_len and consumed_from_full > 0:
+            # Interim commentary was rendered on the card we just closed; never recompose it.
+            self._interim_body_parts = []
         self._carry_prefix = effective_carry
         self._part_index += 1
 
@@ -3707,21 +3800,25 @@ class CardStreamManager:
         self,
         chat_id: str,
         thread_id: Optional[str] = None,
+        *,
+        predicate: Optional[Callable[[CardStreamSession], bool]] = None,
     ) -> Optional[CardStreamSession]:
         """Return the caller's active stream session for the exact ``(chat_id, thread_id)`` scope.
 
         Inside a turn (bound ``HERMES_SESSION_KEY``) only that session's card, or an unowned one,
         qualifies, so heartbeats and footers never land on a concurrent user's card. Unbound
-        callers keep the route-slot behaviour.
+        callers keep the route-slot behaviour. ``predicate`` defaults to the panel status-slot
+        gate; body-level callers pass a state-only predicate so disabled panels don't mute them.
         """
+        accepts = predicate or (lambda s: s.can_accept_status_notice())
         key = self._key(chat_id, thread_id)
         caller_key = _current_session_key()
         if not caller_key:
             session = self._sessions.get(key)
-            if session is not None and session.can_accept_status_notice():
+            if session is not None and accepts(session):
                 return session
             return None
-        candidates = [s for s in self._route_sessions(key) if s.can_accept_status_notice()]
+        candidates = [s for s in self._route_sessions(key) if accepts(s)]
         for sess in candidates:
             if _owner_session_key(sess) == caller_key:
                 return sess
@@ -3735,6 +3832,29 @@ class CardStreamManager:
         body = virtual_id[len(VIRTUAL_STATUS_MSG_PREFIX) :]
         chat_id, _, thread_id = body.partition("|")
         return self._find_active_session(chat_id, thread_id or None)
+
+    async def append_interim_body(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        thread_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Fold completed interim assistant prose into the active card's live ``md_body``."""
+        session = self._find_active_session(
+            chat_id,
+            thread_id,
+            predicate=lambda s: (
+                s.state in {StreamState.IDLE, StreamState.CREATING, StreamState.STREAMING}
+                and s.segment_start_offset == 0
+            ),
+        )
+        if session is None:
+            return None
+        self._touch_registry_session(session)
+        if await session.append_interim_body(text):
+            return f"{VIRTUAL_INTERIM_MSG_PREFIX}{session.chat_id}|{session.thread_id or ''}"
+        return None
 
     async def update_status_notice(
         self,

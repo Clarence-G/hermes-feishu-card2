@@ -53,6 +53,7 @@ from .card_builder import (
 )
 from .card_stream import (
     CardStreamManager,
+    VIRTUAL_INTERIM_MSG_PREFIX,
     VIRTUAL_PROGRESS_MSG_PREFIX,
     VIRTUAL_STATUS_MSG_PREFIX,
     _is_progress_overlay_block,
@@ -1179,6 +1180,25 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if virtual_id:
                 return SendResult(success=True, message_id=virtual_id)
         if (
+            meta.get("_interim_send")
+            and not meta.get("expect_edits")
+            and not meta.get("is_approval_prompt")
+            and not meta.get("non_conversational")
+            and not meta.get("_skip_adopt")
+            and not isinstance(explicit_card, str)
+            and not meta.get("notify")
+            and not meta.get("title")
+            and not meta.get("template")
+            and (content or "").strip()
+        ):
+            interim_id = await self._stream_manager.append_interim_body(
+                chat_id,
+                content or "",
+                thread_id=thread_id,
+            )
+            if interim_id:
+                return SendResult(success=True, message_id=interim_id)
+        if (
             not isinstance(explicit_card, str)
             and self.behavior_settings.show_tool_timeline
             and self._stream_manager.has_active_session(chat_id, thread_id=thread_id)
@@ -1326,6 +1346,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return SendResult(success=False, error="message_id is required")
         if message_id.startswith(VIRTUAL_PROGRESS_MSG_PREFIX):
             return SendResult(success=True, message_id=message_id)
+        if message_id.startswith(VIRTUAL_INTERIM_MSG_PREFIX):
+            # Interim prose lives in the card's md_body and is replaced at finalize; never edit into it.
+            return SendResult(success=False, error="Virtual interim body slot is not editable")
         if message_id.startswith(VIRTUAL_STATUS_MSG_PREFIX):
             ok = await self._stream_manager.update_status_notice_by_virtual_id(
                 message_id,
@@ -1374,6 +1397,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return False
         if message_id.startswith(VIRTUAL_PROGRESS_MSG_PREFIX):
             return True
+        if message_id.startswith(VIRTUAL_INTERIM_MSG_PREFIX):
+            # Interim prose lives in the card's md_body; there is no standalone message to delete.
+            return False
         if message_id.startswith(VIRTUAL_STATUS_MSG_PREFIX):
             return await self._stream_manager.clear_status_notice_by_virtual_id(message_id)
         if self.transport is None:
