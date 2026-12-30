@@ -83,6 +83,8 @@ VIRTUAL_INTERIM_MSG_PREFIX = "__feishu_card2_stream_interim__:"
 RECENT_FOOTER_WINDOW_S = 15.0
 _MAX_RECENT_FINAL_CARDS = 256
 _MAX_STORED_THINKING_CHARS = 128 * 1024
+_MAX_INTERIM_BODY_PARTS = 64
+_MAX_INTERIM_BODY_CHARS = 64 * 1024
 _MAX_ROLLOVER_DEPTH = 12
 _SESSION_IDLE_TTL_S = 30 * 60.0
 
@@ -1214,6 +1216,13 @@ class CardStreamSession:
             return True
         if clean in self._interim_body_parts or clean == (self._stream_tail_text or "").strip():
             return True
+        if (
+            len(self._interim_body_parts) >= _MAX_INTERIM_BODY_PARTS
+            or sum(len(p) for p in self._interim_body_parts) + len(clean) > _MAX_INTERIM_BODY_CHARS
+        ):
+            # Cap accumulated interim prose so narration-heavy turns cannot grow md_body
+            # without bound; caller falls back to a standalone send instead of dropping text.
+            return False
         async with self._card_lock:
             if self.state == StreamState.IDLE:
                 created = await self._create_initial_card()
@@ -1225,6 +1234,11 @@ class CardStreamSession:
                 return False
             if clean in self._interim_body_parts or clean == (self._stream_tail_text or "").strip():
                 return True
+            if (
+                len(self._interim_body_parts) >= _MAX_INTERIM_BODY_PARTS
+                or sum(len(p) for p in self._interim_body_parts) + len(clean) > _MAX_INTERIM_BODY_CHARS
+            ):
+                return False
             self._interim_body_parts.append(clean)
         if not self._current_raw_segment().strip():
             return True
@@ -1306,13 +1320,17 @@ class CardStreamSession:
 
         if finalize:
             self._cancel_timers()
-            if clean_text.strip() == "✅":
+            stripped_final = clean_text.strip()
+            if stripped_final in {"", "✅"}:
                 # Empty terminal frame (e.g. pure MEDIA: reply): do not leave interim
                 # commentary as the closed card's body.
+                had_interim = bool(self._interim_body_parts)
                 self._interim_body_parts = []
                 self._stream_tail_text = ""
-                if not self.full_text.strip() and (
-                    self._tool_entries or self.thinking_text.strip() or self.card_id
+                if (
+                    (stripped_final == "✅" or had_interim)
+                    and not self.full_text.strip()
+                    and (self._tool_entries or self.thinking_text.strip() or self.card_id)
                 ):
                     self.full_text = t("stream_completed_body", self.language)
             elif clean_text:
@@ -1970,8 +1988,10 @@ class CardStreamSession:
         else:
             consumed_from_full = 1
         self.segment_start_offset = min(len(self.full_text), self.segment_start_offset + consumed_from_full)
-        if interim_prefix_len and consumed_from_full > 0:
-            # Interim commentary was rendered on the card we just closed; never recompose it.
+        if interim_prefix_len > 0:
+            # Interim commentary was composed onto the card we just closed; never recompose it
+            # on the continuation card — even when the prefix alone exhausted the budget
+            # (consumed_from_full == 0), which would otherwise loop until _MAX_ROLLOVER_DEPTH.
             self._interim_body_parts = []
         self._carry_prefix = effective_carry
         self._part_index += 1

@@ -747,7 +747,17 @@ class CardActionRouter:
                 toast_type="info",
             )
 
-        if mode == "multi_form":
+        if mode == "single_custom_form":
+            form = ctx.form_value or {}
+            custom = str(form.get("clarify_custom_text") or "").strip()
+            if not custom:
+                return build_callback_response(
+                    toast_text=t("clarify_custom_empty_toast", lang),
+                    toast_type="warning",
+                )
+            answer = custom
+            display_answer = custom
+        elif mode == "multi_form":
             form = ctx.form_value or {}
             selected = form.get("clarify_choices")
             custom = str(form.get("clarify_custom_text") or "").strip()

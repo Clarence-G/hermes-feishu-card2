@@ -296,6 +296,18 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Other (Custom Reply)",
         "zh": "其他（自定义回复）",
     },
+    "clarify_single_custom_placeholder": {
+        "en": "Type your custom reply…",
+        "zh": "输入自定义回复…",
+    },
+    "clarify_send_custom_button": {
+        "en": "Send Custom Reply",
+        "zh": "发送自定义回复",
+    },
+    "clarify_custom_empty_toast": {
+        "en": "Please enter a custom reply first.",
+        "zh": "请先输入自定义回复内容",
+    },
     "clarify_question_label": {
         "en": "**Question:**",
         "zh": "**问题：**",

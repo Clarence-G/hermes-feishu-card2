@@ -1180,25 +1180,6 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if virtual_id:
                 return SendResult(success=True, message_id=virtual_id)
         if (
-            meta.get("_interim_send")
-            and not meta.get("expect_edits")
-            and not meta.get("is_approval_prompt")
-            and not meta.get("non_conversational")
-            and not meta.get("_skip_adopt")
-            and not isinstance(explicit_card, str)
-            and not meta.get("notify")
-            and not meta.get("title")
-            and not meta.get("template")
-            and (content or "").strip()
-        ):
-            interim_id = await self._stream_manager.append_interim_body(
-                chat_id,
-                content or "",
-                thread_id=thread_id,
-            )
-            if interim_id:
-                return SendResult(success=True, message_id=interim_id)
-        if (
             not isinstance(explicit_card, str)
             and self.behavior_settings.show_tool_timeline
             and self._stream_manager.has_active_session(chat_id, thread_id=thread_id)
@@ -1217,6 +1198,25 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 success=True,
                 message_id=f"{VIRTUAL_PROGRESS_MSG_PREFIX}{chat_id}|{thread_id or ''}",
             )
+        if (
+            meta.get("_interim_send")
+            and not meta.get("expect_edits")
+            and not meta.get("is_approval_prompt")
+            and not meta.get("non_conversational")
+            and not meta.get("_skip_adopt")
+            and not isinstance(explicit_card, str)
+            and not meta.get("notify")
+            and not meta.get("title")
+            and not meta.get("template")
+            and (content or "").strip()
+        ):
+            interim_id = await self._stream_manager.append_interim_body(
+                chat_id,
+                content or "",
+                thread_id=thread_id,
+            )
+            if interim_id:
+                return SendResult(success=True, message_id=interim_id)
         if (
             not isinstance(explicit_card, str)
             and not meta.get("_interim_send")

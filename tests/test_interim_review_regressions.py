@@ -11,7 +11,11 @@ import test_adapter_e2e_mock as _e2e  # noqa: E402
 
 from gateway.config import PlatformConfig  # noqa: E402
 from hermes_feishu_card2.adapter import FeishuCard2Adapter  # noqa: E402
-from hermes_feishu_card2.card_stream import StreamState, VIRTUAL_INTERIM_MSG_PREFIX  # noqa: E402
+from hermes_feishu_card2.card_stream import (  # noqa: E402
+    StreamState,
+    VIRTUAL_INTERIM_MSG_PREFIX,
+    VIRTUAL_PROGRESS_MSG_PREFIX,
+)
 
 MockE2ETransport = _e2e.MockE2ETransport
 clear_hermes_session_env = _e2e.clear_hermes_session_env
@@ -228,6 +232,80 @@ class TestInterimReviewRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(
                 await _wait_until(lambda: any(w.startswith("好的\n\n好的，我现在开始检查日志文件") for w in _md_body_writes(tr)))
             )
+        finally:
+            await adapter.disconnect()
+
+    async def test_rev1_interim_progress_overlay_suppressed_not_folded(self):
+        """Progress overlay with _interim_send=True must hit VIRTUAL_PROGRESS_MSG_PREFIX, not md_body."""
+        adapter, tr = self._make_adapter("oc_rev1")
+        await adapter.connect()
+        try:
+            await adapter.send_stream_frame("正在检索", finalize=False, chat_id="oc_rev1", reply_to="om_rev1")
+            sess = adapter._stream_manager._find_active_session("oc_rev1", None)
+            self.assertIsNotNone(sess)
+            overlay = "🔍 web_search\n```\nkimi card2\n```"
+            r = await adapter.send("oc_rev1", overlay, metadata={"_interim_send": True})
+            self.assertTrue(r.success)
+            self.assertTrue(str(r.message_id).startswith(VIRTUAL_PROGRESS_MSG_PREFIX))
+            self.assertEqual(sess._interim_body_parts, [], "progress overlay must never enter interim md_body")
+        finally:
+            await adapter.disconnect()
+
+    async def test_rev2_oversized_interim_prefix_rollover_no_loop(self):
+        """Interim prefix alone exceeding budget must clear parts at rollover, not loop to fallback."""
+        adapter, tr = self._make_adapter("oc_rev2")
+        await adapter.connect()
+        try:
+            await adapter.send_stream_frame("短正文", finalize=False, chat_id="oc_rev2", reply_to="om_rev2")
+            sess = adapter._stream_manager._find_active_session("oc_rev2", None)
+            self.assertIsNotNone(sess)
+            # Under _MAX_INTERIM_BODY_CHARS so folding accepts it, but > max_card_bytes in UTF-8.
+            r = await adapter.send("oc_rev2", "中" * 20000, metadata={"_interim_send": True})
+            self.assertTrue(str(r.message_id).startswith(VIRTUAL_INTERIM_MSG_PREFIX))
+            self.assertEqual(sess.segment_start_offset, 0)
+            self.assertTrue(await _wait_until(lambda: len(_card_creates(tr)) >= 2, timeout_s=3.0))
+            await asyncio.sleep(0.2)
+            self.assertEqual(sess._interim_body_parts, [], "oversized interim prefix must be cleared on rollover")
+            self.assertNotEqual(sess.state, StreamState.FALLBACK_STATIC)
+            self.assertLessEqual(len(_card_creates(tr)), 2)
+        finally:
+            await adapter.disconnect()
+
+    async def test_rev2b_interim_cap_falls_back_to_standalone(self):
+        """Once the accumulated interim cap is reached, further commentary sends standalone."""
+        adapter, tr = self._make_adapter("oc_rev2b")
+        await adapter.connect()
+        try:
+            await adapter.send_stream_frame("执行中", finalize=False, chat_id="oc_rev2b", reply_to="om_rev2b")
+            sess = adapter._stream_manager._find_active_session("oc_rev2b", None)
+            self.assertIsNotNone(sess)
+            r1 = await adapter.send("oc_rev2b", "第一段", metadata={"_interim_send": True})
+            self.assertTrue(str(r1.message_id).startswith(VIRTUAL_INTERIM_MSG_PREFIX))
+            sess._interim_body_parts = [f"part-{i}" for i in range(64)]
+            before = len(_im_sends(tr))
+            r2 = await adapter.send("oc_rev2b", "超出上限的口述", metadata={"_interim_send": True})
+            self.assertTrue(r2.success)
+            self.assertFalse(str(r2.message_id).startswith(VIRTUAL_INTERIM_MSG_PREFIX))
+            self.assertGreater(len(_im_sends(tr)), before, "capped interim must deliver standalone, never drop")
+            self.assertEqual(len(sess._interim_body_parts), 64)
+        finally:
+            await adapter.disconnect()
+
+    async def test_rev3_empty_finalize_clears_interim(self):
+        """handle_frame('', finalize=True) must clear interim parts just like '✅'."""
+        adapter, tr = self._make_adapter("oc_rev3")
+        await adapter.connect()
+        try:
+            await adapter.send_stream_frame("", finalize=False, chat_id="oc_rev3", reply_to="om_rev3")
+            await adapter.send("oc_rev3", "先看一下配置", metadata={"_interim_send": True})
+            sess = adapter._stream_manager._find_active_session("oc_rev3", None)
+            self.assertIsNotNone(sess)
+            self.assertEqual(sess._interim_body_parts, ["先看一下配置"])
+            await adapter.send_stream_frame("", finalize=True, chat_id="oc_rev3")
+            self.assertEqual(sess._interim_body_parts, [])
+            writes = _md_body_writes(tr)
+            if writes:
+                self.assertNotIn("先看一下配置", writes[-1])
         finally:
             await adapter.disconnect()
 
