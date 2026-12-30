@@ -2407,6 +2407,7 @@ class CardStreamSession:
                 else:
                     res = await self._send_card_reference(card_json)
                     sent_ok = res.ok
+                    partial_attempted = False
                     if not sent_ok and getattr(res, "code", None) in _SIMPLIFIED_RETRY_CODES:
                         # Retry once with simplified card(s) (tables -> aligned code blocks, no
                         # mentions/tags) before plain text; re-split because table->code padding
@@ -2437,7 +2438,10 @@ class CardStreamSession:
                                     break
                                 delivered += 1
                             if not sent_ok and delivered > 0:
-                                # Partial delivery: send only the unsent remainder as text.
+                                # Partial delivery: send only the unsent remainder as text and
+                                # never fall through to the full-chunk text fallback (which
+                                # would duplicate already-delivered sub-chunks).
+                                partial_attempted = True
                                 remainder = "\n\n".join(sub_chunks[delivered:])
                                 rem_res = await self._send_card_reference(
                                     json.dumps({"text": remainder}, ensure_ascii=False),
@@ -2449,7 +2453,7 @@ class CardStreamSession:
                                     "[feishu_card2] Fallback static card rejected (code=%s); delivered simplified card",
                                     getattr(res, "code", None),
                                 )
-                    if not sent_ok:
+                    if not sent_ok and not partial_attempted:
                         text_res = await self._send_card_reference(
                             json.dumps({"text": chunk}, ensure_ascii=False),
                             msg_type="text",

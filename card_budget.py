@@ -473,7 +473,9 @@ def neutralize_invalid_user_tags(text: str, *, allow_mentions: bool = True) -> s
     Runs on the whole string including code spans because CardKit validates user resources even
     inside backticked text. Valid ids (``ou_`` + 32 lowercase hex) pass through when
     ``allow_mentions`` is True; invalid openers (and their matching or stray closers) are
-    rewritten with full-width brackets. Single linear pass with an opener stack.
+    rewritten with full-width brackets. Single linear pass with an opener stack. If ``text``
+    contains NUL bytes the catch-all disables stashing and full-widths every ``<at``/``<person``
+    opener (fail-closed, matching ``escape_lark_tag_openers``).
     """
     if not text or "<" not in text:
         return text
@@ -502,7 +504,11 @@ def neutralize_invalid_user_tags(text: str, *, allow_mentions: bool = True) -> s
     # Catch over-long / malformed user-tag openers that exceeded the bounded regex above:
     # stash trusted openers, full-width any remaining <at / <person opener. Closers need no
     # catch-all because the stack pass above already neutralized every stray/mismatched closer.
-    if "\x00" not in result and re.search(r"<(?:at|person)(?=[\s>])", result, re.IGNORECASE):
+    # NUL bytes disable stashing and fall back to unconditional neutralization (fail-closed).
+    _remaining_open = r"<(?=(?:at|person)(?=[\s>]))"
+    if "\x00" in result:
+        result = re.sub(_remaining_open, "＜", result, flags=re.IGNORECASE)
+    elif re.search(r"<(?:at|person)(?=[\s>])", result, re.IGNORECASE):
         stashed: list[str] = []
 
         def _stash(m: "re.Match[str]") -> str:
@@ -513,7 +519,7 @@ def neutralize_invalid_user_tags(text: str, *, allow_mentions: bool = True) -> s
             lambda m: _stash(m) if (allow_mentions and _is_trusted_mention_token(m.group("id"))) else m.group(0),
             result,
         )
-        tmp = re.sub(r"<(?=(?:at|person)(?=[\s>]))", "＜", tmp, flags=re.IGNORECASE)
+        tmp = re.sub(_remaining_open, "＜", tmp, flags=re.IGNORECASE)
         result = re.sub(r"\x00(\d+)\x00", lambda m: stashed[int(m.group(1))], tmp)
     return result
 
