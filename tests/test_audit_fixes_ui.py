@@ -706,7 +706,7 @@ class TestCardBuilderBudgetSanitizationAndI18n(unittest.TestCase):
         vc_md = vc["body"]["elements"][0]["content"]
         self.assertNotIn("[here](https://evil.example)", vc_md)
         self.assertNotIn("<font color='red'>", vc_md)
-        self.assertIn("&lt;font color='red'&gt;", vc_md)
+        self.assertNotIn("&lt;", vc_md)
         self.assertNotIn("evil.com`\n", vc_md)
 
         vc_res = build_vault_code_resolved_card(site="evil.com`\nnext", accepted=True)

@@ -15,10 +15,12 @@ from typing import Any, Awaitable, Callable, Optional
 from .card_budget import (
     _active_table_header_at,
     _open_fence_state_at,
+    downgrade_invalid_image_refs,
     find_markdown_split_point,
     measure_card_envelope_bytes,
     measure_cardkit_create_bytes,
     prepare_card_markdown,
+    sanitize_untrusted_prose,
     split_markdown_for_cards,
 )
 from .card_builder import (
@@ -75,6 +77,8 @@ ERR_BODY_TOO_LARGE = 200860
 ERR_CARD_STREAMING_CLOSED = 300309
 ERR_CARD_SCHEMA_OR_CONTENT = ERR_CARD_STREAMING_CLOSED  # backward-compatible alias
 ERR_SEQUENCE_CONFLICT = 300317
+# Format/schema rejections where a simplified (no-table, no-mention) card retry is worthwhile.
+_SIMPLIFIED_RETRY_CODES = frozenset({230099, 200570, 100290, 11310, 200860})
 VIRTUAL_STATUS_MSG_PREFIX = "__feishu_card2_stream_status__:"
 VIRTUAL_PROGRESS_MSG_PREFIX = "__feishu_card2_stream_progress__:"
 VIRTUAL_INTERIM_MSG_PREFIX = "__feishu_card2_stream_interim__:"
@@ -528,6 +532,105 @@ def _strip_tool_progress_overlay(
     return text
 
 
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+_PROTECTED_SPAN_RE = re.compile(
+    r"(`+)(?:(?!\1).){0,2000}?\1|!?\[[^\]\n]{0,512}\]\([^)\n]{0,1024}\)|<at\b[^>]{0,256}>[\s\S]{0,256}?</at>",
+    re.IGNORECASE,
+)
+_AT_MENTION_RE = re.compile(r"(^|(?<=[\s\*_~|,.!?;:，。！？、；：（(【《\"'“”‘’\u4e00-\u9fff\u3400-\u4dbf]))@([^\s@<>`]{2,64})")
+_AT_BOUNDARY_CHARS = set("，。！？、；：,.!?;:（(【《）)】]》>\"'“”‘’*_~|/\\-—–…")
+_OU_ID_RE = re.compile(r"ou_[A-Za-z0-9]{1,64}")
+_AT_TAG_STRIP_RE = re.compile(r"<at\b[^>]*>([\s\S]*?)</at>", re.IGNORECASE)
+# Control chars (except \t\n\r) are stripped at ingress/render (NUL etc. can break JSON/tag parsing).
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_PLUGIN_CHIP_ROW_RE = re.compile(r"[^\S\n]*(?:<text_tag[^>]*>[^<\n]*</text_tag>[^\n]*)+\n?")
+
+
+def _rewrite_mentions_in_plain(seg: str, resolver: Callable[[str], Optional[str]], budget: list[int]) -> str:
+    def _repl(m: "re.Match[str]") -> str:
+        if budget[0] <= 0:
+            return m.group(0)
+        lead, run = m.group(1) or "", m.group(2)
+        # Only accept the whole run or a prefix ending right before a boundary punctuation char,
+        # so "@CoCo2.0" is never split into "@CoCo" + "2.0".
+        cuts = [idx for idx, ch in enumerate(run) if ch in _AT_BOUNDARY_CHARS and idx >= 2]
+        candidates = [run] + [run[:idx] for idx in reversed(cuts)]
+        for name in candidates[:8]:
+            if budget[0] <= 0:
+                return m.group(0)
+            budget[0] -= 1
+            try:
+                oid = resolver(name)
+            except Exception:  # noqa: BLE001 - rendering must never fail on lookup errors
+                oid = None
+            if oid and _OU_ID_RE.fullmatch(str(oid)):
+                return f"{lead}<at id={oid}></at>{run[len(name):]}"
+        return m.group(0)
+
+    return _AT_MENTION_RE.sub(_repl, seg)
+
+
+def rewrite_at_mentions(text: str, resolver: Optional[Callable[[str], Optional[str]]]) -> str:
+    """Rewrite ``@DisplayName`` in card markdown into Card 2.0 ``<at id=ou_...></at>`` tags.
+
+    Safety: skips fenced code blocks (including an unclosed fence during streaming), inline code
+    spans of any backtick length, Markdown links/images, and existing ``<at>...</at>`` spans;
+    ignores emails/handles; only rewrites names ``resolver`` maps to a valid ``ou_`` id.
+    """
+    if not text or "@" not in text or not callable(resolver):
+        return text
+    budget = [256]
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in text.split("\n"):
+        stripped = line.lstrip()
+        m_fence = _FENCE_OPEN_RE.match(stripped)
+        if in_fence:
+            out_lines.append(line)
+            if m_fence and m_fence.group(1)[0] == fence_char and len(m_fence.group(1)) >= fence_len and not m_fence.group(2).strip():
+                in_fence = False
+            continue
+        if m_fence and not (m_fence.group(1)[0] == "`" and "`" in m_fence.group(2)):
+            in_fence = True
+            fence_char = m_fence.group(1)[0]
+            fence_len = len(m_fence.group(1))
+            out_lines.append(line)
+            continue
+        # Within a non-code line, rewrite only the gaps outside inline code, links/images, and
+        # existing <at>...</at> spans.
+        rebuilt: list[str] = []
+        pos = 0
+        for m in _PROTECTED_SPAN_RE.finditer(line):
+            rebuilt.append(_rewrite_mentions_in_plain(line[pos:m.start()], resolver, budget))
+            rebuilt.append(m.group(0))
+            pos = m.end()
+        rebuilt.append(_rewrite_mentions_in_plain(line[pos:], resolver, budget))
+        out_lines.append("".join(rebuilt))
+    return "\n".join(out_lines)
+
+
+def _make_throttled_mention_resolver(
+    snapshot_factory: Optional[Callable[[], Callable[[str], Optional[str]]]],
+    *,
+    refresh_s: float = 1.0,
+) -> Optional[Callable[[str], Optional[str]]]:
+    """Wrap ``adapter.mention_snapshot`` so repeated probes within ``refresh_s`` reuse one O(1) table."""
+    if not callable(snapshot_factory):
+        return None
+    state: dict[str, Any] = {"at": 0.0, "fn": None}
+
+    def _lookup(name: str) -> Optional[str]:
+        now = time.monotonic()
+        if state["fn"] is None or (now - state["at"]) >= refresh_s:
+            state["fn"] = snapshot_factory()
+            state["at"] = now
+        return state["fn"](name)
+
+    return _lookup
+
+
 class CardStreamSession:
     """Manages one logical streaming reply (spanning 1+ CardKit cards on rollover)."""
 
@@ -561,7 +664,9 @@ class CardStreamSession:
         loop: Optional[asyncio.AbstractEventLoop] = None,
         completion_notify: bool = False,
         completion_notify_min_seconds: int = 0,
+        mention_resolver: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
+        self.mention_resolver = mention_resolver
         self.transport = transport
         self.chat_id = chat_id
         self.reply_to = reply_to
@@ -668,6 +773,25 @@ class CardStreamSession:
         if self._interim_body_parts and self.segment_start_offset == 0:
             return self._compose_interim_body(tail)
         return tail
+
+    @staticmethod
+    def _strip_control_chars(text: str) -> str:
+        return _CONTROL_CHARS_RE.sub("", text or "")
+
+    def _render_prose(self, text: str, *, escape_tags: bool = False) -> str:
+        cleaned = self._strip_control_chars(text)
+        # Mentions are neutralized during untrusted-prose sanitization; only resolver-validated
+        # ``@Name`` rewrites inject mention tags afterwards (never model-forged markup).
+        cleaned = sanitize_untrusted_prose(cleaned, allow_mentions=False)
+        return rewrite_at_mentions(prepare_card_markdown(cleaned, escape_tags=escape_tags), self.mention_resolver)
+
+    def _render_body(self, raw: str) -> str:
+        """Single choke point for outbound body markdown (budget probes, split sizing, writes)."""
+        return self._render_prose(raw, escape_tags=False)
+
+    def _render_body_static(self, raw: str) -> str:
+        """Static-fallback variant (escape_tags=True)."""
+        return self._render_prose(raw, escape_tags=True)
 
     def _format_hidden_tools_line(self, count: int) -> str:
         if count == 1:
@@ -783,7 +907,9 @@ class CardStreamSession:
         return base
 
     def _render_tools_markdown_budgeted(self, byte_budget: Optional[int] = None) -> str:
-        notice = self._status_notice.strip()
+        notice = prepare_card_markdown(
+            self._status_notice.strip(), max_tables=0, allow_mentions=False, escape_tags=True
+        ).strip()
         if not self.show_tool_timeline or not self._tool_entries:
             if not notice:
                 return ""
@@ -797,7 +923,10 @@ class CardStreamSession:
             visible_entries = self._tool_entries
             pre_hidden = 0
 
-        visible_lines = [_format_tool_entry_line(entry) for entry in visible_entries]
+        visible_lines = [
+            prepare_card_markdown(_format_tool_entry_line(entry), max_tables=0, allow_mentions=False, escape_tags=True)
+            for entry in visible_entries
+        ]
         initial_lines = ([self._format_hidden_tools_line(pre_hidden)] if pre_hidden > 0 else []) + visible_lines
         if byte_budget is None:
             return "\n".join(initial_lines + ([notice] if notice else []))
@@ -858,10 +987,14 @@ class CardStreamSession:
             thinking_capped = _apply_thinking_cap(raw_thinking, self.thinking_max_chars)
             # Sanitize fences and degrade tables inside thinking_md (max_tables=0) so thinking
             # never eats into Feishu's card-wide 5-table limit (ErrCode 11310).
-            thinking_capped = prepare_card_markdown(thinking_capped, max_tables=0).strip()
+            thinking_capped = prepare_card_markdown(
+                thinking_capped, max_tables=0, allow_mentions=False, escape_tags=True
+            ).strip()
         else:
             thinking_capped = ""
-        tools_unbounded = self._render_tools_markdown_budgeted(None).strip()
+        tools_unbounded = prepare_card_markdown(
+            self._render_tools_markdown_budgeted(None), max_tables=0, allow_mentions=False, escape_tags=True
+        ).strip()
 
         t_bytes = _utf8_bytes(thinking_capped)
         w_bytes = _utf8_bytes(tools_unbounded)
@@ -945,7 +1078,10 @@ class CardStreamSession:
         badge = self._background_badge_text()
         if badge:
             parts.append(badge)
-        return " · ".join(part for part in parts if part)
+        merged = " · ".join(part for part in parts if part)
+        # Footer is wrapped in <font color='grey'>…</font>; untrusted gateway/model text must
+        # never close that tag or inject mentions/pills.
+        return prepare_card_markdown(merged, max_tables=0, allow_mentions=False, escape_tags=True)
 
     def _background_badge_text(self) -> str:
         """Background subagent segment for the ``footer_stats`` line (empty on normal turns)."""
@@ -1094,8 +1230,12 @@ class CardStreamSession:
                 )
         return card
 
-    def _make_cached_budget_probe(self) -> Callable[[str], dict[str, Any]]:
-        """Precompute the card template once per split check to avoid repeated deepcopy/prepare during binary search."""
+    def _make_cached_budget_probe(self, *, render: bool = False) -> Callable[[str], dict[str, Any]]:
+        """Precompute the card template once per split check to avoid repeated deepcopy/prepare during binary search.
+
+        ``find_markdown_split_point`` passes already-rendered markdown to ``card_factory``, so the
+        default ``render=False`` avoids re-rendering it (double escaping / re-neutralizing resolver
+        mentions in sizing). Pass ``render=True`` only when feeding raw markdown."""
         precomputed_panel: Optional[dict[str, Any]] = None
         if self._panel_inserted or self._has_live_panel_activity():
             thinking_md, tools_md = self._prepare_panel_sections()
@@ -1124,10 +1264,12 @@ class CardStreamSession:
                 break
 
         def _probe(seg: str) -> dict[str, Any]:
+            rendered = (self._render_body(seg) if render else seg) if seg else ""
             if md_body_el is not None:
-                md_body_el["content"] = seg or " "
+                md_body_el["content"] = rendered or " "
             if isinstance(summary_cfg, dict):
-                summary_cfg["content"] = (seg[:60] if seg else default_summary).strip()[:60]
+                plain = _AT_TAG_STRIP_RE.sub(r"\1", rendered)
+                summary_cfg["content"] = (plain[:60] if plain else default_summary).strip()[:60]
             return base_card
 
         return _probe
@@ -1174,7 +1316,11 @@ class CardStreamSession:
     def _compose_interim_body(self, stream_text: str) -> str:
         """Ordered interim commentary followed by the live native-stream tail (exact-match deduped)."""
         tail = (stream_text or "").strip()
-        parts = [p for p in self._interim_body_parts if p.strip() and p.strip() != tail]
+        parts = [
+            sanitize_untrusted_prose(self._strip_control_chars(p), allow_mentions=False)
+            for p in self._interim_body_parts
+            if p.strip() and p.strip() != tail
+        ]
         if tail:
             parts.append(tail)
         return "\n\n".join(parts)
@@ -1214,6 +1360,10 @@ class CardStreamSession:
         clean = _strip_stream_cursor(text or "").strip()
         if not clean:
             return True
+        # Sanitize at ingress so interim parts and ``full_text`` share exact coordinates.
+        clean = downgrade_invalid_image_refs(
+            sanitize_untrusted_prose(self._strip_control_chars(clean), allow_mentions=False)
+        )
         if clean in self._interim_body_parts or clean == (self._stream_tail_text or "").strip():
             return True
         if (
@@ -1274,6 +1424,11 @@ class CardStreamSession:
                     clean_text,
                     allow_bare_code_blocks=self._seen_terminal_tool,
                 )
+        # Sanitize once at ingress: keeps ``full_text`` offsets identical to what is rendered
+        # (rollover math subtracts ``len(full_text)``).
+        clean_text = downgrade_invalid_image_refs(
+            sanitize_untrusted_prose(self._strip_control_chars(clean_text), allow_mentions=False)
+        )
 
         # Hold card creation lazily while still IDLE:
         if self.state == StreamState.IDLE:
@@ -1598,7 +1753,7 @@ class CardStreamSession:
                 if entry.get("status") == "running":
                     entry["status"] = "error"
             raw_seg = self._current_raw_segment()
-            seg = prepare_card_markdown(raw_seg)
+            seg = self._render_body(raw_seg)
             notice_block = f"> [{resolved_reason}]"
             if seg.strip():
                 open_fence = _open_fence_state_at(seg)
@@ -1614,6 +1769,7 @@ class CardStreamSession:
                     raw_seg,
                     max_bytes=max(1024, self.max_card_bytes - reserve),
                     card_factory=probe,
+                    render_fn=self._render_body,
                 )
                 final_body = f"{trimmed_seg}\n\n{notice_block}" if trimmed_seg.strip() else notice_block
             await self._put_content_with_recovery(EL_MD_BODY, final_body)
@@ -1768,7 +1924,7 @@ class CardStreamSession:
 
         # Fast path: skip building full card probe & panel serialization when clearly under budget.
         probe: Optional[Callable[[str], dict[str, Any]]] = None
-        head_prepared = prepare_card_markdown(raw_seg)
+        head_prepared = self._render_body(raw_seg)
         has_panel = self._panel_inserted or self._has_live_panel_activity()
         overhead_bound = (self.panel_max_bytes + 3072) if has_panel else 2048
         body_json_bytes = len(json.dumps(head_prepared, ensure_ascii=False).encode("utf-8"))
@@ -1778,6 +1934,7 @@ class CardStreamSession:
                 raw_seg,
                 max_bytes=self.max_card_bytes,
                 card_factory=probe,
+                render_fn=self._render_body,
             )
             if cut < len(raw_seg):
                 return await self._perform_rollover_locked(
@@ -1831,6 +1988,7 @@ class CardStreamSession:
                 raw_seg,
                 max_bytes=reduced_max,
                 card_factory=probe,
+                render_fn=self._render_body,
             )
             if cut2 >= len(raw_seg):
                 self.state = StreamState.FALLBACK_STATIC
@@ -1886,6 +2044,7 @@ class CardStreamSession:
                 raw_seg,
                 max_bytes=self.max_card_bytes,
                 card_factory=probe,
+                render_fn=self._render_body,
             )
             if cut >= len(raw_seg):
                 # Dropping _carry_prefix freed enough budget for the entire remaining segment to fit
@@ -1915,13 +2074,17 @@ class CardStreamSession:
             if write_res == "rollover":
                 if self._last_put_failed_code != ERR_STREAM_TIMEOUT_CLOSED:
                     # Server rejected the split chunk with 200860; retry once with a 30% smaller budget.
-                    retry_probe = self._make_cached_budget_probe()
-                    cur_bytes = measure_card_envelope_bytes(retry_probe(head_prepared or " "))
+                    # Measure the already-rendered chunk without double-escaping; split with a
+                    # splitter feeds RAW markdown to render_fn and RENDERED text to card_factory.
+                    cur_bytes = measure_card_envelope_bytes(
+                        self._make_cached_budget_probe(render=False)(head_prepared or " ")
+                    )
                     smaller_max = max(1024, int(cur_bytes * 0.7))
                     cut_r, head_r, carry_r = find_markdown_split_point(
                         raw_seg,
                         max_bytes=smaller_max,
-                        card_factory=retry_probe,
+                        card_factory=self._make_cached_budget_probe(),
+                        render_fn=self._render_body,
                     )
                     retry_res = await self._put_content_with_recovery(EL_MD_BODY, head_r or " ")
                     if retry_res == "ok":
@@ -2082,7 +2245,7 @@ class CardStreamSession:
                 if 0 <= sub_idx < len(self._tool_entries) and self._tool_entries[sub_idx].get("status") == "running":
                     self._tool_entries[sub_idx]["status"] = "background"
 
-            seg = self._last_sent_body or prepare_card_markdown(self._current_raw_segment())
+            seg = self._last_sent_body or self._render_body(self._current_raw_segment())
             summary = " ".join(seg.split()).strip()[:60] or t("stream_summary_completed", self.language)
             await self._patch_settings_safe(streaming_mode=False, summary=summary)
             await self._remove_stop_bar_locked()
@@ -2188,7 +2351,7 @@ class CardStreamSession:
             self.card_id
             and committed > 0
             and self._last_sent_body
-            and prepare_card_markdown(remaining_raw[:committed]) == self._last_sent_body
+            and self._render_body(remaining_raw[:committed]) == self._last_sent_body
         ):
             # The streaming card already shows this prefix: only send the uncommitted tail.
             head_raw = remaining_raw[:committed]
@@ -2227,6 +2390,7 @@ class CardStreamSession:
             max_bytes=self.max_card_bytes,
             card_factory=_static_probe,
             size_fn=measure_cardkit_create_bytes,
+            render_fn=lambda s: self._render_body_static(s),
         )
         all_ok = True
         for idx, chunk in enumerate(chunks):
@@ -2243,6 +2407,48 @@ class CardStreamSession:
                 else:
                     res = await self._send_card_reference(card_json)
                     sent_ok = res.ok
+                    if not sent_ok and getattr(res, "code", None) in _SIMPLIFIED_RETRY_CODES:
+                        # Retry once with simplified card(s) (tables -> aligned code blocks, no
+                        # mentions/tags) before plain text; re-split because table->code padding
+                        # can exceed the CardKit payload limit.
+                        simplified = prepare_card_markdown(
+                            _PLUGIN_CHIP_ROW_RE.sub("", chunk), max_tables=0, escape_tags=True, allow_mentions=False
+                        )
+                        if simplified != chunk:
+                            sub_chunks = split_markdown_for_cards(
+                                simplified,
+                                max_bytes=self.max_card_bytes,
+                                card_factory=_static_probe,
+                                size_fn=measure_cardkit_create_bytes,
+                                render_fn=lambda s: s,
+                            )
+                            sent_ok = True
+                            delivered = 0
+                            for sub in sub_chunks:
+                                sub_card = build_static_card(
+                                    sub,
+                                    title=title,
+                                    summary=sub[:60],
+                                    prepare_markdown=False,
+                                )
+                                retry = await self._send_card_reference(json.dumps(sub_card, ensure_ascii=False))
+                                if not retry.ok:
+                                    sent_ok = False
+                                    break
+                                delivered += 1
+                            if not sent_ok and delivered > 0:
+                                # Partial delivery: send only the unsent remainder as text.
+                                remainder = "\n\n".join(sub_chunks[delivered:])
+                                rem_res = await self._send_card_reference(
+                                    json.dumps({"text": remainder}, ensure_ascii=False),
+                                    msg_type="text",
+                                )
+                                sent_ok = rem_res.ok
+                            elif sent_ok:
+                                logger.warning(
+                                    "[feishu_card2] Fallback static card rejected (code=%s); delivered simplified card",
+                                    getattr(res, "code", None),
+                                )
                     if not sent_ok:
                         text_res = await self._send_card_reference(
                             json.dumps({"text": chunk}, ensure_ascii=False),
@@ -2319,7 +2525,12 @@ class CardStreamSession:
                 self.state = StreamState.FALLBACK_STATIC
                 return
 
-        status_text = self._format_compact_status_text() or " "
+        status_text = (
+            prepare_card_markdown(
+                self._format_compact_status_text() or " ", max_tables=0, allow_mentions=False, escape_tags=True
+            )
+            or " "
+        )
         if self._status_deleted:
             bar = build_compact_status_div(status_text, element_id=EL_STATUS_PLACEHOLDER)
             res = await self._post_elements_safe(
@@ -2362,8 +2573,18 @@ class CardStreamSession:
         slots = self._effective_live_tool_slots()
         total_tools = len(self._tool_entries) if has_tool_entries else 0
         visible_entries = self._tool_entries[-slots:] if has_tool_entries else []
-        tool_lines = [_format_tool_slot_line(entry) for entry in visible_entries]
-        notice_text = " ".join(self._status_notice.split())
+        # Sanitize once here so batch_update partial updates, full panel rebuilds, and the
+        # _live_* diff caches all carry the exact same CardKit-safe strings.
+        tool_lines = [
+            prepare_card_markdown(
+                _format_tool_slot_line(entry), max_tables=0, allow_mentions=False, escape_tags=True
+            )
+            or " "
+            for entry in visible_entries
+        ]
+        notice_text = prepare_card_markdown(
+            " ".join(self._status_notice.split()), max_tables=0, allow_mentions=False, escape_tags=True
+        ).strip()
 
         if not has_thinking and not tool_lines and not notice_text:
             if self._panel_inserted and self.card_id:

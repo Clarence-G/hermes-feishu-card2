@@ -10,7 +10,7 @@ from typing import Any, Callable, Optional
 
 from gateway.platforms._shared import DeliveryOutcome, request_never_left, send_error
 
-from .card_budget import measure_cardkit_create_bytes, split_markdown_for_cards
+from .card_budget import measure_cardkit_create_bytes, prepare_card_markdown, split_markdown_for_cards
 from .card_builder import build_cron_card
 from .config import DEFAULT_LANGUAGE, normalize_language, resolve_credentials
 from .i18n import t
@@ -109,7 +109,10 @@ async def standalone_send(
 
             # Card JSON is embedded as a string in the request body: measure the double-escaped size.
             chunks = split_markdown_for_cards(
-                message, card_factory=_cron_card_factory, size_fn=measure_cardkit_create_bytes
+                message,
+                card_factory=_cron_card_factory,
+                size_fn=measure_cardkit_create_bytes,
+                render_fn=lambda s: prepare_card_markdown(s, escape_tags=True),
             )
             for idx, chunk in enumerate(chunks):
                 chunk_title = (

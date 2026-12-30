@@ -38,7 +38,7 @@ from .card_actions import (
     ActiveVaultCodeState,
     CardActionRouter,
 )
-from .card_budget import measure_cardkit_create_bytes, split_markdown_for_cards
+from .card_budget import measure_cardkit_create_bytes, prepare_card_markdown, split_markdown_for_cards
 from .card_builder import (
     build_approval_card,
     build_choice_picker_card,
@@ -179,9 +179,11 @@ def _classify_feishu_send_error(
         tok in lowered for tok in ("not found", "message_id_invalid", "chat not found")
     ):
         return "not_found", False
-    if code in {230099, 11310, 230004, 99992402, 300309}:
+    if code in {230099, 11310, 230004, 99992402, 300309, 200570, 100290}:
         return "bad_format", False
-    if code == -1 or code >= 500 or any(tok in lowered for tok in ("timeout", "server error", "internal error")):
+    # Feishu 6-digit business codes must NOT fall into ">= 500 -> transient": 500-599 are HTTP
+    # statuses; >=100000 without an explicit transient classification is non-retryable.
+    if code == -1 or 500 <= code < 600 or any(tok in lowered for tok in ("timeout", "server error", "internal error")):
         return "transient", True
     return "unknown", False
 
@@ -237,6 +239,11 @@ def _resolve_platform_enum() -> Platform:
     # Unit tests may instantiate the adapter without calling register(ctx).
     # Platform.FEISHU was removed in Hermes v0.23.6+ when Feishu moved to a plugin.
     return getattr(Platform, "FEISHU", Platform.LOCAL)
+
+
+def _strip_plugin_chip_rows(text: str) -> str:
+    """Remove inline tool-chip tags (never valid in a simplified/no-tag card) from fallback text."""
+    return re.sub(r"[^\S\n]*(?:<text_tag[^>]*>[^<\n]*</text_tag>[^\n]*)+\n?", "", text or "")
 
 
 def _resolve_inbound_thread_id(message: Any, *, is_group: bool) -> Optional[str]:
@@ -1275,6 +1282,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             content or "",
             card_factory=_static_card_factory,
             size_fn=measure_cardkit_create_bytes,
+            render_fn=lambda s: prepare_card_markdown(s, escape_tags=True),
         )
         sent_msg_ids: list[str] = []
         last_raw: Any = None
@@ -1535,6 +1543,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         effective_reply_to = reply_to
         effective_thread_id = thread_id
         effective_reply_in_thread = reply_in_thread
+        simplified_cont_ids: tuple[str, ...] = ()
         try:
             res = await self._dispatch_outbound(
                 chat_id=chat_id,
@@ -1610,19 +1619,110 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                         err_kind, _retryable = _classify_feishu_send_error(res.code, res.msg)
                 if not res.ok and err_kind in {"bad_format", "too_long", "unknown"}:
                     logger.warning(
-                        "[feishu_card2] Interactive card send failed (code=%s msg=%s), falling back to plain text",
+                        "[feishu_card2] Interactive card send failed (code=%s msg=%s), trying simplified card",
                         res.code,
                         res.msg,
                     )
-                    text_payload = json.dumps({"text": plain_fallback or ""}, ensure_ascii=False)
-                    res = await self._dispatch_outbound(
-                        chat_id=chat_id,
-                        msg_type="text",
-                        content=text_payload,
-                        reply_to=effective_reply_to,
-                        reply_in_thread=effective_reply_in_thread,
-                        thread_id=effective_thread_id,
+                    # Kitty-style rich-block downgrade on the real production fallback path:
+                    # tables -> aligned code blocks, no mentions/pills, re-split to stay <= 30 KB.
+                    simplified = prepare_card_markdown(
+                        _strip_plugin_chip_rows(plain_fallback or ""), max_tables=0, escape_tags=True, allow_mentions=False
                     )
+                    if simplified.strip():
+                        sub_chunks = split_markdown_for_cards(
+                            simplified,
+                            card_factory=lambda md: build_static_card(
+                                md, prepare_markdown=False
+                            ),
+                            size_fn=measure_cardkit_create_bytes,
+                            render_fn=lambda s: s,
+                        )
+                        sub_ids: list[str] = []
+                        for sub in sub_chunks:
+                            sub_json = json.dumps(
+                                build_static_card(
+                                    sub,
+                                    summary=sub[:60],
+                                    prepare_markdown=False,
+                                ),
+                                ensure_ascii=False,
+                            )
+                            res = await self._dispatch_outbound(
+                                chat_id=chat_id,
+                                msg_type="interactive",
+                                content=sub_json,
+                                reply_to=effective_reply_to,
+                                reply_in_thread=effective_reply_in_thread,
+                                thread_id=effective_thread_id,
+                            )
+                            if not res.ok:
+                                break
+                            sub_ids.append(str(res.data.get("message_id") or ""))
+                            # Re-anchor continuation chunks to the first delivered card (mirrors
+                            # the static send path) so reply-only sends never detach to chat level.
+                            if effective_reply_to and not effective_thread_id:
+                                first_id = sub_ids[0]
+                                if _is_valid_message_id(first_id):
+                                    effective_reply_to = first_id
+                                else:
+                                    effective_reply_to = None
+                                    effective_reply_in_thread = False
+                            elif not effective_reply_to:
+                                effective_reply_in_thread = False
+                        if sub_ids and not res.ok:
+                            # Partial delivery: never re-send already-delivered sub-chunks.
+                            delivered_count = len(sub_ids)
+                            remainder = "\n\n".join(sub_chunks[delivered_count:])
+                            rem_res = await self._dispatch_outbound(
+                                chat_id=chat_id,
+                                msg_type="text",
+                                content=json.dumps({"text": remainder}, ensure_ascii=False),
+                                reply_to=(sub_ids[0] if _is_valid_message_id(sub_ids[0]) else effective_reply_to),
+                                reply_in_thread=effective_reply_in_thread,
+                                thread_id=effective_thread_id,
+                            )
+                            last_id = str((rem_res.data or {}).get("message_id") or "") if rem_res.ok else sub_ids[-1]
+                            prior_ids = tuple(x for x in sub_ids[:-1] if x)
+                            if rem_res.ok:
+                                res = FeishuApiResult(ok=True, code=0, msg="partial_simplified", data={"message_id": last_id})
+                                simplified_cont_ids = prior_ids
+                            else:
+                                # Surface an honest non-retryable failure carrying delivered IDs
+                                # (never fake ok=True, never re-send delivered chunks as full text).
+                                logger.warning(
+                                    "[feishu_card2] Partial simplified delivery (chat=%s): delivered=%d/%d, remainder text failed code=%s msg=%s",
+                                    chat_id,
+                                    delivered_count,
+                                    len(sub_chunks),
+                                    rem_res.code,
+                                    rem_res.msg,
+                                )
+                                simplified_cont_ids = prior_ids
+                                err_kind, _ = _classify_feishu_send_error(rem_res.code, rem_res.msg)
+                                return SendResult(
+                                    success=False,
+                                    error=f"partial delivery ({delivered_count}/{len(sub_chunks)}); remainder failed: code={rem_res.code} {rem_res.msg}",
+                                    message_id=sub_ids[-1],
+                                    raw_response={"delivered_ids": sub_ids, "remainder_code": rem_res.code},
+                                    error_kind=err_kind,
+                                    retryable=False,
+                                    continuation_message_ids=prior_ids,
+                                )
+                        elif sub_ids:
+                            simplified_cont_ids = tuple(x for x in sub_ids[:-1] if x)
+                    if not res.ok:
+                        logger.warning(
+                            "[feishu_card2] Simplified card unavailable/rejected; falling back to plain text"
+                        )
+                        text_payload = json.dumps({"text": plain_fallback or ""}, ensure_ascii=False)
+                        res = await self._dispatch_outbound(
+                            chat_id=chat_id,
+                            msg_type="text",
+                            content=text_payload,
+                            reply_to=effective_reply_to,
+                            reply_in_thread=effective_reply_in_thread,
+                            thread_id=effective_thread_id,
+                        )
         except Exception as exc:
             logger.warning("[feishu_card2] Outbound message send error (chat=%s): %s", chat_id, exc)
             return _make_send_error_result(exc=exc)
@@ -1635,6 +1735,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             success=True,
             message_id=msg_id,
             raw_response=res.data,
+            continuation_message_ids=simplified_cont_ids,
         )
 
     async def _dispatch_outbound(
@@ -2844,7 +2945,14 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if caption and caption.strip():
             elements: list[dict[str, Any]] = [
                 {"tag": "img", "element_id": "img_main", "img_key": image_key, "alt": {"tag": "plain_text", "content": caption[:80]}},
-                {"tag": "markdown", "element_id": "md_caption", "content": caption.strip()},
+                {
+                    "tag": "markdown",
+                    "element_id": "md_caption",
+                    "content": prepare_card_markdown(
+                        caption.strip(), allow_mentions=False, escape_tags=True
+                    )
+                    or " ",
+                },
             ]
             card = {
                 "schema": "2.0",
