@@ -2,6 +2,11 @@
 
 All notable changes to `feishu-card2` (`HateYouLittle/hermes-feishu-card2`) are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Inline custom-reply input on single-choice & open-ended clarify cards**: Single-choice clarify cards now render a top-level Card 2.0 `form` (`input[name=clarify_custom_text]` + `form_action_type="submit"` button with `behaviors[type=callback].value`) alongside option buttons, and open-ended questions (no choices) render the input form directly, so users can type and submit custom answers on the card without a chat-typing detour. Empty submissions keep the card open with a hint toast; legacy `mode="custom_text"` callbacks remain supported for previously sent cards.
+
 ## [0.2.2] - 2026-12-23
 
 ### Added

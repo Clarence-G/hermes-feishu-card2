@@ -799,7 +799,7 @@ def build_clarify_card(
     multi_select: bool = False,
     lang: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Build single-choice button card OR multi-choice top-level Card 2.0 form card."""
+    """Build multi-choice form card OR single-choice buttons + inline custom-reply form card."""
     normalized_choices: list[tuple[str, str]] = []
     for item in choices or ():
         if isinstance(item, dict):
@@ -882,19 +882,58 @@ def build_clarify_card(
                     },
                 }
             )
-        elements.extend(_build_two_col_button_grid(opt_buttons, row_prefix="clr_row"))
+        if opt_buttons:
+            elements.extend(_build_two_col_button_grid(opt_buttons, row_prefix="clr_row"))
+        # Card 2.0 requires `form` at body top-level. Render a dedicated inline custom-reply
+        # input form alongside (or instead of, for open-ended questions) option buttons so
+        # users can type and submit custom answers directly on the card.
         elements.append(
             {
-                "tag": "button",
-                "element_id": validate_element_id("clr_custom_btn"),
-                "width": "fill",
-                "text": {"tag": "plain_text", "content": t("clarify_custom_button", lang)},
-                "type": "default",
-                "value": {
-                    "hermes_route": "clarify",
-                    "clarify_id": clarify_id,
-                    "mode": "custom_text",
-                },
+                "tag": "form",
+                "element_id": validate_element_id("clarify_custom_form"),
+                "name": "clarify_custom_form",
+                "elements": [
+                    {
+                        "tag": "input",
+                        "element_id": validate_element_id("clr_custom_in_single"),
+                        "name": "clarify_custom_text",
+                        "width": "fill",
+                        "placeholder": {
+                            "tag": "plain_text",
+                            "content": t("clarify_single_custom_placeholder", lang),
+                        },
+                    },
+                    {
+                        "tag": "button",
+                        "element_id": validate_element_id("clr_custom_submit"),
+                        "name": "clarify_custom_submit",
+                        "width": "fill",
+                        "form_action_type": "submit",
+                        "text": {
+                            "tag": "plain_text",
+                            "content": t("clarify_send_custom_button", lang),
+                        },
+                        "type": "default",
+                        "value": {
+                            "hermes_route": "clarify",
+                            "clarify_id": clarify_id,
+                            "mode": "single_custom_form",
+                        },
+                        # Card 2.0 form submit buttons only echo action.value via behaviors;
+                        # without this the callback arrives with empty action.value and falls
+                        # through to the generic inbound-message path (redirecting the turn).
+                        "behaviors": [
+                            {
+                                "type": "callback",
+                                "value": {
+                                    "hermes_route": "clarify",
+                                    "clarify_id": clarify_id,
+                                    "mode": "single_custom_form",
+                                },
+                            }
+                        ],
+                    },
+                ],
             }
         )
 
