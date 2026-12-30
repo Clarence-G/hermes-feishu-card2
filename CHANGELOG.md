@@ -2,6 +2,12 @@
 
 All notable changes to `feishu-card2` (`HateYouLittle/hermes-feishu-card2`) are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Interim assistant commentary folded into the live stream card**: Completed mid-turn commentary sent by Hermes core via `adapter.send(..., metadata={"_interim_send": True})` (typical of narration-heavy models that emit text alongside tool calls) is now appended in order to the active card's `md_body` instead of spawning one static card per iteration; `finalize=True` clears interim parts and installs the authoritative final answer. Falls back to a real standalone send when no live card can accept it (including after rollover), excludes non-commentary `_interim_send` callers (`is_approval_prompt`, `non_conversational`, `_skip_adopt`, explicit cards, `expect_edits`), holds `_card_lock` across IDLE lazy-create to prevent racing with finalize, and accounts for the interim prefix in rollover offset math so no body characters are dropped at card boundaries.
+- **Card 2.0 form submit buttons declare `behaviors` callback values**: `form_action_type="submit"` buttons (multi-select clarify form, vault code form) now declare `behaviors: [{"type": "callback", "value": ...}]` alongside legacy `value`. Without `behaviors`, Feishu returns `form_value` with empty `action.value`, causing form submissions to miss `hermes_route` dispatch and fall through to the generic inbound-message path (redirecting the active turn instead of resolving the prompt).
+
 ## [0.2.2] - 2026-12-23
 
 ### Added

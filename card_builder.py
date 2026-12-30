@@ -858,6 +858,17 @@ def build_clarify_card(
                             "clarify_id": clarify_id,
                             "mode": "multi_form",
                         },
+                        # Card 2.0 form submit buttons only echo action.value via behaviors.
+                        "behaviors": [
+                            {
+                                "type": "callback",
+                                "value": {
+                                    "hermes_route": "clarify",
+                                    "clarify_id": clarify_id,
+                                    "mode": "multi_form",
+                                },
+                            }
+                        ],
                     },
                 ],
             }
@@ -1540,6 +1551,15 @@ def build_vault_code_card(
                                 "hermes_route": "vault_code",
                                 "prompt_id": prompt_id,
                             },
+                            "behaviors": [
+                                {
+                                    "type": "callback",
+                                    "value": {
+                                        "hermes_route": "vault_code",
+                                        "prompt_id": prompt_id,
+                                    },
+                                }
+                            ],
                         },
                     ],
                 },
