@@ -90,6 +90,7 @@ hermes gateway setup
 | `panels_position` | `"top"` | Position of the reasoning/tool execution panel relative to reply body: `"top"` (above body), `"bottom"` (below body, above footer stats) or `"off"` (hide panel; tool events are still recorded for footer stats and status notices fall back to normal messages) |
 | `panel_width` | `"full"` | Collapsible panel width: `"full"` spans the card; `"auto"` wraps the panel in an auto-width column so the collapsed bar hugs its title |
 | `card_width_mode` | `"fill"` | Card 2.0 `width_mode` for reply cards (streaming and static): `"fill"` (chat width), `"default"` (600px), `"compact"` (400px) |
+| `inline_tool_chips` | `false` | Render compact tool-call chips inline in the reply body while tools run (independent of panels; also opens the reply card on the first tool event instead of waiting for prose) |
 
 ## Configuration: `language` Setting (English-First)
 
@@ -330,6 +331,7 @@ hermes config set plugins.entries.feishu-card2.settings.completion_notify_min_se
 hermes config set plugins.entries.feishu-card2.settings.panels_position top                  # 思考/工具面板位置（top = 正文上方，bottom = 正文下方、底部统计上方，off = 隐藏面板但保留底部统计；仅对新轮次生效，热读取无需重启）
 hermes config set plugins.entries.feishu-card2.settings.panel_width full                     # 思考/工具面板宽度（full = 通栏，auto = 贴合标题宽度）
 hermes config set plugins.entries.feishu-card2.settings.card_width_mode fill                 # 回复卡片宽度（fill = 撑满，default = 600px，compact = 400px）
+hermes config set plugins.entries.feishu-card2.settings.inline_tool_chips false              # 正文内联工具调用胶囊（首工具事件即开卡）
 ```
 
 > 说明：
