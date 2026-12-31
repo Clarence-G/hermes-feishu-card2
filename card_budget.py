@@ -3,6 +3,9 @@
 Guards against Feishu/Lark platform hard limits and known error codes:
 - ErrCode 230099: rejects legacy Schema 1.0 ``wide_screen_mode``; enforces ``width_mode: "fill"``.
 - ErrCode 11310: caps Markdown tables at 5 per card; degrades 6th+ table to aligned code blocks.
+- ErrCode 200570: downgrades ``![alt](target)`` whose target is not a Feishu ``img_vN_`` key.
+- ErrCode 100290: neutralizes ``<at>``/``<person>`` tags with unverifiable user IDs.
+- Tag forgery: breaks lark-md tag openers (e.g. ``<text_tag>``) in untrusted text.
 - Element IDs: enforces ``^[a-zA-Z][a-zA-Z0-9_]{0,19}$``.
 - Element count: soft limit 180 (hard 200), prevents collapsible_panel -> form nesting.
 - Request payload size: soft limit 28 KB UTF-8 (hard 30 KB, ErrCode 200860).
@@ -241,9 +244,347 @@ def degrade_excess_tables(markdown_text: str, max_tables: int = MAX_CARD_TABLES)
     return "\n".join(out)
 
 
-def prepare_card_markdown(markdown_text: str, max_tables: int = MAX_CARD_TABLES) -> str:
-    """Normalize Markdown text for Schema 2.0 rendering (fences + table limit)."""
+# ---------------------------------------------------------------------------
+# Untrusted Markdown hardening (image refs / user tags / lark-md tag openers)
+# ---------------------------------------------------------------------------
+
+# Valid Feishu image key: must carry a version segment (``img_v2_`` upload, ``img_v3_`` msg attachment).
+_IMAGE_KEY_RE = re.compile(r"img_v[0-9]+_[A-Za-z0-9_-]+")
+_IMAGE_ALT_MAX = 512
+_IMAGE_TARGET_MAX = 2048
+
+# Verifiable mention id: ``ou_`` + 32 lowercase hex (real open_id shape). ``all`` is deliberately
+# excluded: @all requires group-owner permission or the whole card send fails, and
+# ``rewrite_at_mentions`` only ever emits resolver-verified ``ou_...`` ids.
+_TRUSTED_MENTION_ID = r"ou_[0-9a-f]{32}"
+# Bounded, disjoint id alternatives (quoted vs bare) + bounded optional extra attributes so the
+# pattern stays linear on adversarial inputs.
+_USER_TAG_OPEN_RE = re.compile(
+    r"<(?P<tag>at|person)\s+(?:user_id|id)\s*=\s*"
+    r"(?P<id>\"[^\"\n]{0,128}\"|'[^'\n]{0,128}'|[^\s>\n]{1,128})"
+    r"[^>\n]{0,256}>",
+    re.IGNORECASE,
+)
+_USER_TAG_CLOSE_RE = re.compile(r"</(?P<tag>at|person)\s*>", re.IGNORECASE)
+_USER_TAG_ANY_RE = re.compile(
+    r"<(?P<otag>at|person)\s+(?:user_id|id)\s*=\s*"
+    r"(?P<id>\"[^\"\n]{0,128}\"|'[^'\n]{0,128}'|[^\s>\n]{1,128})"
+    r"[^>\n]{0,256}>|</(?P<ctag>at|person)\s*>",
+    re.IGNORECASE,
+)
+_MATCHED_QUOTED_ID_RE = re.compile(
+    r"^(?:\"(?P<dq>" + _TRUSTED_MENTION_ID + r")\"|'(?P<sq>" + _TRUSTED_MENTION_ID + r")'|(?P<bare>" + _TRUSTED_MENTION_ID + r"))$"
+)
+# Any lark-md tag-like opener (``<text_tag>``, ``</font>``, ``<person ...>``); leaves ``1 < 2``
+# and standard Markdown ``<https://...>`` autolinks alone.
+_TAG_OPENER_RE = re.compile(r"<(?![A-Za-z][A-Za-z0-9+.-]{1,31}://)(?=/?[A-Za-z][\w:-]{0,63}(?:\s|>|/))")
+# Feishu card markdown prints HTML entities literally, so break the opener with a zero-width space.
+_TAG_OPENER_BREAK = "<\u200b"
+
+
+def _iter_code_segments(text: str):
+    """Yield ``(is_code, segment)`` covering fenced blocks and inline code spans, losslessly."""
+    n = len(text)
+    plain_start = 0
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    line_start = 0
+    while line_start <= n:
+        nl = text.find("\n", line_start)
+        line_end = n if nl == -1 else nl + 1
+        line = text[line_start : (n if nl == -1 else nl)].rstrip("\r")
+        m = _FENCE_LINE_RE.match(line)
+        opened_fence = False
+        if not in_fence and m:
+            _ind, marker, info = m.groups()
+            if _is_valid_fence_open(marker, info):
+                if line_start > plain_start:
+                    yield False, text[plain_start:line_start]
+                in_fence, fence_char, fence_len = True, marker[0], len(marker)
+                plain_start = line_start
+                opened_fence = True
+        elif in_fence and m:
+            _ind, marker, info = m.groups()
+            if marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
+                in_fence = False
+                yield True, text[plain_start:line_end]
+                plain_start = line_end
+        if not in_fence and not opened_fence:
+            # Scan inline backtick spans inside this non-fence line (including lines that start
+            # with 3+ backticks but are not valid fence openers, e.g. ```` ```code``` ````).
+            i = line_start
+            while i < line_end:
+                bt = text.find("`", i, line_end)
+                if bt == -1:
+                    break
+                j = bt
+                while j < line_end and text[j] == "`":
+                    j += 1
+                run = j - bt
+                # Find a closing backtick run of exactly ``run`` on the same line.
+                k = j
+                closed = -1
+                while k < line_end:
+                    c = text.find("`" * run, k, line_end)
+                    if c == -1:
+                        break
+                    after = c + run
+                    if after < line_end and text[after] == "`":
+                        k = c + 1
+                        continue
+                    closed = after
+                    break
+                if closed == -1:
+                    break
+                if bt > plain_start:
+                    yield False, text[plain_start:bt]
+                yield True, text[bt:closed]
+                plain_start = closed
+                i = closed
+        if nl == -1:
+            break
+        line_start = line_end
+    if plain_start < n:
+        yield in_fence, text[plain_start:n]
+
+
+def _map_non_code(text: str, fn: Callable[[str], str]) -> str:
+    if not text:
+        return text
+    parts = [seg if is_code else fn(seg) for is_code, seg in _iter_code_segments(text)]
+    return "".join(parts)
+
+
+def _downgrade_images_in_segment(seg: str) -> str:
+    """Single-pass O(N) scanner: rewrite only real ``![alt](target)`` images with invalid targets.
+
+    Bracket depth is tracked within a bounded window so nested ``]`` in alt (``![a [b]](x)``)
+    is still recognized as an image, while a literal ``![note]`` followed later on the line by a
+    normal ``[text](url)`` link never swallows the link.
+    """
+    n = len(seg)
+    out: list[str] = []
+    pos = 0
+    while True:
+        i = seg.find("![", pos)
+        if i == -1:
+            out.append(seg[pos:])
+            break
+        # Find the first depth-0 ']' within the alt window (same line).
+        limit = min(n, i + 2 + _IMAGE_ALT_MAX)
+        line_end = seg.find("\n", i + 2)
+        scan_end = limit if line_end == -1 else min(limit, line_end)
+        if seg.find("]", i + 2, scan_end) == -1:
+            # No ']' in the window. If the rest of the line has no ']' either, no '![' on this
+            # line can start an image — skip the whole line in O(1) (defeats "![" * N inputs).
+            if line_end != -1 and seg.find("]", scan_end, line_end) == -1:
+                out.append(seg[pos:line_end])
+                pos = line_end
+                continue
+            out.append(seg[pos : i + 2])
+            pos = i + 2
+            continue
+        depth = 0
+        close_bracket = -1
+        j = i + 2
+        while j < scan_end:
+            ch = seg[j]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                if depth == 0:
+                    close_bracket = j
+                    break
+                depth -= 1
+            j += 1
+        if close_bracket == -1 or close_bracket + 1 >= n or seg[close_bracket + 1] != "(":
+            # Not an image opener; keep literal text through this '![' and continue scanning.
+            end = close_bracket + 1 if close_bracket != -1 else i + 2
+            out.append(seg[pos:end])
+            pos = end
+            continue
+        # Find the closing ')' within the target window. Newlines are only tolerated when the
+        # whole target is whitespace (``![](\n)`` is an empty image key -> 200570).
+        t_start = close_bracket + 2
+        t_limit = min(n, t_start + _IMAGE_TARGET_MAX)
+        close_paren = seg.find(")", t_start, t_limit)
+        if close_paren == -1:
+            out.append(seg[pos:t_start])
+            pos = t_start
+            continue
+        alt = seg[i + 2 : close_bracket]
+        target = seg[t_start:close_paren]
+        if "\n" in target and target.strip():
+            out.append(seg[pos:t_start])
+            pos = t_start
+            continue
+        if _IMAGE_KEY_RE.fullmatch(target):
+            out.append(seg[pos : close_paren + 1])
+        elif target.startswith(("http://", "https://")) and not any(c.isspace() for c in target):
+            out.append(seg[pos:i])
+            out.append(f"[{alt or 'image'}]({target})")
+        else:
+            out.append(seg[pos:i])
+            out.append(alt)
+        pos = close_paren + 1
+    return "".join(out)
+
+
+def downgrade_invalid_image_refs(markdown_text: str) -> str:
+    """Downgrade ``![alt](target)`` whose target is not a Feishu image key (ErrCode 200570).
+
+    Valid ``img_vN_`` keys pass through; ``http(s)`` URLs become links; anything else (empty
+    target, local paths, ``attachment:``, title syntax etc.) degrades to its alt text. Code spans
+    are untouched. Runs in linear time; iterates to a bounded fixed point so nested alts like
+    ``![![a](/in)](/out)`` cannot expose an inner invalid ref on a single pass.
+    """
+    if not markdown_text or "![" not in markdown_text:
+        return markdown_text
+    current = markdown_text
+    # Each pass strips one nesting level; bound by remaining "![" openers (strictly decreasing
+    # nesting depth) so 4+ nested alts also converge instead of stopping at a fixed 3 passes.
+    budget = current.count("![")
+    for _ in range(max(1, budget)):
+        nxt = _map_non_code(current, _downgrade_images_in_segment)
+        if nxt == current or "![" not in nxt:
+            return nxt
+        current = nxt
+        budget = min(budget - 1, current.count("!["))
+        if budget <= 0:
+            break
+    # Last resort if any unparseable ref remains: neutralize its opener so it cannot trip 200570.
+    if "![" in _map_non_code(current, _downgrade_images_in_segment):
+        current = _map_non_code(current, lambda seg: seg.replace("![", "!\\["))
+    return current
+
+
+def _is_trusted_mention_token(raw: str) -> bool:
+    return _MATCHED_QUOTED_ID_RE.match(raw) is not None
+
+
+def _fullwidth_brackets(tag: str) -> str:
+    return tag.replace("<", "＜").replace(">", "＞")
+
+
+def neutralize_invalid_user_tags(text: str, *, allow_mentions: bool = True) -> str:
+    """Neutralize ``<at>``/``<person>`` tags whose user id CardKit would reject (ErrCode 100290).
+
+    Runs on the whole string including code spans because CardKit validates user resources even
+    inside backticked text. Valid ids (``ou_`` + 32 lowercase hex) pass through when
+    ``allow_mentions`` is True; invalid openers (and their matching or stray closers) are
+    rewritten with full-width brackets. Single linear pass with an opener stack. If ``text``
+    contains NUL bytes the catch-all disables stashing and full-widths every ``<at``/``<person``
+    opener (fail-closed, matching ``escape_lark_tag_openers``).
+    """
+    if not text or "<" not in text:
+        return text
+    out: list[str] = []
+    last = 0
+    stack: list[tuple[str, bool]] = []
+    for m in _USER_TAG_ANY_RE.finditer(text):
+        out.append(text[last : m.start()])
+        tok = m.group(0)
+        otag = m.group("otag")
+        if otag is not None:
+            trusted = bool(allow_mentions and _is_trusted_mention_token(m.group("id")))
+            stack.append((otag.lower(), trusted))
+            out.append(tok if trusted else _fullwidth_brackets(tok))
+        else:
+            ctag = (m.group("ctag") or "").lower()
+            if stack and stack[-1][0] == ctag:
+                _tag, trusted = stack.pop()
+                out.append(tok if trusted else _fullwidth_brackets(tok))
+            else:
+                # Stray or mismatched closer: always neutralize so no unbalanced tag stays live.
+                out.append(_fullwidth_brackets(tok))
+        last = m.end()
+    out.append(text[last:])
+    result = "".join(out)
+    # Catch over-long / malformed user-tag openers that exceeded the bounded regex above:
+    # stash trusted openers, full-width any remaining <at / <person opener. Closers need no
+    # catch-all because the stack pass above already neutralized every stray/mismatched closer.
+    # NUL bytes disable stashing and fall back to unconditional neutralization (fail-closed).
+    _remaining_open = r"<(?=(?:at|person)(?=[\s>]))"
+    if "\x00" in result:
+        result = re.sub(_remaining_open, "＜", result, flags=re.IGNORECASE)
+    elif re.search(r"<(?:at|person)(?=[\s>])", result, re.IGNORECASE):
+        stashed: list[str] = []
+
+        def _stash(m: "re.Match[str]") -> str:
+            stashed.append(m.group(0))
+            return f"\x00{len(stashed) - 1}\x00"
+
+        tmp = _USER_TAG_OPEN_RE.sub(
+            lambda m: _stash(m) if (allow_mentions and _is_trusted_mention_token(m.group("id"))) else m.group(0),
+            result,
+        )
+        tmp = re.sub(_remaining_open, "＜", tmp, flags=re.IGNORECASE)
+        result = re.sub(r"\x00(\d+)\x00", lambda m: stashed[int(m.group(1))], tmp)
+    return result
+
+
+def escape_lark_tag_openers(text: str, *, allow_mentions: bool = True) -> str:
+    """Break lark-md tag openers (``<text_tag>``, ``</font>`` …) in untrusted prose.
+
+    Only whitelisted ``<at>``/``<person>`` *openers* (and inert closers) are stashed when
+    ``allow_mentions`` is True, so forged tags nested inside a mention are still broken. Fenced
+    code blocks and inline code spans are left untouched so code stays copy-pasteable. Idempotent.
+    If ``text`` contains NUL bytes the stash is disabled and all openers are broken (fail-closed).
+    """
+    if not text or "<" not in text:
+        return text
+    can_stash = allow_mentions and "\x00" not in text
+
+    def _escape_plain(seg: str) -> str:
+        if not can_stash:
+            return _TAG_OPENER_RE.sub(_TAG_OPENER_BREAK, seg)
+        stashed: list[str] = []
+
+        def _stash(m: "re.Match[str]") -> str:
+            stashed.append(m.group(0))
+            return f"\x00{len(stashed) - 1}\x00"
+
+        def _stash_open(m: "re.Match[str]") -> str:
+            return _stash(m) if _is_trusted_mention_token(m.group("id")) else m.group(0)
+
+        tmp = _USER_TAG_OPEN_RE.sub(_stash_open, seg)
+        tmp = _USER_TAG_CLOSE_RE.sub(_stash, tmp)
+        tmp = _TAG_OPENER_RE.sub(_TAG_OPENER_BREAK, tmp)
+        return re.sub(r"\x00(\d+)\x00", lambda m: stashed[int(m.group(1))], tmp)
+
+    return _map_non_code(text, _escape_plain)
+
+
+def sanitize_untrusted_prose(text: str, *, allow_mentions: bool = True) -> str:
+    """Neutralize invalid user tags (incl. code) first, then break forged lark-md openers in prose.
+
+    Order matters: escaping openers first would hide ``<at`` behind a zero-width space before
+    ``neutralize_invalid_user_tags`` sees it.
+    """
+    return escape_lark_tag_openers(
+        neutralize_invalid_user_tags(text, allow_mentions=allow_mentions),
+        allow_mentions=allow_mentions,
+    )
+
+
+def prepare_card_markdown(
+    markdown_text: str,
+    max_tables: int = MAX_CARD_TABLES,
+    *,
+    allow_mentions: bool = True,
+    escape_tags: bool = False,
+) -> str:
+    """Normalize Markdown for Schema 2.0 rendering (fences, image refs, user tags, table limit).
+
+    ``escape_tags=True`` additionally breaks forged lark-md tag openers; keep it False on text
+    that already carries plugin-issued trusted markup (e.g. inline ``<text_tag>`` tool chips).
+    """
     cleaned = sanitize_code_fences(markdown_text or "")
+    cleaned = downgrade_invalid_image_refs(cleaned)
+    cleaned = neutralize_invalid_user_tags(cleaned, allow_mentions=allow_mentions)
+    if escape_tags:
+        cleaned = escape_lark_tag_openers(cleaned, allow_mentions=allow_mentions)
     return degrade_excess_tables(cleaned, max_tables=max_tables)
 
 
@@ -402,12 +743,14 @@ def find_markdown_split_point(
     max_bytes: int = MAX_CARD_BYTES,
     card_factory: Optional[Callable[[str], dict[str, Any]]] = None,
     size_fn: Optional[Callable[[dict[str, Any]], int]] = None,
+    render_fn: Optional[Callable[[str], str]] = None,
 ) -> tuple[int, str, str]:
     """Compute a Markdown-aware split index inside ``raw_segment``.
 
     Returns ``(split_pos_in_raw, chunk_for_current_card, carry_prefix_for_next_card)``.
     If ``raw_segment`` already fits within ``max_bytes``, returns ``(len(raw_segment), prepared, "")``.
     """
+    _render = render_fn or prepare_card_markdown
     measure_fn = size_fn or measure_card_envelope_bytes
 
     def _fits_prepared(prepared: str) -> bool:
@@ -421,9 +764,9 @@ def find_markdown_split_point(
         return len(json.dumps({"content": prepared}, ensure_ascii=False).encode("utf-8")) <= max_bytes
 
     def _fits(candidate_raw: str) -> bool:
-        return _fits_prepared(prepare_card_markdown(candidate_raw))
+        return _fits_prepared(_render(candidate_raw))
 
-    prepared_full = prepare_card_markdown(raw_segment)
+    prepared_full = _render(raw_segment)
     if _fits_prepared(prepared_full):
         return len(raw_segment), prepared_full, ""
 
@@ -462,13 +805,13 @@ def find_markdown_split_point(
     carry_prefix = ""
     if fence_state is not None:
         marker, lang = fence_state
-        head_rendered = prepare_card_markdown(f"{head_raw.rstrip()}\n{marker}")
+        head_rendered = _render(f"{head_raw.rstrip()}\n{marker}")
         carry_prefix = f"{marker}{lang}\n"
     else:
         table_hdr = _active_table_header_at(head_raw, tail_raw)
         if table_hdr is not None:
             carry_prefix = f"{table_hdr}\n"
-        head_rendered = prepare_card_markdown(head_raw.rstrip())
+        head_rendered = _render(head_raw.rstrip())
 
     # Guard against closing-fence addition pushing the chunk slightly over budget
     while cut > 1 and not _fits_prepared(head_rendered):
@@ -478,11 +821,11 @@ def find_markdown_split_point(
         fence_state = _open_fence_state_at(head_raw)
         if fence_state is not None:
             carry_prefix = f"{fence_state[0]}{fence_state[1]}\n"
-            head_rendered = prepare_card_markdown(f"{head_raw.rstrip()}\n{fence_state[0]}")
+            head_rendered = _render(f"{head_raw.rstrip()}\n{fence_state[0]}")
         else:
             table_hdr = _active_table_header_at(head_raw, tail_raw)
             carry_prefix = f"{table_hdr}\n" if table_hdr is not None else ""
-            head_rendered = prepare_card_markdown(head_raw.rstrip())
+            head_rendered = _render(head_raw.rstrip())
 
     return cut, head_rendered, carry_prefix
 
@@ -493,6 +836,7 @@ def split_markdown_for_cards(
     max_bytes: int = MAX_CARD_BYTES,
     card_factory: Optional[Callable[[str], dict[str, Any]]] = None,
     size_fn: Optional[Callable[[dict[str, Any]], int]] = None,
+    render_fn: Optional[Callable[[str], str]] = None,
 ) -> list[str]:
     """Split arbitrary Markdown into Card-2.0-safe chunks with fence/table continuity."""
     if not markdown_text:
@@ -511,6 +855,7 @@ def split_markdown_for_cards(
             max_bytes=max_bytes,
             card_factory=card_factory,
             size_fn=size_fn,
+            render_fn=render_fn,
         )
         if used_carry and cut <= len(carry_prefix):
             # carry_prefix itself leaves no budget for remaining content; drop it to prevent infinite loop.
@@ -522,6 +867,7 @@ def split_markdown_for_cards(
                 max_bytes=max_bytes,
                 card_factory=card_factory,
                 size_fn=size_fn,
+                render_fn=render_fn,
             )
         chunks.append(rendered or " ")
         if cut >= len(prefixed):

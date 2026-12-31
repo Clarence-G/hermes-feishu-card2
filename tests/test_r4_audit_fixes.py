@@ -111,10 +111,11 @@ class TestP1ErrorClassificationAndSecurity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_classify_feishu_send_error(230001, "parent message recalled"), ("not_found", False))
         self.assertEqual(_classify_feishu_send_error(230011, "message withdrawn"), ("not_found", False))
 
-        # 1. Direct send: 230001 schema error falls back to plain text
+        # 1. Direct send: 230001 schema error retries a simplified card, then falls back to plain text
         tr1 = MagicMock()
         tr1.send_message = AsyncMock(
             side_effect=[
+                FeishuApiResult(ok=False, code=230001, msg="invalid card schema"),
                 FeishuApiResult(ok=False, code=230001, msg="invalid card schema"),
                 FeishuApiResult(ok=True, code=0, data={"message_id": "om_txt_direct"}),
             ]
@@ -129,13 +130,15 @@ class TestP1ErrorClassificationAndSecurity(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(res1.success)
         self.assertEqual(res1.message_id, "om_txt_direct")
-        self.assertEqual(tr1.send_message.await_count, 2)
-        self.assertEqual(tr1.send_message.await_args_list[1].args[1], "text")
+        self.assertEqual(tr1.send_message.await_count, 3)
+        self.assertEqual(tr1.send_message.await_args_list[1].args[1], "interactive")
+        self.assertEqual(tr1.send_message.await_args_list[2].args[1], "text")
 
-        # 2. Thread reply: 230001 schema error keeps reply_to & reply_in_thread and falls back to text via reply_message
+        # 2. Thread reply: 230001 schema error keeps reply_to & reply_in_thread across simplified retry and text fallback
         tr2 = MagicMock()
         tr2.reply_message = AsyncMock(
             side_effect=[
+                FeishuApiResult(ok=False, code=230001, msg="invalid card schema"),
                 FeishuApiResult(ok=False, code=230001, msg="invalid card schema"),
                 FeishuApiResult(ok=True, code=0, data={"message_id": "om_txt_thread"}),
             ]
@@ -153,10 +156,13 @@ class TestP1ErrorClassificationAndSecurity(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res2.success)
         self.assertEqual(res2.message_id, "om_txt_thread")
         tr2.send_message.assert_not_awaited()
-        self.assertEqual(tr2.reply_message.await_count, 2)
+        self.assertEqual(tr2.reply_message.await_count, 3)
         self.assertEqual(tr2.reply_message.await_args_list[1].args[0], "om_anchor_1")
-        self.assertEqual(tr2.reply_message.await_args_list[1].args[1], "text")
+        self.assertEqual(tr2.reply_message.await_args_list[1].args[1], "interactive")
         self.assertTrue(tr2.reply_message.await_args_list[1].kwargs.get("reply_in_thread"))
+        self.assertEqual(tr2.reply_message.await_args_list[2].args[0], "om_anchor_1")
+        self.assertEqual(tr2.reply_message.await_args_list[2].args[1], "text")
+        self.assertTrue(tr2.reply_message.await_args_list[2].kwargs.get("reply_in_thread"))
 
         # 3. Thread reply: 230001 message_id_invalid strips anchor and retries interactive via send_message
         tr3 = MagicMock()
@@ -674,7 +680,10 @@ class TestP2StandaloneStreamTransportMediaAndBuilders(unittest.IsolatedAsyncioTe
             [{"label": "First", "value": long_a}, {"label": "Second", "value": long_b}],
             multi_select=True,
         )
-        form_opts = card_probe["body"]["elements"][1]["elements"][0]["options"]
+        from hermes_feishu_card2.card_builder import normalize_clarify_multi_options
+        form_opts, _ = normalize_clarify_multi_options(
+            [{"label": "First", "value": long_a}, {"label": "Second", "value": long_b}]
+        )
         opt_vals = [o["value"] for o in form_opts]
         self.assertTrue(opt_vals[1].endswith("#1"))
 

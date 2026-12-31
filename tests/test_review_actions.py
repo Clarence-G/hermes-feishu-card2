@@ -272,7 +272,7 @@ class TestUntrustedTextIsEscaped(unittest.TestCase):
         self.assertTrue(text)
         self.assertNotIn("<at", text)
         self.assertNotIn("<card", text)
-        self.assertIn("&lt;at", text)
+        self.assertNotIn("&lt;at", text)
 
     def test_escape_keeps_line_breaks_for_multiline_question(self) -> None:
         card = cb.build_clarify_card("c3", "line one\nline two", ["a"])

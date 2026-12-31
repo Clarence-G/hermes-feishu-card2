@@ -9,7 +9,9 @@ from typing import Any, Callable, Optional
 
 from .card_budget import (
     _open_fence_state_at,
+    escape_lark_tag_openers,
     measure_card_envelope_bytes,
+    neutralize_invalid_user_tags,
     prepare_card_markdown,
     sanitize_card_schema2,
     validate_element_id,
@@ -61,7 +63,10 @@ def build_compact_status_div(
         "element_id": validate_element_id(element_id),
         "text": {
             "tag": "lark_md",
-            "content": content.strip() or " ",
+            "content": prepare_card_markdown(
+                content.strip() or " ", max_tables=0, allow_mentions=False, escape_tags=True
+            )
+            or " ",
             "text_size": "notation",
             "text_color": "grey",
             "lines": 1,
@@ -92,7 +97,10 @@ def build_live_tool_div(index: int, content: str) -> dict[str, Any]:
         "element_id": tool_slot_id(index),
         "text": {
             "tag": "lark_md",
-            "content": content.strip() or " ",
+            "content": prepare_card_markdown(
+                content.strip() or " ", max_tables=0, allow_mentions=False, escape_tags=True
+            )
+            or " ",
             "text_size": "notation",
             "lines": 1,
         },
@@ -106,7 +114,10 @@ def build_live_notice_div(content: str) -> dict[str, Any]:
         "element_id": EL_PANEL_NOTICE,
         "text": {
             "tag": "lark_md",
-            "content": content.strip() or " ",
+            "content": prepare_card_markdown(
+                content.strip() or " ", max_tables=0, allow_mentions=False, escape_tags=True
+            )
+            or " ",
             "text_size": "notation",
             "text_color": "grey",
             "lines": 1,
@@ -232,7 +243,9 @@ def build_thinking_panel_element(
     show_thinking_block = bool(include_thinking and clean_thinking)
     show_tools_block = bool(include_tools and clean_tools)
     if show_thinking_block:
-        prepared_thinking = prepare_card_markdown(clean_thinking, max_tables=0) or " "
+        prepared_thinking = (
+            prepare_card_markdown(clean_thinking, max_tables=0, allow_mentions=False, escape_tags=True) or " "
+        )
         inner_elements.append(
             {
                 "tag": "markdown",
@@ -248,7 +261,9 @@ def build_thinking_panel_element(
             }
         )
     if show_tools_block:
-        prepared_tools = prepare_card_markdown(clean_tools, max_tables=0) or " "
+        prepared_tools = (
+            prepare_card_markdown(clean_tools, max_tables=0, allow_mentions=False, escape_tags=True) or " "
+        )
         inner_elements.append(
             {
                 "tag": "markdown",
@@ -341,7 +356,12 @@ def build_fixed_window_panel_element(
 
 def _clean_summary_text(summary: str) -> str:
     """Strip Markdown noise so Feishu chat-list previews read cleanly as plain text."""
-    text = summary or ""
+    # Bound input first so pathological unclosed tags cannot cause O(N^2) backtracking.
+    text = str(summary or "")[:400]
+    text = re.sub(r"<at\b[^>]{0,128}>([\s\S]{0,256}?)</at>", r"\1", text, flags=re.IGNORECASE)
+    text = re.sub(r"<text_tag\b[^>]{0,64}>([\s\S]{0,256}?)</text_tag>", r"\1", text, flags=re.IGNORECASE)
+    # Drop any unclosed / self-closing tag fragments so previews never leak raw markup.
+    text = re.sub(r"</?(?:at|person|text_tag)\b[^>]{0,128}>?", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
     text = re.sub(r"(?m)^\s*#{1,6}\s+", "", text)
     text = re.sub(r"```[a-zA-Z0-9_-]*", "", text)
@@ -372,7 +392,7 @@ def _escape_untrusted_markdown(text: str, *, max_len: Optional[int] = 300, prese
         collapsed = " ".join(raw.split())
     if max_len is not None:
         collapsed = collapsed[:max_len]
-    escaped = collapsed.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    escaped = escape_lark_tag_openers(neutralize_invalid_user_tags(collapsed), allow_mentions=False)
     return _UNTRUSTED_MD_ESCAPE_RE.sub(r"\\\1", escaped)
 
 
@@ -382,8 +402,29 @@ def _escape_untrusted_block(text: str) -> str:
 
 
 def _escape_feishu_tags(text: str) -> str:
-    """Neutralize Feishu/HTML tags while keeping core-authored Markdown formatting intact."""
-    return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    """Neutralize Feishu/HTML tag openers while keeping core-authored Markdown formatting intact.
+
+    Uses the same zero-width opener breaking as the main pipeline (idempotent; keeps ordinary
+    comparisons/ampersands like ``1 < 2`` or ``a & b`` untouched instead of HTML entities, which
+    Feishu Card 2.0 markdown displays literally)."""
+    return escape_lark_tag_openers(neutralize_invalid_user_tags(str(text or "")), allow_mentions=False)
+
+
+def _escape_feishu_tags_and_links(text: str) -> str:
+    """Neutralize Feishu/HTML tags AND Markdown links while keeping inline code/emphasis.
+
+    Iterates link degradation to a fixed point so nested forms like
+    ``[![img](u1)](u2)`` or ``[a [b]](u)`` cannot reconstitute a clickable link/image,
+    then backslash-escapes any leftover square brackets. Inline code and emphasis render.
+    """
+    out = str(text or "")
+    for _ in range(8):
+        nxt = re.sub(r"!?\[([^\]\n]*)\]\(([^)\n]*)\)", r"\1 (\2)", out)
+        if nxt == out:
+            break
+        out = nxt
+    out = out.replace("[", "\\[").replace("]", "\\]")
+    return _escape_feishu_tags(out)
 
 
 def _close_open_fence(markdown_text: str) -> str:
@@ -466,7 +507,7 @@ def build_static_card(
     prepare_markdown: bool = True,
 ) -> dict[str, Any]:
     """Build a standalone static Schema 2.0 card dict."""
-    content = prepare_card_markdown(markdown_text) if prepare_markdown else (markdown_text or " ")
+    content = prepare_card_markdown(markdown_text, escape_tags=True) if prepare_markdown else (markdown_text or " ")
     elements: list[dict[str, Any]] = [
         {
             "tag": "markdown",
@@ -475,7 +516,9 @@ def build_static_card(
         }
     ]
     if footer_note:
-        safe_footer = re.sub(r"<(?=\d)", "≤", footer_note)
+        safe_footer = prepare_card_markdown(
+            re.sub(r"<(?=\d)", "≤", footer_note), max_tables=0, allow_mentions=False, escape_tags=True
+        )
         elements.append(
             {
                 "tag": "markdown",
@@ -605,7 +648,7 @@ def build_approval_card(
     raw_desc = str(description).replace("```", "'''").strip() if description else ""
     # Core-authored notice lines: keep their wording, only neutralize tags (``<at>``) in case a locale carries them.
     notes_md = "\n\n".join(
-        str(n).strip().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        escape_lark_tag_openers(neutralize_invalid_user_tags(str(n).strip()), allow_mentions=False)
         for n in (notes or ())
         if str(n or "").strip()
     )
@@ -618,14 +661,15 @@ def build_approval_card(
         )
         lines = [f"{t('approval_command_label', lang)}\n{cmd_block}"]
         if desc_text:
-            safe_desc = prepare_card_markdown(desc_text)
+            safe_desc = prepare_card_markdown(desc_text, escape_tags=True, allow_mentions=False)
             desc_line = _close_open_fence(f"{t('approval_description_label', lang)} {safe_desc}")
             if desc_truncated:
                 desc_line = f"{desc_line}\n{trunc_notice}"
             lines.append(desc_line)
         if notes_md:
             lines.append(notes_md)
-        return "\n\n".join(lines)
+        # CardKit validates user resources even inside the command's code fence (ErrCode 100290).
+        return neutralize_invalid_user_tags("\n\n".join(lines), allow_mentions=False)
 
     columns: list[dict[str, Any]] = []
     for idx, (choice, label, btn_type) in enumerate(btn_specs):
@@ -721,11 +765,12 @@ def build_approval_resolved_card(
             lang=lang,
             empty_placeholder=t("approval_command_placeholder", lang),
         )
-        return (
+        return neutralize_invalid_user_tags(
             f"{t('approval_decision_label', lang)} {icon} {decision_label}\n"
             f"{t('approval_approver_label', lang)} `{actor_display}`\n"
             f"{t('approval_time_label', lang)} {ts}\n\n"
-            f"{cmd_block}"
+            f"{cmd_block}",
+            allow_mentions=False,
         )
 
     card = build_static_card(
@@ -1502,7 +1547,7 @@ def build_slash_confirm_resolved_card(
         ]
         if res_txt:
             lines.append("")
-            lines.append(prepare_card_markdown(res_txt))
+            lines.append(prepare_card_markdown(res_txt, escape_tags=True, allow_mentions=False))
         return "\n".join(lines)
 
     resolved_title = t("slash_confirm_resolved_title", lang, icon=icon, decision=decision_label)
@@ -1639,7 +1684,7 @@ def build_update_prompt_card(
     hint = t("update_prompt_default_hint", lang, default=safe_default) if safe_default else ""
     raw_prompt = prompt_text or ""
     trunc_notice = t("card_content_truncated_notice", lang)
-    body_md = f"{prepare_card_markdown(raw_prompt)}{hint}".strip() or " "
+    body_md = f"{prepare_card_markdown(raw_prompt, escape_tags=True, allow_mentions=False)}{hint}".strip() or " "
     columns = [
         {
             "tag": "column",
@@ -1712,7 +1757,7 @@ def build_update_prompt_card(
                 if n < len(raw_prompt)
                 else raw_prompt
             )
-            return f"{prepare_card_markdown(seg)}{hint}".strip() or " "
+            return f"{prepare_card_markdown(seg, escape_tags=True, allow_mentions=False)}{hint}".strip() or " "
 
         _fit_markdown_element_to_budget(
             card,
