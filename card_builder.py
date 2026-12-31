@@ -865,6 +865,7 @@ def build_clarify_card(
     *,
     multi_select: bool = False,
     lang: Optional[str] = None,
+    selected_indices: Optional[set[int]] = None,
 ) -> dict[str, Any]:
     """Build multi-choice form card OR single-choice buttons + inline custom-reply form card."""
     normalized_choices: list[tuple[str, str]] = []
@@ -889,22 +890,52 @@ def build_clarify_card(
     ]
 
     if multi_select and normalized_choices:
-        options, _option_value_map = normalize_clarify_multi_options(choices)
+        # Friendly multi-select: native Card 2.0 checkers inside the form, laid out 2 per row.
+        # Checkers carry NO `behaviors`, so ticking them is pure client-side state (zero callback,
+        # zero card reload); everything is submitted once via form_value on submit.
+        dedup_opts, _ = normalize_clarify_multi_options(choices)
+        all_toggle_labels = [
+            str((o.get("text") or {}).get("content") or o.get("value") or "") for o in dedup_opts
+        ]
+        toggle_labels = all_toggle_labels[:12]
+        hint = t("clarify_multi_toggle_hint", lang)
+        if len(all_toggle_labels) > len(toggle_labels):
+            hint = f"{hint}\n{t('clarify_multi_truncated_note', lang, shown=len(toggle_labels), total=len(all_toggle_labels))}"
+        elements.append(
+            {
+                "tag": "markdown",
+                "element_id": validate_element_id("clr_multi_hint"),
+                "content": hint,
+            }
+        )
+        sel_set = selected_indices or set()
+        # Single-column full-width checkers with tight spacing: compact vertically yet easy to
+        # tap anywhere on the row (2-column checkers had too small a hit target).
+        checker_rows: list[dict[str, Any]] = [
+            {
+                "tag": "checker",
+                "element_id": validate_element_id(f"clr_chk_{idx}"),
+                "name": f"clr_chk_{idx}",
+                "checked": idx in sel_set,
+                "overall_checkable": True,
+                "text": {"tag": "plain_text", "content": label[:80]},
+            }
+            for idx, label in enumerate(toggle_labels)
+        ]
+        submit_val = {
+            "hermes_route": "clarify",
+            "clarify_id": clarify_id,
+            "mode": "multi_submit",
+        }
         # Card 2.0 requirement: `form` MUST live at body top-level (never inside collapsible_panel).
         elements.append(
             {
                 "tag": "form",
                 "element_id": validate_element_id("clarify_form"),
                 "name": "clarify_form",
+                "vertical_spacing": "4px",
                 "elements": [
-                    {
-                        "tag": "multi_select_static",
-                        "element_id": validate_element_id("clr_multi"),
-                        "name": "clarify_choices",
-                        "width": "fill",
-                        "placeholder": {"tag": "plain_text", "content": t("clarify_multi_placeholder", lang)},
-                        "options": options,
-                    },
+                    *checker_rows,
                     {
                         "tag": "input",
                         "element_id": validate_element_id("clr_custom_in"),
@@ -920,22 +951,9 @@ def build_clarify_card(
                         "form_action_type": "submit",
                         "text": {"tag": "plain_text", "content": t("clarify_submit_button", lang)},
                         "type": "primary",
-                        "value": {
-                            "hermes_route": "clarify",
-                            "clarify_id": clarify_id,
-                            "mode": "multi_form",
-                        },
+                        "value": submit_val,
                         # Card 2.0 form submit buttons only echo action.value via behaviors.
-                        "behaviors": [
-                            {
-                                "type": "callback",
-                                "value": {
-                                    "hermes_route": "clarify",
-                                    "clarify_id": clarify_id,
-                                    "mode": "multi_form",
-                                },
-                            }
-                        ],
+                        "behaviors": [{"type": "callback", "value": submit_val}],
                     },
                 ],
             }

@@ -223,7 +223,9 @@ class CardActionRouter:
         self._adapter = adapter
         self._lock = threading.Lock()
         self._pickers: OrderedDict[str, ActivePickerState] = OrderedDict()
-        self._clarify_messages: OrderedDict[str, tuple[str, str, str, dict[str, str]]] = OrderedDict()  # clarify_id -> (message_id, question, chat_id, option_value_map)
+        self._clarify_messages: OrderedDict[str, tuple[str, str, str, dict[str, str]]] = OrderedDict()
+        self._clarify_selections: dict[str, set[int]] = {}  # clarify_id -> toggled choice indices
+        self._clarify_choices: dict[str, list[str]] = {}  # clarify_id -> ordered choice labels  # clarify_id -> (message_id, question, chat_id, option_value_map)
         self._approvals: OrderedDict[str, tuple[str, str]] = OrderedDict()  # request_id/session_key -> (command summary, chat_id)
         self._approval_session_chats: OrderedDict[str, str] = OrderedDict()  # session_key -> chat_id
         self._slash_confirms: OrderedDict[str, ActiveSlashConfirmState] = OrderedDict()
@@ -368,10 +370,28 @@ class CardActionRouter:
         *,
         chat_id: str = "",
         option_value_map: Optional[dict[str, str]] = None,
+        choices: Optional[list[str]] = None,
     ) -> None:
         if clarify_id and message_id:
             with self._lock:
                 self._handled_results.pop(f"clarify:{clarify_id}", None)
+                if choices is not None:
+                    vals: list[str] = []
+                    labels: dict[int, str] = {}
+                    for idx, c in enumerate(choices):
+                        if isinstance(c, dict):
+                            lbl = str(c.get("label") or c.get("value") or "").strip()
+                            val = str(c.get("value") or lbl).strip()
+                        else:
+                            lbl = val = str(c).strip()
+                        if val:
+                            labels[len(vals)] = lbl
+                            vals.append(val)
+                    self._clarify_choices[clarify_id] = vals
+                    if not hasattr(self, "_clarify_choice_labels"):
+                        self._clarify_choice_labels = {}
+                    self._clarify_choice_labels[clarify_id] = labels
+                self._clarify_selections.pop(clarify_id, None)
                 self._clarify_messages[clarify_id] = (
                     message_id,
                     question,
@@ -380,7 +400,19 @@ class CardActionRouter:
                 )
                 self._clarify_messages.move_to_end(clarify_id)
                 while len(self._clarify_messages) > self._MAX_CLARIFY_ENTRIES:
-                    self._clarify_messages.popitem(last=False)
+                    evicted_id, _ = self._clarify_messages.popitem(last=False)
+                    self._clarify_selections.pop(evicted_id, None)
+                    self._clarify_choices.pop(evicted_id, None)
+                    if hasattr(self, "_clarify_choice_labels"):
+                        self._clarify_choice_labels.pop(evicted_id, None)
+
+    def _forget_clarify(self, clarify_id: str) -> None:
+        """Drop all per-clarify state (call under self._lock)."""
+        self._clarify_messages.pop(clarify_id, None)
+        self._clarify_selections.pop(clarify_id, None)
+        self._clarify_choices.pop(clarify_id, None)
+        if hasattr(self, "_clarify_choice_labels"):
+            self._clarify_choice_labels.pop(clarify_id, None)
 
     def get_clarify_option_map(self, clarify_id: str) -> dict[str, str]:
         with self._lock:
@@ -717,7 +749,7 @@ class CardActionRouter:
             if replay is not None:
                 return replay
             with self._lock:
-                self._clarify_messages.pop(clarify_id, None)
+                self._forget_clarify(clarify_id)
             expired_notice = t("clarify_expired_notice", lang)
             return build_callback_response(
                 card_dict=build_clarify_retired_card(expired_notice, lang=lang),
@@ -730,7 +762,7 @@ class CardActionRouter:
         if mode == "custom_text":
             if not mark_awaiting_text(clarify_id):
                 with self._lock:
-                    self._clarify_messages.pop(clarify_id, None)
+                    self._forget_clarify(clarify_id)
                 return build_callback_response(
                     card_dict=build_clarify_retired_card(t("clarify_cancelled_notice", lang), lang=lang),
                     toast_text=t("clarify_invalid_toast", lang),
@@ -757,6 +789,78 @@ class CardActionRouter:
                 )
             answer = custom
             display_answer = custom
+        elif mode == "multi_toggle":
+            raw_idx = ctx.action_value.get("choice_index")
+            if isinstance(raw_idx, bool):
+                idx = -1
+            else:
+                try:
+                    idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    idx = -1
+            with self._lock:
+                ordered = list(self._clarify_choices.get(clarify_id) or [])[:12]
+                if not ordered or not (0 <= idx < len(ordered)):
+                    return build_callback_response(
+                        toast_text=t("clarify_invalid_toast", lang), toast_type="warning"
+                    )
+                sel = set(self._clarify_selections.get(clarify_id, set()))
+                if idx in sel:
+                    sel.discard(idx)
+                else:
+                    sel.add(idx)
+                self._clarify_selections[clarify_id] = sel
+            from .card_builder import build_clarify_card
+
+            updated = build_clarify_card(
+                clarify_id=clarify_id,
+                question=question,
+                choices=ordered,
+                multi_select=True,
+                lang=lang,
+                selected_indices=sel,
+            )
+            return build_callback_response(
+                card_dict=updated,
+                toast_text=t("clarify_multi_submit_count", lang, count=len(sel)) if sel else "",
+                toast_type="info",
+            )
+        elif mode == "multi_submit":
+            form = ctx.form_value or {}
+            custom = str(form.get("clarify_custom_text") or "").strip()
+            with self._lock:
+                sel = set(self._clarify_selections.get(clarify_id, set()))
+                ordered = list(self._clarify_choices.get(clarify_id) or [])[:12]
+            if not ordered:
+                # Session index lost (e.g. restart) -> fall back to the persisted pending choices.
+                ordered = []
+                for c in getattr(pending, "choices", None) or []:
+                    v = (c.get("value") or c.get("label")) if isinstance(c, dict) else c
+                    if str(v or "").strip():
+                        ordered.append(str(v).strip())
+                ordered = ordered[:12]
+            # Native checker cards report each box in form_value["clr_chk_<i>"]: when any checker
+            # key is present the form is AUTHORITATIVE (an all-unchecked submit must not silently
+            # resurrect stale server-side selections); only legacy toggle cards fall back to sel.
+            has_form_checkers = any(k.startswith("clr_chk_") for k in form)
+            checked = {
+                i for i in range(len(ordered))
+                if form.get(f"clr_chk_{i}") in (True, "true", "True", 1)
+            }
+            picked = sorted(checked) if has_form_checkers else sorted(sel)
+            items = [ordered[i] for i in picked if 0 <= i < len(ordered)]
+            if custom:
+                items.append(custom)
+            if not items:
+                return build_callback_response(
+                    toast_text=t("clarify_empty_selection_toast", lang),
+                    toast_type="warning",
+                )
+            answer = json.dumps(items, ensure_ascii=False)
+            with self._lock:
+                label_idx = dict((getattr(self, "_clarify_choice_labels", {}) or {}).get(clarify_id) or {})
+            picked_labels = [label_idx.get(i) or ordered[i] for i in picked if 0 <= i < len(ordered)]
+            display_answer = ", ".join(picked_labels + ([custom] if custom else []))
         elif mode == "multi_form":
             form = ctx.form_value or {}
             selected = form.get("clarify_choices")
@@ -793,14 +897,14 @@ class CardActionRouter:
         resolved = resolve_gateway_clarify(clarify_id, answer)
         if not resolved:
             with self._lock:
-                self._clarify_messages.pop(clarify_id, None)
+                self._forget_clarify(clarify_id)
             return build_callback_response(
                 card_dict=build_clarify_retired_card(t("clarify_cancelled_notice", lang), lang=lang),
                 toast_text=t("clarify_invalid_toast", lang),
                 toast_type="warning",
             )
         with self._lock:
-            self._clarify_messages.pop(clarify_id, None)
+            self._forget_clarify(clarify_id)
         card = build_clarify_resolved_card(question, display_answer, ctx.clicker_id, lang=lang)
         self._remember_handled_result("clarify", clarify_id, ctx.chat_id, card)
         return build_callback_response(

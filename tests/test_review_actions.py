@@ -115,13 +115,12 @@ class TestMultiSelectClarifyContract(_CoreClarifyCase):
         await adapter.send_clarify(CHAT, "Pick envs", choices, cid, entry.session_key, metadata={"thread_id": None})
         card = _sent_card(tr)
         self.assertIn("form", [el["tag"] for el in card["body"]["elements"]])
-        opts = card["body"]["elements"][1]["elements"][0]["options"]
-        picked = [o["value"] for o in opts]
-
+        import json as _json
+        self.assertEqual(_json.dumps(card, ensure_ascii=False).count('"tag": "checker"'), 2)
         resp = adapter._on_card_action(
             _trigger(
-                {"hermes_route": "clarify", "clarify_id": cid, "mode": "multi_form"},
-                form={"clarify_choices": picked, "clarify_custom_text": "canary"},
+                {"hermes_route": "clarify", "clarify_id": cid, "mode": "multi_submit"},
+                form={"clr_chk_0": True, "clr_chk_1": True, "clarify_custom_text": "canary"},
             )
         )
         self.assertEqual(resp.toast.type, "success")

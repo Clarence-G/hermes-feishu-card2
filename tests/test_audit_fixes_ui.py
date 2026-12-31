@@ -651,7 +651,8 @@ class TestP1ActionsHardening(unittest.IsolatedAsyncioTestCase):
 class TestCardBuilderBudgetSanitizationAndI18n(unittest.TestCase):
     def test_p0_4_form_submit_buttons_omit_legacy_action_type(self) -> None:
         clarify = build_clarify_card("clr_f", "Pick", ["A", "B"], multi_select=True)
-        clarify_btn = clarify["body"]["elements"][1]["elements"][2]
+        clarify_form = next(el for el in clarify["body"]["elements"] if el.get("tag") == "form")
+        clarify_btn = clarify_form["elements"][-1]
         self.assertEqual(clarify_btn["form_action_type"], "submit")
         self.assertNotIn("action_type", clarify_btn)
 
@@ -727,10 +728,13 @@ class TestCardBuilderBudgetSanitizationAndI18n(unittest.TestCase):
             {"label": "Long B", "value": prefix + "_B"},
         ]
         card = build_clarify_card("clr_dedup", "Pick:", choices, multi_select=True)
-        options = card["body"]["elements"][1]["elements"][0]["options"]
+        import json as _json
+        toggles = _json.dumps(card, ensure_ascii=False).count('"tag": "checker"')
+        self.assertEqual(toggles, 3)
+        from hermes_feishu_card2.card_builder import normalize_clarify_multi_options
+        options, _vmap = normalize_clarify_multi_options(choices)
         vals = [o["value"] for o in options]
         self.assertEqual(len(vals), len(set(vals)), f"Option values must be unique: {vals}")
-        self.assertEqual(len(vals), 3)
         self.assertTrue(all(len(v) <= 120 for v in vals))
 
     def test_p2_1_picker_ttl_expiration(self) -> None:

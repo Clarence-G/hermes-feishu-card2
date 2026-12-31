@@ -263,7 +263,7 @@
 ### 4.3 Clarify 澄清提问卡（Clarify Card，走静态 Card 2.0）
 - **独立静态卡片**，展示问题正文与选项按钮列表。
 - 单选与开放式模式：有选项时采用 `flex_mode: "stretch"` 响应式双列按钮网格（`value` 携带 `{"hermes_route": "clarify", "clarify_id": "...", "mode": "single", "choice_index": 0, ...}`）；同时在卡片顶层 `body.elements` 渲染内联 Card 2.0 `form`（`clarify_custom_form`：`input[name=clarify_custom_text]` + 带 `behaviors[type=callback].value` 的 `form_action_type: "submit"` 按钮，`mode: "single_custom_form"`），开放式问题则直接展示该输入框，用户无需切回聊天框输入（仍向后兼容旧卡片的 `mode: "custom_text"` 回调）。
-- 多选模式：使用 Card 2.0 `form` 容器（位于卡片顶层 `body.elements`，不可放进 `collapsible_panel`）+ `multi_select_static` + 可选 `input` + 提交按钮，从 `action.form_value` 读取选中集合并汇总结算，回调响应同步替换为已作答终态卡。
+- 多选模式：使用 Card 2.0 `form` 容器（位于卡片顶层 `body.elements`，不可放进 `collapsible_panel`）+ 原生 `checker` 勾选行（`name=clr_chk_<i>`，**不带 `behaviors`**，勾选仅为客户端状态、零回调；超 12 项截断并提示）+ 可选补充说明 `input`（`clarify_custom_text`）+ 提交按钮（`mode: "multi_submit"`，携带 `behaviors[type=callback]`），提交时以 `action.form_value` 中各勾选框布尔值为准（不复活服务端旧勾选；全空提交保留卡片并 toast 警告；仍兼容旧卡片的 `multi_toggle` 回调与 `multi_select_static` 表单值），汇总结算后同步替换为已作答终态卡。
 
 ### 4.4 模型 / 选项选择器卡（Model & Choice Picker Card，走静态 Card 2.0）
 - **独立静态卡片**，由 `GatewayRunner` 调用 `send_model_picker(...)` 或 `send_choice_picker(...)` 触发。

@@ -2598,6 +2598,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 question,
                 chat_id=chat_id,
                 option_value_map=option_value_map,
+                choices=(list(option_value_map.values())[:12] if (multi_select and choices) else None),
             )
         return res
 
