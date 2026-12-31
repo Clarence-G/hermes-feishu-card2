@@ -1347,7 +1347,7 @@ class CardStreamSession:
             return await self.set_status_notice(normalized)
         self._touch_activity()
         async with self._card_lock:
-            if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+            if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC} or getattr(self, "_interrupted", False):
                 return False
             if not self.card_id:
                 if self.state != StreamState.IDLE:
@@ -1357,6 +1357,10 @@ class CardStreamSession:
                     # (interrupted/closed sessions keep their state).
                     if not getattr(self, "_interrupted", False) and self.state == StreamState.CREATING:
                         self.state = StreamState.IDLE
+                    return False
+                if getattr(self, "_interrupted", False):
+                    # interrupt() landed mid-create (card already sent; interrupt() closes it once
+                    # we release the lock). Never write a transient grey ack onto it.
                     return False
             prev = self._hidden_panel_notice
             opened_here = prev == "" and not self._hidden_panel_footer_used and not self.full_text.strip()
@@ -1378,19 +1382,30 @@ class CardStreamSession:
 
     async def _clear_hidden_panel_notice_locked(self) -> bool:
         """Explicit virtual-id cleanup for a hidden-panel fold: drop the transient ack and
-        refresh (or delete) the grey element. Returns True only when confirmed cleaned."""
+        refresh (or delete) the grey element. Returns True only when confirmed cleaned.
+
+        ``_hidden_panel_footer_used`` is cleared only once cleanup is confirmed: if both DELETE
+        and the blank overwrite fail, keeping it True lets a later finalize / interrupt /
+        rollover (even with ``footer_stats=False``) or a repeated virtual-id delete retry,
+        instead of leaving a stale busy-ack on a settled card.
+        """
         had = bool(self._hidden_panel_notice) or self._hidden_panel_footer_used
         if not had:
             return False
         self._hidden_panel_notice = ""
-        self._hidden_panel_footer_used = False
         if self._combined_footer_note():
-            return await self._write_footer_note_locked()
-        return await self._clear_grey_footer_locked()
+            cleaned = await self._write_footer_note_locked()
+        else:
+            cleaned = await self._clear_grey_footer_locked()
+        if cleaned:
+            self._hidden_panel_footer_used = False
+        return cleaned
 
     async def _clear_grey_footer_locked(self) -> bool:
         """Delete the grey footer element; if DELETE fails, overwrite once to blank grey content
         (WARNING-logged) so no stale busy-ack stays visible. Returns True when confirmed cleared."""
+        if not self.card_id:
+            return False
         if not self._footer_note:
             return True
         deleted = await self._delete_element_safe(EL_FOOTER_NOTE)

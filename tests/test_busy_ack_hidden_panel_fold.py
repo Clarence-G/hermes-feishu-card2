@@ -414,3 +414,147 @@ class BusyAckHiddenPanelFoldTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tr.dup_posts, 0, "must not re-POST an existing footer_note element")
         finally:
             await adapter.disconnect()
+
+    # --- upstream maintainer review follow-ups (PR #37) ---
+    async def test_failed_virtual_clear_keeps_used_flag_so_finalize_retries(self):
+        # Review #1: when DELETE + blank overwrite BOTH fail, _hidden_panel_footer_used must stay
+        # True so finalize (even with footer_stats=False) still retries cleanup instead of
+        # leaving a stale busy-ack on the settled card.
+        from unittest.mock import patch as _p
+        from hermes_feishu_card2.transport import FeishuApiResult
+
+        adapter, tr, sess = await self._start(footer_stats=False)
+        try:
+            ack = await adapter.send("oc_d", REDIRECT_ACK, reply_to="om_f", metadata=None)
+            self.assertTrue(sess._hidden_panel_footer_used)
+            self.assertIn("Redirected", sess._footer_note)
+            orig_del = sess._delete_element_safe
+            orig_patch = sess._patch_element_safe
+
+            async def _fail_del(eid):
+                if eid == EL_FOOTER_NOTE:
+                    return False
+                return await orig_del(eid)
+
+            async def _fail_patch(eid, partial):
+                if eid == EL_FOOTER_NOTE:
+                    return FeishuApiResult(ok=False, code=500, msg="patch-boom")
+                return await orig_patch(eid, partial)
+
+            with _p.object(sess, "_delete_element_safe", side_effect=_fail_del), \
+                    _p.object(sess, "_patch_element_safe", side_effect=_fail_patch):
+                self.assertFalse(await adapter.delete_message("oc_d", ack.message_id))
+            self.assertTrue(
+                sess._hidden_panel_footer_used,
+                "failed cleanup must keep _hidden_panel_footer_used=True for later retry",
+            )
+            self.assertIn("Redirected", sess._footer_note)
+            # Network recovers: finalize (footer_stats=False) must retry and clean the card.
+            tr.calls.clear()
+            await adapter.send_stream_frame("最终答复", finalize=True, chat_id="oc_d", reply_to="om_in1")
+            ev = _footer_events(tr.calls)
+            self.assertTrue(
+                any(op == "delete" for op, _ in ev),
+                f"finalize must retry footer cleanup after earlier failure: {ev}",
+            )
+            self.assertEqual(sess._footer_note, "")
+            self.assertFalse(sess._hidden_panel_footer_used)
+        finally:
+            await adapter.disconnect()
+
+    async def test_failed_virtual_clear_allows_repeated_delete_retry(self):
+        # Review #1 (second half): a repeated delete_message on the same virtual id must retry
+        # rather than short-circuiting because the used flag was already cleared.
+        from unittest.mock import patch as _p
+        from hermes_feishu_card2.transport import FeishuApiResult
+
+        adapter, tr, sess = await self._start(footer_stats=False)
+        try:
+            ack = await adapter.send("oc_d", REDIRECT_ACK, reply_to="om_f", metadata=None)
+            orig_del = sess._delete_element_safe
+            orig_patch = sess._patch_element_safe
+
+            async def _fail_del(eid):
+                if eid == EL_FOOTER_NOTE:
+                    return False
+                return await orig_del(eid)
+
+            async def _fail_patch(eid, partial):
+                if eid == EL_FOOTER_NOTE:
+                    return FeishuApiResult(ok=False, code=500, msg="patch-boom")
+                return await orig_patch(eid, partial)
+
+            with _p.object(sess, "_delete_element_safe", side_effect=_fail_del), \
+                    _p.object(sess, "_patch_element_safe", side_effect=_fail_patch):
+                self.assertFalse(await adapter.delete_message("oc_d", ack.message_id))
+            tr.calls.clear()
+            self.assertTrue(await adapter.delete_message("oc_d", ack.message_id))
+            ev = _footer_events(tr.calls)
+            self.assertTrue(any(op == "delete" for op, _ in ev), f"expected retry DELETE: {ev}")
+            self.assertEqual(sess._footer_note, "")
+            self.assertFalse(sess._hidden_panel_footer_used)
+        finally:
+            await adapter.disconnect()
+
+    async def test_clear_grey_footer_without_card_id_returns_false_without_assertion(self):
+        # Review #2: _patch_element_safe asserts card_id is not None; guard card_id up front.
+        tr = _cs.FakeCardKitTransport()
+        sess = CardStreamSession(
+            transport=tr, chat_id="oc_nocard", show_thinking=False, show_tool_timeline=False,
+            panels_position="bottom", footer_stats=False, throttle_ms=0, qps_limit=1000.0,
+        )
+        self.assertIsNone(sess.card_id)
+        sess._footer_note = REDIRECT_ACK
+        self.assertFalse(await sess._clear_grey_footer_locked())
+        # Same guard via the hidden-panel clear entry point (must not raise, keeps used flag).
+        sess._hidden_panel_notice = REDIRECT_ACK
+        sess._hidden_panel_footer_used = True
+        async with sess._card_lock:
+            self.assertFalse(await sess._clear_hidden_panel_notice_locked())
+        self.assertTrue(sess._hidden_panel_footer_used)
+
+    async def test_fold_skips_grey_write_when_interrupted_while_waiting_for_lock(self):
+        # Review #3 (a): interrupt() flips _interrupted before acquiring _card_lock, so state can
+        # still be STREAMING. If fold passed the pre-lock check and is queued on _card_lock when
+        # the interrupt lands, the in-lock re-check must stop it writing onto the interrupted card.
+        import asyncio
+
+        adapter, tr, sess = await self._start(footer_stats=False)
+        try:
+            async with sess._card_lock:
+                task = asyncio.create_task(sess.fold_busy_ack_notice(REDIRECT_ACK))
+                await asyncio.sleep(0)  # let fold pass the pre-lock check and queue on _card_lock
+                sess._interrupted = True
+                tr.calls.clear()
+            self.assertFalse(await task)
+            self.assertEqual(_footer_events(tr.calls), [], "must not write grey ack onto interrupted card")
+            self.assertFalse(sess._hidden_panel_footer_used)
+            self.assertEqual(sess._hidden_panel_notice, "")
+        finally:
+            await adapter.disconnect()
+
+    async def test_fold_skips_grey_write_when_interrupted_during_initial_create(self):
+        # Review #3 (b): _create_initial_card() returns True when interrupt() lands mid-create
+        # (card already sent; interrupt() will close it once the lock is released). Fold must
+        # re-check _interrupted after creation and not write a grey ack onto that card.
+        tr = _cs.FakeCardKitTransport()
+        sess = CardStreamSession(
+            transport=tr, chat_id="oc_race", show_thinking=False, show_tool_timeline=False,
+            panels_position="bottom", footer_stats=False, throttle_ms=0, qps_limit=1000.0,
+        )
+        orig_send = tr.send_message
+
+        async def _interrupting_send(*args, **kwargs):
+            res = await orig_send(*args, **kwargs)
+            sess._interrupted = True
+            return res
+
+        tr.send_message = _interrupting_send
+        self.assertFalse(await sess.fold_busy_ack_notice(REDIRECT_ACK))
+        ev = _footer_events([
+            {"method": c["method"], "uri": c.get("uri") or "", "paths": c.get("paths") or {}, "body": c.get("body") or {}}
+            for c in tr.calls
+        ])
+        self.assertEqual(ev, [], f"must not write grey ack after mid-create interrupt: {ev}")
+        self.assertFalse(sess._hidden_panel_footer_used)
+        self.assertEqual(sess._hidden_panel_notice, "")
