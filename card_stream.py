@@ -4172,6 +4172,11 @@ class CardStreamManager:
                 loop=loop,
                 completion_notify=getattr(settings, "completion_notify", False),
                 completion_notify_min_seconds=getattr(settings, "completion_notify_min_seconds", 0),
+                mention_resolver=(
+                    _make_throttled_mention_resolver(getattr(self._adapter, "mention_snapshot", None))
+                    if getattr(settings, "resolve_user_names", True)
+                    else None
+                ),
             )
             session._owner_session_key = _current_session_key()
             occupied = self._sessions.get(key)
