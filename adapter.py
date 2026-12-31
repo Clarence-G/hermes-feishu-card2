@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -101,6 +102,7 @@ from .turn_registry import get_turn_registry
 logger = logging.getLogger(__name__)
 
 _VALID_REPLY_MSG_RE = re.compile(r"^om_[a-zA-Z0-9_]+$")
+_OU_ID_FULL_RE = re.compile(r"ou_[A-Za-z0-9]{1,64}")
 _MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+\s*")
 _QUOTED_TEXT_MAX_CHARS = 2000
 _SEND_RESULT_FIELDS = {f.name for f in dataclasses.fields(SendResult)} if dataclasses.is_dataclass(SendResult) else set()
@@ -642,6 +644,18 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         # Bounded cache mapping inbound message_id -> sender open_id for Stop-button ownership in groups.
         self._message_senders: OrderedDict[str, str] = OrderedDict()
         self._max_sender_cache = 2048
+        # Bounded caches for sender display-name resolution (roster REST calls are post-gating only):
+        # open_id -> (name, fetched_at), chat_id -> last successful roster fetch,
+        # chat_id -> (failed_at, cooldown_s) per-chat failure backoff, and per-chat single-flight tasks.
+        self._user_names: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        # Bounded LRU of group chat_id -> known member open_ids (populated from roster fetches,
+        # inbound authorized messages, and harvested mentions) for chat-scoped mention resolution.
+        self._chat_member_ids: OrderedDict[str, set[str]] = OrderedDict()
+        self._chat_members_fetched: OrderedDict[str, float] = OrderedDict()
+        self._chat_members_failed: OrderedDict[str, tuple[float, float]] = OrderedDict()
+        self._chat_members_inflight: dict[str, Any] = {}
+        self._max_user_name_cache = 2048
+        self._max_chat_members_per_chat = 512
         # Bounded LRU cache mapping chat_id -> normalized chat_type ("dm" | "group" | "forum").
         # Feishu DM and group chat_ids both start with "oc_", so prefix matching is invalid.
         self._chat_types: OrderedDict[str, str] = OrderedDict()
@@ -803,6 +817,324 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return None
         with self._cache_lock:
             return self._message_senders.get(message_id.strip())
+
+    def _ensure_name_caches(self) -> None:
+        """Lazily create name caches and their lock (resilient to subclasses that skip ``super().__init__``)."""
+        if not hasattr(self, "_cache_lock"):
+            self._cache_lock = threading.RLock()
+        if not hasattr(self, "_user_names"):
+            self._user_names = OrderedDict()
+        if not hasattr(self, "_chat_member_ids"):
+            self._chat_member_ids = OrderedDict()
+        if not hasattr(self, "_chat_members_fetched"):
+            self._chat_members_fetched = OrderedDict()
+        if not hasattr(self, "_chat_members_failed"):
+            self._chat_members_failed = OrderedDict()
+        if not hasattr(self, "_chat_members_inflight"):
+            self._chat_members_inflight = {}
+        if not hasattr(self, "_max_user_name_cache"):
+            self._max_user_name_cache = 2048
+        if not hasattr(self, "_max_chat_members_per_chat"):
+            self._max_chat_members_per_chat = 512
+        if not hasattr(self, "_max_chat_type_cache"):
+            self._max_chat_type_cache = 2048
+
+    @staticmethod
+    def _sanitize_display_name(name: Any) -> str:
+        """Normalize and strip control/format chars (incl. zero-width & bidi) and angle brackets."""
+        import unicodedata
+
+        raw = unicodedata.normalize("NFKC", str(name or ""))
+        cleaned = "".join(
+            ch for ch in raw
+            if unicodedata.category(ch) not in {"Cc", "Cf"} and ch not in "<>"
+        ).strip()
+        return cleaned[:64]
+
+    def _is_dm_chat_for_mentions(self, chat_id: str) -> bool:
+        """True when ``chat_id`` is definitely a 1:1 DM (``ou_`` target or cached DM chat_type)."""
+        cid = str(chat_id or "").strip()
+        if not cid:
+            return True
+        if cid.startswith("ou_"):
+            return True
+        chat_types = getattr(self, "_chat_types", None)
+        if chat_types:
+            with self._cache_lock:
+                if chat_types.get(cid) == "dm":
+                    return True
+        return False
+
+    def _record_chat_member(self, chat_id: Optional[str], open_id: Optional[str]) -> None:
+        """Track ``open_id`` as a known member of group ``chat_id`` (bounded LRU of chats)."""
+        cid = str(chat_id or "").strip()
+        oid = str(open_id or "").strip()
+        if not cid.startswith("oc_") or not _OU_ID_FULL_RE.fullmatch(oid):
+            return
+        if self._bot_open_id and oid == self._bot_open_id:
+            return
+        self._ensure_name_caches()
+        if self._is_dm_chat_for_mentions(cid):
+            return
+        cap = self._max_chat_members_per_chat
+        with self._cache_lock:
+            members = self._chat_member_ids.get(cid)
+            if members is None:
+                members = set()
+                self._chat_member_ids[cid] = members
+            self._chat_member_ids.move_to_end(cid)
+            if oid in members or len(members) < cap:
+                members.add(oid)
+            while len(self._chat_member_ids) > self._max_user_name_cache:
+                self._chat_member_ids.popitem(last=False)
+
+    def remember_user_name(
+        self, open_id: Optional[str], name: Optional[str], *, chat_id: Optional[str] = None
+    ) -> None:
+        """Cache an ``open_id -> display name`` pair (e.g. harvested free from message mentions)."""
+        oid = str(open_id or "").strip()
+        nm = self._sanitize_display_name(name)
+        if not _OU_ID_FULL_RE.fullmatch(oid) or not nm:
+            return
+        if self._bot_open_id and oid == self._bot_open_id:
+            return
+        self._ensure_name_caches()
+        with self._cache_lock:
+            self._user_names[oid] = (nm, time.monotonic())
+            self._user_names.move_to_end(oid)
+            while len(self._user_names) > self._max_user_name_cache:
+                self._user_names.popitem(last=False)
+        if chat_id:
+            self._record_chat_member(chat_id, oid)
+
+    def mention_snapshot(self, chat_id: Optional[str] = None) -> Callable[[str], Optional[str]]:
+        """Build an O(1) ``name -> open_id`` lookup snapshot for one render/flush pass.
+
+        Avoids re-reading ``behavior_settings`` and scanning the 2048-entry LRU under lock for
+        every ``@`` candidate during markdown rendering. Ambiguous names (two members with the
+        same sanitized name) map to ``None``; ambiguity is evaluated per scope, so same-named
+        members in different chats still resolve inside their own chat.
+
+        Scope rules:
+        - ``chat_id`` given (group/forum): only open_ids known to belong to that chat (via roster
+          fetch, authorized inbound messages, or harvested mentions there) are eligible; static
+          ``user_names`` config entries override cache entries for members of that chat only.
+        - ``chat_id`` empty/omitted, a DM/p2p chat (``ou_`` target or cached ``dm`` chat_type), or
+          a chat with no known members: returns an empty lookup (no global fallback) when
+          ``chat_id`` is passed. Passing ``chat_id=None`` explicitly keeps the legacy
+          process-wide snapshot for internal helpers such as :meth:`open_id_for_name`.
+        """
+        scoped = chat_id is not None
+        cid = str(chat_id or "").strip()
+        if scoped and (not cid or self._is_dm_chat_for_mentions(cid)):
+            return lambda _name: None
+
+        settings = self.behavior_settings
+        bot_oid = self._bot_open_id or ""
+        table: dict[str, Optional[str]] = {}
+        ambiguous: set[str] = set()
+        allowed_oids: Optional[set[str]] = None
+        ttl = self._name_ttl()
+        now = time.monotonic()
+        self._ensure_name_caches()
+        if scoped:
+            with self._cache_lock:
+                members = self._chat_member_ids.get(cid)
+                if members:
+                    self._chat_member_ids.move_to_end(cid)
+                    allowed_oids = set(members)
+            if not allowed_oids:
+                return lambda _name: None
+
+        def _add(oid: str, raw_name: Any) -> None:
+            oid_s = str(oid or "").strip()
+            if not _OU_ID_FULL_RE.fullmatch(oid_s) or (bot_oid and oid_s == bot_oid):
+                return
+            if allowed_oids is not None and oid_s not in allowed_oids:
+                return
+            nm = self._sanitize_display_name(raw_name)
+            if not nm or nm in ambiguous:
+                return
+            if nm in table and table[nm] != oid_s:
+                table[nm] = None
+                ambiguous.add(nm)
+            else:
+                table[nm] = oid_s
+
+        with self._cache_lock:
+            for oid, (nm, ts) in self._user_names.items():
+                if (now - ts) <= ttl:
+                    _add(oid, nm)
+        # Static config overrides cache entries (within scope when chat-scoped).
+        for oid, nm in (getattr(settings, "user_names", None) or {}).items():
+            oid_s = str(oid)
+            if allowed_oids is not None and oid_s not in allowed_oids:
+                continue
+            nm_s = self._sanitize_display_name(nm)
+            if nm_s:
+                ambiguous.discard(nm_s)
+                if _OU_ID_FULL_RE.fullmatch(oid_s) and oid_s != bot_oid:
+                    table[nm_s] = oid_s
+
+        def _lookup(name: str) -> Optional[str]:
+            return table.get(self._sanitize_display_name(name))
+
+        return _lookup
+
+    def open_id_for_name(self, name: Optional[str], *, chat_id: Optional[str] = None) -> Optional[str]:
+        """Reverse lookup ``display name -> open_id`` (static map first, then cache; unique only)."""
+        return self.mention_snapshot(chat_id)(str(name or ""))
+
+    def _harvest_mention_names(self, mentions: Any, *, chat_id: Optional[str] = None) -> None:
+        """Learn ``open_id -> name`` pairs carried for free inside an inbound event's mentions."""
+        if not getattr(self.behavior_settings, "resolve_user_names", True):
+            return
+        for m in mentions or ():
+            mid = getattr(m, "id", None)
+            oid = getattr(mid, "open_id", None) if mid is not None else None
+            if not oid and isinstance(m, dict):
+                oid = (m.get("id") or {}).get("open_id") if isinstance(m.get("id"), dict) else None
+            nm = getattr(m, "name", None) if not isinstance(m, dict) else m.get("name")
+            self.remember_user_name(oid, nm, chat_id=chat_id)
+
+    def _name_ttl(self) -> float:
+        return float(getattr(self.behavior_settings, "user_names_ttl_seconds", 3600) or 3600)
+
+    def _cached_user_name(self, open_id: str) -> Optional[str]:
+        static_map = getattr(self.behavior_settings, "user_names", None) or {}
+        if open_id in static_map:
+            cleaned = self._sanitize_display_name(static_map[open_id])
+            if cleaned:
+                return cleaned
+        ttl = self._name_ttl()
+        now = time.monotonic()
+        self._ensure_name_caches()
+        with self._cache_lock:
+            hit = self._user_names.get(open_id)
+            if hit is not None:
+                nm, ts = hit
+                if now - ts <= ttl:
+                    self._user_names.move_to_end(open_id)
+                    return nm
+                self._user_names.pop(open_id, None)
+        return None
+
+    def _roster_state(self, chat_id: str) -> tuple[bool, bool]:
+        """Return ``(fresh_ok, in_failure_cooldown)`` for a chat's member roster."""
+        now = time.monotonic()
+        self._ensure_name_caches()
+        with self._cache_lock:
+            expires_at = self._chat_members_fetched.get(chat_id)
+            fail = self._chat_members_failed.get(chat_id)
+            if fail is not None and (now - fail[0]) > 3600.0:
+                self._chat_members_failed.pop(chat_id, None)
+                fail = None
+        fresh = expires_at is not None and now <= expires_at
+        cooling = fail is not None and (now - fail[0]) <= fail[1]
+        return fresh, cooling
+
+    def _mark_roster_ok(self, chat_id: str, *, truncated: bool = False) -> None:
+        self._ensure_name_caches()
+        base_ttl = self._name_ttl()
+        ttl = min(300.0, base_ttl) if truncated else base_ttl
+        with self._cache_lock:
+            self._chat_members_fetched[chat_id] = time.monotonic() + ttl
+            self._chat_members_fetched.move_to_end(chat_id)
+            self._chat_members_failed.pop(chat_id, None)
+            while len(self._chat_members_fetched) > self._max_user_name_cache:
+                self._chat_members_fetched.popitem(last=False)
+
+    def _mark_roster_failed(self, chat_id: str, *, cooldown: float) -> None:
+        self._ensure_name_caches()
+        with self._cache_lock:
+            self._chat_members_failed[chat_id] = (time.monotonic(), cooldown)
+            self._chat_members_failed.move_to_end(chat_id)
+            while len(self._chat_members_failed) > self._max_user_name_cache:
+                self._chat_members_failed.popitem(last=False)
+
+    async def _fetch_roster_once(self, chat_id: str) -> None:
+        """Single-flight roster fetch: concurrent callers in the same chat share one request."""
+        self._ensure_name_caches()
+        task = self._chat_members_inflight.get(chat_id)
+        if task is None:
+            task = asyncio.ensure_future(self._fetch_roster(chat_id))
+            self._chat_members_inflight[chat_id] = task
+
+            def _clear_inflight(_t: Any, c: str = chat_id) -> None:
+                # Guard against clearing a newer task registered after reconnect/clear.
+                if self._chat_members_inflight.get(c) is _t:
+                    self._chat_members_inflight.pop(c, None)
+
+            task.add_done_callback(_clear_inflight)
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=3.0)
+        except Exception as exc:  # noqa: BLE001 - name lookup must never break inbound
+            logger.debug("[feishu_card2] roster await(%s) failed: %s", chat_id, exc)
+
+    async def _fetch_roster(self, chat_id: str) -> None:
+        transport = self.transport
+        try:
+            res = await asyncio.wait_for(transport.get_chat_members(chat_id), timeout=6.0)
+            if res is None or not getattr(res, "ok", False):
+                code = getattr(res, "code", None)
+                msg = getattr(res, "msg", "")
+                # Permission errors (missing scope 99991672 / no access 99991679) cool down longer;
+                # 99991663 is an expired/invalid tenant token (transient) and uses the short cooldown.
+                cooldown = 1800.0 if code in (99991672, 99991679) else 120.0
+                logger.warning(
+                    "[feishu_card2] get_chat_members(%s) failed code=%s msg=%s (cooldown=%ss)",
+                    chat_id, code, msg, int(cooldown),
+                )
+                self._mark_roster_failed(chat_id, cooldown=cooldown)
+                return
+            data = res.data if isinstance(res.data, dict) else {}
+            for item in (data.get("items") or []):
+                if isinstance(item, dict):
+                    self.remember_user_name(item.get("member_id"), item.get("name"), chat_id=chat_id)
+            self._mark_roster_ok(chat_id, truncated=bool(data.get("truncated")))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[feishu_card2] get_chat_members(%s) error: %s", chat_id, exc)
+            self._mark_roster_failed(chat_id, cooldown=120.0)
+
+    async def _resolve_sender_name(
+        self, chat_id: str, open_id: Optional[str], *, is_group: bool = True
+    ) -> Optional[str]:
+        """Best-effort display name for an *already authorized* sender; never raises.
+
+        Order: static ``user_names`` config -> LRU cache (incl. names harvested free from
+        mentions) -> one single-flight cached chat-roster fetch per group per TTL (groups only;
+        DMs skip the roster call and return ``None`` when unknown so core keeps ``**User ID:**``).
+        Unknown group senders (bots/agents, which Feishu's roster omits) get an explicit
+        ``unknown:<id6>`` label so shared sessions never leave the model guessing who spoke.
+        Contact API is intentionally NOT used (rejects bot open_ids with 41050).
+        """
+        oid = str(open_id or "").strip()
+        if not _OU_ID_FULL_RE.fullmatch(oid) or not getattr(self.behavior_settings, "resolve_user_names", True):
+            return None
+        fallback: Optional[str] = f"unknown:{oid[-6:]}" if is_group else None
+        try:
+            cached = self._cached_user_name(oid)
+            if cached:
+                return cached
+            cid = str(chat_id or "").strip()
+            transport = self.transport
+            if (
+                is_group
+                and cid.startswith("oc_")
+                and transport is not None
+                and inspect.iscoroutinefunction(getattr(transport, "get_chat_members", None))
+            ):
+                fresh, cooling = self._roster_state(cid)
+                if not fresh and not cooling:
+                    await self._fetch_roster_once(cid)
+                    cached = self._cached_user_name(oid)
+                    if cached:
+                        return cached
+        except Exception as exc:  # noqa: BLE001 - fail-open, never drop the inbound message
+            logger.debug("[feishu_card2] _resolve_sender_name(%s) degraded: %s", oid, exc)
+        return fallback
 
     def remember_chat_type(self, chat_id: Optional[str], chat_type: Optional[str]) -> None:
         cid = str(chat_id or "").strip()
@@ -968,6 +1300,13 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self._mark_disconnected()
 
     async def disconnect(self) -> None:
+        for _t in list(getattr(self, "_chat_members_inflight", {}).values()):
+            try:
+                _t.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        if hasattr(self, "_chat_members_inflight"):
+            self._chat_members_inflight.clear()
         self._mark_disconnected()
         close_all = getattr(self._stream_manager, "close_all", None)
         if callable(close_all):
@@ -2072,6 +2411,18 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         mentions = getattr(message, "mentions", None) or []
         settings = self.behavior_settings
         mention_free_ids = set(parse_csv_list(getattr(settings, "mention_free_chat_ids", "")))
+        # Pure in-memory, zero-REST harvest before mention gating: any authorized message in an
+        # admitted group that @s a user or bot teaches us their display name even when it does
+        # not @ this bot. Reuse the single inbound authorization check (local only, includes
+        # allow_all_users DM-only group gating, GATEWAY_ALLOWED_USERS and pairing) so
+        # unauthorized groups/senders can never poison the shared name or membership caches.
+        if is_group and self._is_inbound_fetch_authorized(
+            sender_open_id=sender_open_id,
+            chat_type=chat_type,
+            chat_id=chat_id,
+            thread_id=thread_id,
+        ):
+            self._harvest_mention_names(mentions, chat_id=chat_id)
         need_mention = settings.require_mention_in_group and (chat_id not in mention_free_ids)
         if is_group and need_mention:
             if not self._bot_open_id and mentions:
@@ -2174,6 +2525,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
 
         if fetch_allowed:
             self.remember_chat_type(chat_id, chat_type)
+            if is_group:
+                self._record_chat_member(chat_id, sender_open_id)
             self.remember_message_thread(message_id, thread_id)
             if thread_id and str(thread_id).startswith("om_"):
                 # Also index root/parent so stream frames resolve via lookup_thread_for_reply.
@@ -2190,10 +2543,20 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 reply_to_message_id
             )
 
+        # Post-gating only (AGENTS.md rule 2): resolve the authorized sender's display name from
+        # cache / group roster so group sessions know who is speaking instead of an opaque ou_ id.
+        # Never call Feishu when inbound fetch is not authorized for this sender.
+        sender_name = (
+            await self._resolve_sender_name(chat_id, sender_open_id, is_group=is_group)
+            if fetch_allowed
+            else None
+        )
+
         source = self.build_source(
             chat_id=chat_id,
             chat_type=chat_type,
             user_id=sender_open_id or None,
+            user_name=sender_name,
             thread_id=thread_id,
             message_id=message_id or None,
         )

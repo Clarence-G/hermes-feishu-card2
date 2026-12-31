@@ -7,6 +7,7 @@ from display/behavior toggles stored under ``plugins.entries.feishu-card2.settin
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -274,6 +275,9 @@ class FeishuCard2BehaviorSettings:
     show_thinking: bool = True
     show_tool_timeline: bool = True
     inline_tool_chips: bool = False
+    resolve_user_names: bool = True
+    user_names: dict[str, str] = field(default_factory=dict)
+    user_names_ttl_seconds: int = 3600
     footer_stats: bool = True
     footer_capture_unflagged: bool = True
     throttle_ms: int = DEFAULT_THROTTLE_MS
@@ -294,6 +298,40 @@ class FeishuCard2BehaviorSettings:
     show_stop_button: bool = True
     completion_notify: bool = False
     completion_notify_min_seconds: int = 0
+
+
+def parse_str_map(value: Any) -> dict[str, str]:
+    """Parse ``{"k": "v"}``, a JSON object string, or ``"k1=v1,k2=v2"`` into ``dict[str, str]``."""
+    out: dict[str, str] = {}
+    if isinstance(value, dict):
+        items = list(value.items())
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        if text.startswith("{"):
+            if len(text) > 65536:
+                return out
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError, RecursionError):
+                parsed = None
+            if isinstance(parsed, dict):
+                items = list(parsed.items())
+            else:
+                return out
+        else:
+            items = [part.split("=", 1) for part in text.split(",") if "=" in part]
+    else:
+        return out
+    for pair in items:
+        try:
+            k, v = pair[0], pair[1]
+        except (IndexError, TypeError):
+            continue
+        ks = "" if k is None else str(k).strip()
+        vs = "" if v is None else "".join(ch for ch in str(v) if ch >= " " and ch != "\x7f").strip()[:64]
+        if ks and vs:
+            out[ks] = vs
+    return out
 
 
 def _extract_extra(config: Any) -> dict[str, Any]:
@@ -339,6 +377,11 @@ def resolve_behavior_settings(
         show_thinking=parse_bool(reader("show_thinking", True), True),
         show_tool_timeline=parse_bool(reader("show_tool_timeline", True), True),
         inline_tool_chips=parse_bool(reader("inline_tool_chips", False), False),
+        resolve_user_names=parse_bool(reader("resolve_user_names", True), True),
+        user_names=parse_str_map(reader("user_names", {})),
+        user_names_ttl_seconds=parse_int(
+            reader("user_names_ttl_seconds", 3600), 3600, min_value=60, max_value=86400
+        ),
         footer_stats=parse_bool(reader("footer_stats", True), True),
         footer_capture_unflagged=parse_bool(reader("footer_capture_unflagged", True), True),
         throttle_ms=parse_int(reader("throttle_ms", DEFAULT_THROTTLE_MS), DEFAULT_THROTTLE_MS, min_value=50, max_value=2000),

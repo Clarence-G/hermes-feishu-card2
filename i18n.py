@@ -680,8 +680,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "zh": "2. 开启 WebSocket 长连接订阅：im.message.receive_v1 与 card.action.trigger",
     },
     "setup_step_3": {
-        "en": "3. Recommended scopes: im:message, im:message:send_as_bot, im:message:readonly, im:message.p2p_msg:readonly, im:message.group_at_msg:readonly, im:message.reactions:write_only, im:chat:readonly, cardkit:card:write, cardkit:card:read, im:resource.",
-        "zh": "3. 权限建议：im:message、im:message:send_as_bot、im:message:readonly、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:message.reactions:write_only、im:chat:readonly、cardkit:card:write、cardkit:card:read、im:resource",
+        "en": "3. Recommended scopes: im:message, im:message:send_as_bot, im:message:readonly, im:message.p2p_msg:readonly, im:message.group_at_msg:readonly, im:message.reactions:write_only, im:chat:readonly, im:chat.members:read (optional, group sender names), cardkit:card:write, cardkit:card:read, im:resource.",
+        "zh": "3. 权限建议：im:message、im:message:send_as_bot、im:message:readonly、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:message.reactions:write_only、im:chat:readonly、im:chat.members:read（可选，群发言人姓名）、cardkit:card:write、cardkit:card:read、im:resource",
     },
     "setup_prompt_app_id": {
         "en": "Feishu App ID (cli_...)",
