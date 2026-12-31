@@ -1023,6 +1023,38 @@ class FeishuTransport:
             paths={"chat_id": chat_id},
         )
 
+    async def get_chat_members(self, chat_id: str, *, max_pages: int = 3) -> FeishuApiResult:
+        """Fetch chat members (open_id + name) via GET /open-apis/im/v1/chats/:chat_id/members.
+
+        Bounded to ``max_pages`` pages so a huge group can never stall inbound handling.
+        Requires ``im:chat.members:read`` (or broader ``im:chat:readonly``).
+        """
+        items: list[dict[str, Any]] = []
+        page_token = ""
+        truncated = False
+        for _page in range(max(1, max_pages)):
+            queries = [("member_id_type", "open_id"), ("page_size", "100")]
+            if page_token:
+                queries.append(("page_token", page_token))
+            res = await self.request_json(
+                "GET",
+                "/open-apis/im/v1/chats/:chat_id/members",
+                paths={"chat_id": chat_id},
+                queries=queries,
+            )
+            if not res.ok:
+                return res
+            data = res.data if isinstance(res.data, dict) else {}
+            batch = data.get("items")
+            if isinstance(batch, list):
+                items.extend(x for x in batch if isinstance(x, dict))
+            page_token = str(data.get("page_token") or "")
+            if not data.get("has_more") or not page_token:
+                break
+        else:
+            truncated = True
+        return FeishuApiResult(ok=True, code=0, data={"items": items, "truncated": truncated})
+
     async def get_message(
         self,
         message_id: str,

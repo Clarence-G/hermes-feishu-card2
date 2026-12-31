@@ -408,6 +408,8 @@ class TestManifestConfigParity(unittest.TestCase):
     @staticmethod
     def _parse_yaml_scalar(raw: str):
         val = raw.strip()
+        if val == "{}":
+            return {}
         if not val:
             return ""
         if val.startswith("[") and val.endswith("]"):
@@ -495,9 +497,9 @@ class TestManifestConfigParity(unittest.TestCase):
         defaults_obj = resolve_behavior_settings(lambda _k, d=None: d)
 
         self.assertEqual(set(schema.keys()), set(dc_fields.keys()))
-        self.assertEqual(len(schema), 24)
+        self.assertEqual(len(schema), 27)
 
-        type_map = {"bool": bool, "int": int, "str": str}
+        type_map = {"bool": bool, "int": int, "str": str, "dict": dict}
         for key, spec in schema.items():
             expected_default = getattr(defaults_obj, key)
             self.assertIn(spec["type"], type_map, f"Unexpected schema type for {key}: {spec['type']}")
