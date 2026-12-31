@@ -36,7 +36,11 @@ SUPPORTED_LANGUAGES = frozenset({"en", "zh"})
 DEFAULT_PANEL_STREAMING_MODE = "fixed-window"
 SUPPORTED_PANEL_STREAMING_MODES = frozenset({"fixed-window", "compact"})
 DEFAULT_PANELS_POSITION = "top"
-SUPPORTED_PANELS_POSITIONS = frozenset({"top", "bottom"})
+SUPPORTED_PANELS_POSITIONS = frozenset({"top", "bottom", "off"})
+DEFAULT_PANEL_WIDTH = "full"
+SUPPORTED_PANEL_WIDTHS = frozenset({"full", "auto"})
+DEFAULT_CARD_WIDTH_MODE = "fill"
+SUPPORTED_CARD_WIDTH_MODES = frozenset({"fill", "default", "compact"})
 DEFAULT_THROTTLE_MS = 200
 DEFAULT_THINKING_THROTTLE_MS = 500
 DEFAULT_PANEL_THROTTLE_MS = DEFAULT_THINKING_THROTTLE_MS
@@ -163,13 +167,35 @@ def normalize_panel_streaming_mode(value: Any) -> str:
 
 
 def normalize_panels_position(value: Any) -> str:
-    """Normalize panel position relative to reply body to ``'top'`` or ``'bottom'``."""
+    """Normalize panel placement to ``'top'``, ``'bottom'`` or ``'off'`` (hide thinking/tool panel)."""
     if value is None or isinstance(value, bool):
         return DEFAULT_PANELS_POSITION
     token = str(value).strip().lower()
     if token in {"bottom", "below", "after"}:
         return "bottom"
+    if token in {"off", "hidden", "hide", "none", "disabled"}:
+        return "off"
     return DEFAULT_PANELS_POSITION
+
+
+def normalize_panel_width(value: Any) -> str:
+    """Normalize collapsible panel width to ``'full'`` or ``'auto'`` (hug title width)."""
+    if value is None or isinstance(value, bool):
+        return DEFAULT_PANEL_WIDTH
+    token = str(value).strip().lower()
+    if token in {"auto", "fit", "hug", "shrink"}:
+        return "auto"
+    return DEFAULT_PANEL_WIDTH
+
+
+def normalize_card_width_mode(value: Any) -> str:
+    """Normalize Card 2.0 ``config.width_mode`` to ``'fill'``, ``'default'`` (600px) or ``'compact'`` (400px)."""
+    if value is None or isinstance(value, bool):
+        return DEFAULT_CARD_WIDTH_MODE
+    token = str(value).strip().lower()
+    if token in SUPPORTED_CARD_WIDTH_MODES:
+        return token
+    return DEFAULT_CARD_WIDTH_MODE
 
 
 def is_allowed_domain_url(url: str) -> bool:
@@ -259,6 +285,8 @@ class FeishuCard2BehaviorSettings:
     thinking_max_chars: int = DEFAULT_THINKING_MAX_CHARS
     panel_streaming_mode: str = DEFAULT_PANEL_STREAMING_MODE
     panels_position: str = DEFAULT_PANELS_POSITION
+    panel_width: str = DEFAULT_PANEL_WIDTH
+    card_width_mode: str = DEFAULT_CARD_WIDTH_MODE
     panel_throttle_ms: int = DEFAULT_PANEL_THROTTLE_MS
     thinking_preview_lines: int = DEFAULT_THINKING_PREVIEW_LINES
     processing_reactions: bool = True
@@ -345,6 +373,8 @@ def resolve_behavior_settings(
         panels_position=normalize_panels_position(
             reader("panels_position", DEFAULT_PANELS_POSITION)
         ),
+        panel_width=normalize_panel_width(reader("panel_width", DEFAULT_PANEL_WIDTH)),
+        card_width_mode=normalize_card_width_mode(reader("card_width_mode", DEFAULT_CARD_WIDTH_MODE)),
         panel_throttle_ms=parse_int(
             reader("panel_throttle_ms", DEFAULT_PANEL_THROTTLE_MS),
             DEFAULT_PANEL_THROTTLE_MS,

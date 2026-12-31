@@ -70,7 +70,7 @@ hermes gateway setup
 | `streaming_enabled` | `true` | Enable CardKit v1 typewriter streaming (when `false`, sends static Card 2.0 cards) |
 | `show_stop_button` | `true` | Embed a compact `■ Stop` button on active streaming cards (automatically removed on finish) |
 | `show_thinking` | `true` | Show collapsible reasoning panel when reasoning deltas arrive |
-| `show_tool_timeline` | `true` | Show tool execution progress inside the collapsible panel |
+| `show_tool_timeline` | `true` | Show tool execution progress inside the collapsible panel (tool events are still recorded for footer tool counts when this is `false` and `footer_stats` is enabled) |
 | `throttle_ms` | `200` | Minimum interval in ms between streaming body flushes (`50`–`2000`) |
 | `require_mention_in_group` | `true` | Require `@bot` mention to trigger replies in group chats |
 | `mention_free_chat_ids` | `""` | Comma-separated group chat IDs exempt from `require_mention_in_group` (they reply without @mention even when it is true) |
@@ -87,7 +87,9 @@ hermes gateway setup
 | `footer_capture_unflagged` | `true` | Capture unflagged Hermes runtime footer sends into the just-finalized card footer |
 | `completion_notify` | `false` | After card finalization, send a separate completion text reply (mentions requester and may include elapsed time; triggers Feishu push notification; non-blocking) |
 | `completion_notify_min_seconds` | `0` | Only send `completion_notify` when turn duration reaches this many seconds (`0` = all turns) |
-| `panels_position` | `"top"` | Position of the reasoning/tool execution panel relative to reply body: `"top"` (above body) or `"bottom"` (below body, above footer stats) |
+| `panels_position` | `"top"` | Position of the reasoning/tool execution panel relative to reply body: `"top"` (above body), `"bottom"` (below body, above footer stats) or `"off"` (hide panel; tool events are still recorded for footer stats and status notices fall back to normal messages) |
+| `panel_width` | `"full"` | Collapsible panel width: `"full"` spans the card; `"auto"` wraps the panel in an auto-width column so the collapsed bar hugs its title |
+| `card_width_mode` | `"fill"` | Card 2.0 `width_mode` for reply cards (streaming and static): `"fill"` (chat width), `"default"` (600px), `"compact"` (400px) |
 
 ## Configuration: `language` Setting (English-First)
 
@@ -325,7 +327,9 @@ hermes config set plugins.entries.feishu-card2.settings.footer_stats true       
 hermes config set plugins.entries.feishu-card2.settings.footer_capture_unflagged true # 捕获未打标的 runtime footer（旧版 Hermes 核心会把 footer 作为单独消息发送，card2 将其并入刚定稿卡片的灰色页脚，默认开启；false 关闭）
 hermes config set plugins.entries.feishu-card2.settings.completion_notify false       # 卡片完成后额外异步发送一条带 @ 的完成提醒消息（触发飞书推送，默认关闭；不影响卡片收尾）
 hermes config set plugins.entries.feishu-card2.settings.completion_notify_min_seconds 0 # 完成提醒最短用时门槛（秒，0 = 每轮都发；例如设 30 则仅耗时 >= 30 秒的轮次提醒）
-hermes config set plugins.entries.feishu-card2.settings.panels_position top                  # 思考/工具面板位置（top = 正文上方，bottom = 正文下方、底部统计上方；仅对新轮次生效，热读取无需重启）
+hermes config set plugins.entries.feishu-card2.settings.panels_position top                  # 思考/工具面板位置（top = 正文上方，bottom = 正文下方、底部统计上方，off = 隐藏面板但保留底部统计；仅对新轮次生效，热读取无需重启）
+hermes config set plugins.entries.feishu-card2.settings.panel_width full                     # 思考/工具面板宽度（full = 通栏，auto = 贴合标题宽度）
+hermes config set plugins.entries.feishu-card2.settings.card_width_mode fill                 # 回复卡片宽度（fill = 撑满，default = 600px，compact = 400px）
 ```
 
 > 说明：
