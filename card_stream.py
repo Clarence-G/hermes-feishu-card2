@@ -33,6 +33,7 @@ from .card_builder import (
     EL_STATUS_PLACEHOLDER,
     EL_STOP_BAR,
     EL_THINKING_DIV,
+    _clean_summary_text,
     EL_THINKING_PANEL,
     build_compact_status_div,
     build_fixed_window_panel_element,
@@ -640,20 +641,34 @@ def rewrite_at_mentions(text: str, resolver: Optional[Callable[[str], Optional[s
     return "\n".join(out_lines)
 
 
+def _short_summary(text: Any, limit: int = 60) -> str:
+    """Clean markdown/tags (up to 400 chars, so leading 47-char ``<at id=ou_...></at>`` pairs survive) then clip."""
+    return _clean_summary_text(str(text or "")[:400])[:limit]
+
+
 def _make_throttled_mention_resolver(
-    snapshot_factory: Optional[Callable[[], Callable[[str], Optional[str]]]],
+    snapshot_factory: Optional[Callable[[Optional[str]], Callable[[str], Optional[str]]]],
     *,
+    chat_id: Optional[str] = None,
     refresh_s: float = 1.0,
 ) -> Optional[Callable[[str], Optional[str]]]:
-    """Wrap ``adapter.mention_snapshot`` so repeated probes within ``refresh_s`` reuse one O(1) table."""
+    """Wrap ``adapter.mention_snapshot`` (chat-scoped) so probes within ``refresh_s`` reuse one O(1) table.
+
+    Always passes an explicit ``chat_id`` to the snapshot factory (missing ``chat_id`` or
+    DM/``ou_`` targets return no resolver) so outbound rewriting never falls back to a
+    process-wide table.
+    """
     if not callable(snapshot_factory):
+        return None
+    cid = str(chat_id or "").strip()
+    if not cid or cid.startswith("ou_"):
         return None
     state: dict[str, Any] = {"at": 0.0, "fn": None}
 
     def _lookup(name: str) -> Optional[str]:
         now = time.monotonic()
         if state["fn"] is None or (now - state["at"]) >= refresh_s:
-            state["fn"] = snapshot_factory()
+            state["fn"] = snapshot_factory(cid)
             state["at"] = now
         return state["fn"](name)
 
@@ -874,7 +889,8 @@ class CardStreamSession:
         # Mentions are neutralized during untrusted-prose sanitization; only resolver-validated
         # ``@Name`` rewrites inject mention tags afterwards (never model-forged markup).
         cleaned = sanitize_untrusted_prose(cleaned, allow_mentions=False)
-        return rewrite_at_mentions(prepare_card_markdown(cleaned, escape_tags=escape_tags), self.mention_resolver)
+        prepared = prepare_card_markdown(cleaned, allow_mentions=False, escape_tags=escape_tags)
+        return rewrite_at_mentions(prepared, self.mention_resolver)
 
     def _render_body(self, raw: str) -> str:
         """Single choke point for outbound body markdown (chip-free prose).
@@ -1455,7 +1471,7 @@ class CardStreamSession:
         card = build_streaming_card(
             title=t("stream_reply_cont_title", self.language, part=self._part_index) if self._part_index > 1 else None,
             body_text=markdown_segment,
-            summary_text=markdown_segment[:60] if markdown_segment else t("stream_summary_generating", self.language),
+            summary_text=_short_summary(markdown_segment) if markdown_segment else t("stream_summary_generating", self.language),
             show_stop_button=bool(self.show_stop_button or self._stop_bar_present),
             chat_id=self.chat_id,
             thread_id=self.thread_id,
@@ -1535,7 +1551,8 @@ class CardStreamSession:
                 md_body_el["content"] = rendered or " "
             if isinstance(summary_cfg, dict):
                 plain = _AT_TAG_STRIP_RE.sub(r"\1", rendered)
-                summary_cfg["content"] = (plain[:60] if plain else default_summary).strip()[:60]
+                cleaned_summary = _short_summary(plain)
+                summary_cfg["content"] = (cleaned_summary or default_summary)[:60]
             return base_card
 
         return _probe
@@ -2550,7 +2567,7 @@ class CardStreamSession:
 
         await self._patch_settings_safe(
             streaming_mode=False,
-            summary=head_prepared[:60] if head_prepared else t("stream_part_summary", self.language, part=self._part_index),
+            summary=_short_summary(head_prepared) if head_prepared else t("stream_part_summary", self.language, part=self._part_index),
         )
         await self._remove_stop_bar_locked()
         had_status = bool(self._status_notice)
@@ -2625,7 +2642,7 @@ class CardStreamSession:
         self._approval_notice_active = False
         try:
             summary = (
-                " ".join(self._last_sent_body.split()).strip()[:60]
+                (_short_summary(self._last_sent_body) or t("stream_summary_completed", self.language))
                 if self._last_sent_body
                 else t("stream_summary_completed", self.language)
             )
@@ -2672,7 +2689,7 @@ class CardStreamSession:
                     self._tool_entries[sub_idx]["status"] = "background"
 
             seg = self._last_sent_body or self._render_body(self._current_raw_segment())
-            summary = " ".join(seg.split()).strip()[:60] or t("stream_summary_completed", self.language)
+            summary = _short_summary(seg) or t("stream_summary_completed", self.language)
             await self._patch_settings_safe(streaming_mode=False, summary=summary)
             await self._remove_stop_bar_locked()
             await self._finalize_panel_after_close_locked()
@@ -2807,7 +2824,7 @@ class CardStreamSession:
             return build_static_card(
                 md_chunk,
                 title=worst_title,
-                summary=md_chunk[:60],
+                summary=_short_summary(md_chunk),
                 prepare_markdown=False,
                 width_mode=self.card_width_mode,
             )
@@ -2827,7 +2844,7 @@ class CardStreamSession:
                 else None
             )
             card = build_static_card(
-                chunk, title=title, summary=chunk[:60], prepare_markdown=False, width_mode=self.card_width_mode
+                chunk, title=title, summary=_short_summary(chunk), prepare_markdown=False, width_mode=self.card_width_mode
             )
             card_json = json.dumps(card, ensure_ascii=False)
             try:
@@ -2858,7 +2875,7 @@ class CardStreamSession:
                                 sub_card = build_static_card(
                                     sub,
                                     title=title,
-                                    summary=sub[:60],
+                                    summary=_short_summary(sub),
                                     prepare_markdown=False,
                                     width_mode=self.card_width_mode,
                                 )
@@ -3553,7 +3570,7 @@ class CardStreamSession:
             original_res = res
             reopened = await self._patch_settings_safe(
                 streaming_mode=True,
-                summary=content[:60] or t("stream_summary_continuing", self.language),
+                summary=_short_summary(content) or t("stream_summary_continuing", self.language),
             )
             if reopened:
                 retry = await self._put_content_simple(element_id, content)
@@ -4173,7 +4190,9 @@ class CardStreamManager:
                 completion_notify=getattr(settings, "completion_notify", False),
                 completion_notify_min_seconds=getattr(settings, "completion_notify_min_seconds", 0),
                 mention_resolver=(
-                    _make_throttled_mention_resolver(getattr(self._adapter, "mention_snapshot", None))
+                    _make_throttled_mention_resolver(
+                        getattr(self._adapter, "mention_snapshot", None), chat_id=chat_id
+                    )
                     if getattr(settings, "resolve_user_names", True)
                     else None
                 ),

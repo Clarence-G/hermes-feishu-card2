@@ -13,6 +13,8 @@ from hermes_feishu_card2.card_builder import _clean_summary_text  # noqa: E402
 from hermes_feishu_card2.card_stream import (  # noqa: E402
     CardStreamManager,
     CardStreamSession,
+    _make_throttled_mention_resolver,
+    _short_summary,
     rewrite_at_mentions,
 )
 from hermes_feishu_card2.transport import FeishuApiResult  # noqa: E402
@@ -127,17 +129,24 @@ class TestManagerMentionWiring(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         _e2e.clear_hermes_session_env(self)
 
-    def _manager(self, *, resolve_user_names: bool):
+    def _manager(self, *, resolve_user_names: bool, snapshot_fn=None):
         tr, calls = _recording_transport()
         from hermes_feishu_card2.config import resolve_behavior_settings
 
         cfg = {"resolve_user_names": resolve_user_names, "throttle_ms": 0, "show_thinking": False,
                "show_tool_timeline": False, "footer_stats": False}
         settings = resolve_behavior_settings(lambda _k, d=None: cfg.get(_k, d))
+        default_tables = {"oc_w1": {"陈逸洋": "ou_chen"}}
+
+        def _snap(chat_id=None):
+            if snapshot_fn is not None:
+                return snapshot_fn(chat_id)
+            return default_tables.get(chat_id, {}).get
+
         adapter = types.SimpleNamespace(
             transport=tr,
             behavior_settings=settings,
-            mention_snapshot=lambda: {"陈逸洋": "ou_chen"}.get,
+            mention_snapshot=_snap,
             get_plugin_config=lambda _k, d=None: cfg.get(_k, d),
             config_getter=lambda _k, d=None: cfg.get(_k, d),
             remember_message_thread=lambda *a, **k: None,
@@ -170,6 +179,46 @@ class TestManagerMentionWiring(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(sessions[0].mention_resolver)
         await mgr.handle_stream_frame("请 @陈逸洋 看看这里", finalize=True, chat_id="oc_w1")
         self.assertNotIn("<at id=ou_chen></at>", json.dumps(calls, ensure_ascii=False))
+
+    async def test_manager_scopes_mentions_by_chat_and_disables_other_chats(self):
+        tables = {"oc_a": {"Alice": "ou_alice", "张三": "ou_zha"}, "oc_b": {"张三": "ou_zhb"}}
+        seen_chats: list[str] = []
+
+        def _snap(chat_id=None):
+            seen_chats.append(chat_id)
+            return tables.get(chat_id, {}).get
+
+        mgr, calls = self._manager(resolve_user_names=True, snapshot_fn=_snap)
+        await mgr.handle_stream_frame("@Alice @张三 你好", finalize=False, chat_id="oc_a")
+        await mgr.handle_stream_frame("@Alice @张三 你好", finalize=False, chat_id="oc_b")
+        await mgr.handle_stream_frame("@Alice 单聊目标", finalize=False, chat_id="ou_alice")
+        sess = {(s.chat_id): s for s in list(mgr._sessions.values()) + list(mgr._turn_sessions.values())}
+        self.assertEqual(sess["oc_a"].mention_resolver("Alice"), "ou_alice")
+        self.assertEqual(sess["oc_a"].mention_resolver("张三"), "ou_zha")
+        self.assertIsNone(sess["oc_b"].mention_resolver("Alice"), "chat A member must not leak to chat B")
+        self.assertEqual(sess["oc_b"].mention_resolver("张三"), "ou_zhb", "same name resolves per chat")
+        self.assertIsNone(sess["ou_alice"].mention_resolver, "DM/ou_ target must not get a resolver")
+        self.assertTrue(all(c in ("oc_a", "oc_b") for c in seen_chats) and seen_chats)
+
+    def test_resolver_requires_explicit_chat_id(self):
+        calls = []
+        factory = lambda cid: (calls.append(cid) or {"Alice": "ou_alice"}.get)
+        self.assertIsNone(_make_throttled_mention_resolver(factory))
+        self.assertIsNone(_make_throttled_mention_resolver(factory, chat_id="ou_dm"))
+        fn = _make_throttled_mention_resolver(factory, chat_id="oc_a")
+        self.assertEqual(fn("Alice"), "ou_alice")
+        self.assertEqual(calls, ["oc_a"])
+
+
+class TestSummaryClipping(unittest.TestCase):
+    def test_leading_long_at_tags_do_not_empty_summary(self):
+        oid1, oid2 = "ou_" + "a1" * 16, "ou_" + "b2" * 16
+        assert len(f"<at id={oid1}></at>") >= 47
+        text = f"<at id={oid1}></at> <at id={oid2}></at> 你好，已完成两份报告的对比。"
+        clipped = _short_summary(text)
+        self.assertTrue(clipped.startswith("你好"))
+        self.assertNotIn("<at", clipped)
+        self.assertEqual(_short_summary("x" * 100), "x" * 60)
 
 
 if __name__ == "__main__":
