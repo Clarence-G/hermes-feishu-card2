@@ -814,30 +814,57 @@ def build_approval_resolved_card(
     return card
 
 
-def normalize_clarify_multi_options(
-    choices: Optional[list[Any]],
-) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Build Feishu ``multi_select_static`` options and an ``opt_val -> original_val`` reverse map."""
-    normalized_choices: list[tuple[str, str]] = []
+CLARIFY_MULTI_CHECKER_LIMIT = 12
+
+
+def normalize_clarify_choices(choices: Optional[Any]) -> list[tuple[str, str]]:
+    """Shared canonicalization for clarify choices: ``(label, value)`` pairs, deduped, order-preserving.
+
+    Accepts plain strings, ``{"label", "value"}`` dicts, or pre-normalized ``(label, value)`` pairs.
+    Shared by card rendering, router caching, and pending-entry fallback so ``clr_chk_<i>`` indices
+    stay aligned across all three (PR #32 review item 2). Uncapped so truncation notices can report
+    the real total.
+    """
+    normalized: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     for item in choices or ():
         if isinstance(item, dict):
             label = str(item.get("label") or item.get("value") or "").strip()
             val = str(item.get("value") or label).strip()
+        elif isinstance(item, (tuple, list)) and len(item) >= 2:
+            label = str(item[0] or "").strip()
+            val = str(item[1] or label).strip()
         else:
             label = str(item).strip()
             val = label
-        if label:
-            normalized_choices.append((label, val))
+        if label and val:
+            pair = (label, val)
+            if pair not in seen:
+                seen.add(pair)
+                normalized.append(pair)
+    return normalized
 
+
+def clarify_checker_entries(
+    choices: Optional[Any],
+    *,
+    limit: int = CLARIFY_MULTI_CHECKER_LIMIT,
+) -> tuple[list[tuple[str, str]], int]:
+    """Return ``(shown (label, value) entries, total deduped count)`` for native checker rows."""
+    normalized = normalize_clarify_choices(choices)
+    shown = normalized[: max(limit, 0)]
+    return shown, len(normalized)
+
+
+def normalize_clarify_multi_options(
+    choices: Optional[list[Any]],
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Build Feishu ``multi_select_static`` options and an ``opt_val -> original_val`` reverse map."""
     options: list[dict[str, Any]] = []
     option_value_map: dict[str, str] = {}
-    seen_pairs: set[tuple[str, str]] = set()
     seen_opt_vals: set[str] = set()
+    normalized_choices = normalize_clarify_choices(choices)
     for idx, (label, val) in enumerate(normalized_choices[:20]):
-        pair = (label, val)
-        if pair in seen_pairs:
-            continue
-        seen_pairs.add(pair)
         opt_val = val[:120]
         if opt_val in seen_opt_vals:
             suffix = f"#{idx}"
@@ -868,6 +895,9 @@ def build_clarify_card(
     selected_indices: Optional[set[int]] = None,
 ) -> dict[str, Any]:
     """Build multi-choice form card OR single-choice buttons + inline custom-reply form card."""
+    # Single-choice buttons resolve choice_index against the un-deduped server-side pending.choices,
+    # so this path parses (label, value) WITHOUT deduplication; multi-select uses the shared deduped
+    # helper (normalize_clarify_choices / clarify_checker_entries) everywhere.
     normalized_choices: list[tuple[str, str]] = []
     for item in choices or ():
         if isinstance(item, dict):
@@ -878,6 +908,9 @@ def build_clarify_card(
             val = label
         if label:
             normalized_choices.append((label, val))
+    multi_entries, total_choices = (
+        clarify_checker_entries(choices) if multi_select else ([], 0)
+    )
 
     raw_question = question or t("clarify_default_question", lang)
     trunc_notice = t("card_content_truncated_notice", lang)
@@ -889,18 +922,15 @@ def build_clarify_card(
         }
     ]
 
-    if multi_select and normalized_choices:
-        # Friendly multi-select: native Card 2.0 checkers inside the form, laid out 2 per row.
+    if multi_select and multi_entries:
+        # Friendly multi-select: native Card 2.0 checkers inside the form (single column, full width).
         # Checkers carry NO `behaviors`, so ticking them is pure client-side state (zero callback,
         # zero card reload); everything is submitted once via form_value on submit.
-        dedup_opts, _ = normalize_clarify_multi_options(choices)
-        all_toggle_labels = [
-            str((o.get("text") or {}).get("content") or o.get("value") or "") for o in dedup_opts
-        ]
-        toggle_labels = all_toggle_labels[:12]
+        # Indices follow the shared normalize_clarify_choices order (also used by router cache/fallback).
+        toggle_labels = [label for label, _val in multi_entries]
         hint = t("clarify_multi_toggle_hint", lang)
-        if len(all_toggle_labels) > len(toggle_labels):
-            hint = f"{hint}\n{t('clarify_multi_truncated_note', lang, shown=len(toggle_labels), total=len(all_toggle_labels))}"
+        if total_choices > len(toggle_labels):
+            hint = f"{hint}\n{t('clarify_multi_truncated_note', lang, shown=len(toggle_labels), total=total_choices)}"
         elements.append(
             {
                 "tag": "markdown",

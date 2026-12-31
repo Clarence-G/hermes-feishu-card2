@@ -292,10 +292,6 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Submit Selection",
         "zh": "提交选择",
     },
-    "clarify_multi_submit_count": {
-        "en": "Submit ({count} selected)",
-        "zh": "确认提交（已选 {count} 项）",
-    },
     "clarify_multi_toggle_hint": {
         "en": "*Tick one or more options below, optionally add a note, then submit.*",
         "zh": "*直接勾选下方选项（可多选），可填补充说明后提交。*",
