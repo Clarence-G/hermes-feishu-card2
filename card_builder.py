@@ -1374,7 +1374,9 @@ def build_choice_picker_card(
     trunc_notice = t("card_content_truncated_notice", lang)
 
     def _render_cp_info(title_txt: str, *, truncated: bool = False) -> str:
-        safe_title = _escape_untrusted_block(title_txt)
+        # Core choice-picker titles carry Markdown (e.g. "**Effort:** `high`"); keep it rendered
+        # while neutralizing Feishu/HTML tags and Markdown links.
+        safe_title = _escape_feishu_tags_and_links(title_txt)
         if truncated:
             safe_title = f"{safe_title}\n{trunc_notice}"
         return (
@@ -1427,7 +1429,7 @@ def build_choice_picker_card(
         "schema": "2.0",
         "config": {"width_mode": "fill", "update_multi": True},
         "header": {
-            "title": {"tag": "plain_text", "content": resolved_title[:60]},
+            "title": {"tag": "plain_text", "content": ((_clean_summary_text(resolved_title.splitlines()[0]) or resolved_title.strip())[:60]) if resolved_title.strip() else resolved_title[:60]},
             "template": "indigo",
         },
         "body": {"elements": elements},
@@ -1452,14 +1454,35 @@ def build_picker_resolved_card(
     actor_id: str,
     *,
     lang: Optional[str] = None,
+    markdown_body: bool = False,
 ) -> dict[str, Any]:
     actor_display = _sanitize_inline_code(actor_id) if actor_id else t("actor_default_user", lang)
-    safe_label = _escape_untrusted_block(str(chosen_label or ""))
+    # Core picker titles may be multi-line Markdown (e.g. "🧠 **Reasoning Settings**\n\n**Effort:** `high`").
+    # The Card 2.0 header is plain_text, so keep only a Markdown-stripped first line there and move
+    # any remaining lines into the Markdown body instead of leaking raw ** / ` or truncating them.
+    raw_title = str(title or "").strip()
+    raw_lines = raw_title.splitlines()
+    first_idx = next((i for i, ln in enumerate(raw_lines) if ln.strip()), None)
+    header_title = _clean_summary_text(raw_lines[first_idx].strip()) if first_idx is not None else ""
+    extra_title_md = "\n".join(raw_lines[first_idx + 1:]).strip() if first_idx is not None else ""
+    # "model" pickers pass a plain server label -> keep full Markdown escaping (anti-phishing).
+    # "choice" pickers (e.g. /reasoning) return core-authored Markdown -> keep inline code and
+    # emphasis rendering while still neutralizing Feishu/HTML tags and Markdown links.
+    if markdown_body:
+        safe_label = _escape_feishu_tags_and_links(str(chosen_label or ""))
+    else:
+        safe_label = _escape_untrusted_block(str(chosen_label or ""))
+        extra_title_md = _escape_untrusted_block(extra_title_md) if extra_title_md else ""
+    body_parts = []
+    if extra_title_md:
+        body_parts.append(_escape_feishu_tags_and_links(extra_title_md) if markdown_body else extra_title_md)
+    body_parts.append(f"{t('picker_option_label', lang)} {safe_label}")
+    body_parts.append(f"{t('actor_label', lang)} `{actor_display}`")
     return build_static_card(
-        f"{t('picker_option_label', lang)} {safe_label}\n{t('actor_label', lang)} `{actor_display}`",
-        title=f"✅ {(title or '').strip() or t('picker_resolved_default_title', lang)}",
+        _close_open_fence("\n".join(body_parts)),
+        title=f"✅ {header_title or t('picker_resolved_default_title', lang)}",
         template="green",
-        summary=t("picker_selected_summary", lang, label=str(chosen_label or "")[:40]),
+        summary=t("picker_selected_summary", lang, label=_clean_summary_text(str(chosen_label or ""))[:40]),
         prepare_markdown=False,
         width_mode="default",
     )
@@ -1513,7 +1536,7 @@ def build_slash_confirm_card(
         "schema": "2.0",
         "config": {"width_mode": "fill", "update_multi": True},
         "header": {
-            "title": {"tag": "plain_text", "content": resolved_title[:100]},
+            "title": {"tag": "plain_text", "content": ((_clean_summary_text(resolved_title.splitlines()[0]) or resolved_title.strip())[:100]) if resolved_title.strip() else resolved_title[:100]},
             "template": "orange",
         },
         "body": {
@@ -1581,7 +1604,7 @@ def build_slash_confirm_resolved_card(
         summary = decision_label
     card = build_static_card(
         _render_sc_resolved(clean_result),
-        title=resolved_title,
+        title=_clean_summary_text(resolved_title.splitlines()[0]) if resolved_title.strip() else resolved_title,
         template=template,
         summary=summary[:60],
         prepare_markdown=False,

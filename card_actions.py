@@ -946,7 +946,7 @@ class CardActionRouter:
             message_id=message_id,
         )
 
-        card = build_picker_resolved_card(popped_state.title, chosen_label, ctx.clicker_id, lang=lang)
+        card = build_picker_resolved_card(popped_state.title, chosen_label, ctx.clicker_id, lang=lang, markdown_body=(state.kind != "model"))
         self._remember_handled_result("picker", picker_id, ctx.chat_id, card)
         return build_callback_response(
             card_dict=card,
@@ -1062,6 +1062,7 @@ class CardActionRouter:
                         msg.strip(),
                         t("actor_system_confirmed", lang),
                         lang=lang,
+                        markdown_body=(state.kind != "model"),
                     )
                     await self._adapter.transport.patch_message(
                         target_mid,
