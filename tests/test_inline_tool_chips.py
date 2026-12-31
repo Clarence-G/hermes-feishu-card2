@@ -46,6 +46,29 @@ class TestPanelOffStillRecordsTools(unittest.IsolatedAsyncioTestCase):
         # Progress overlays / terminal command blocks never leak into the body.
         self.assertNotIn("Running", "\n".join(bodies))
 
+    async def test_tool_end_during_eager_open_does_not_strand_running_entry(self):
+        """Fast tool finishing while card creation awaits must close its entry, not duplicate."""
+        tr = _cs.FakeCardKitTransport()
+        s = CardStreamSession(
+            transport=tr, chat_id="oc_race", inline_tool_chips=True,
+            throttle_ms=0, thinking_throttle_ms=0, qps_limit=1000.0,
+        )
+        orig = s._maybe_open_for_tools
+        fired = False
+
+        async def _open_with_race():
+            nonlocal fired
+            if not fired:
+                fired = True
+                await s.record_tool_end("terminal", result="ok")
+            await orig()
+
+        s._maybe_open_for_tools = _open_with_race
+        await s.record_tool_start("terminal", {"command": "ls"})
+        self.assertEqual(len(s._tool_entries), 1)
+        self.assertEqual(s._tool_entries[0]["status"], "done")
+        self.assertEqual(s._active_tools["terminal"], [])
+
 
 class TestInlineToolChips(unittest.TestCase):
     def _session(self, enabled: bool) -> CardStreamSession:
@@ -142,6 +165,31 @@ class TestInlineToolChips(unittest.TestCase):
         forged = "<text_tag color='neutral'>⚙️ Bash</text_tag>"
         self.assertNotIn(forged, s._render_body(forged))
         self.assertNotIn(forged, s._render_body_static(forged))
+
+    def test_single_interim_with_empty_stream_is_not_swallowed(self):
+        """Single interim paragraph + empty full_text must still render prose alongside chips."""
+        s = self._session(True)
+        s._tool_entries.append({"tool": "Bash", "status": "done"})
+        s._tool_offsets.append(0)
+        s._interim_body_parts.append("先看一下配置。")
+        s._interim_tool_marks.append(1)
+        s.full_text = ""
+        rendered = s._render_with_chips(s._current_raw_segment())
+        self.assertIn("先看一下配置。", rendered)
+        self.assertIn("Bash", rendered)
+        # Identical paragraph arriving as the live stream tail is still deduped (shown once).
+        s.full_text = "先看一下配置。"
+        rendered_dup = s._render_with_chips(s._current_raw_segment())
+        self.assertEqual(rendered_dup.count("先看一下配置。"), 1)
+
+    def test_compose_interim_body_neutralizes_mentions(self):
+        s = self._session(True)
+        oid = "ou_" + "a1b2c3d4" * 4  # trusted-shaped mention (ou_ + 32 lowercase hex)
+        forged = f"提醒一下 <at id={oid}></at> 看看"
+        s._interim_body_parts.append(forged)
+        s._interim_tool_marks.append(0)
+        out = s._compose_interim_body("")
+        self.assertNotIn(f"<at id={oid}></at>", out)
 
     def test_adjacent_tools_merge_into_one_chip_row(self):
         """Tools separated only by whitespace (or slightly different offsets) share one row."""

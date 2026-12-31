@@ -963,7 +963,8 @@ class CardStreamSession:
             # remaining tool entries splice into the raw stream tail by offset.
             marks = self._interim_tool_marks
             kept: list[tuple[str, int]] = []
-            tail_plain = self._strip_control_chars(rest).strip()
+            # Dedup only against the live stream tail (seg_raw already embeds the interim parts).
+            tail_plain = self._strip_control_chars(self.full_text[base:]).strip()
             for idx, p in enumerate(self._interim_body_parts):
                 clean_p = sanitize_untrusted_prose(p, allow_mentions=False)
                 if clean_p.strip() and clean_p.strip() != tail_plain:
@@ -1613,7 +1614,7 @@ class CardStreamSession:
         marks = self._interim_tool_marks
         kept: list[tuple[str, int]] = []
         for idx, p in enumerate(raw_parts):
-            clean_p = sanitize_untrusted_prose(p, allow_mentions=True)
+            clean_p = sanitize_untrusted_prose(p, allow_mentions=False)
             if clean_p.strip() and clean_p.strip() != tail:
                 mark = marks[idx] if idx < len(marks) else len(self._tool_entries)
                 kept.append((clean_p, mark))
@@ -1919,9 +1920,11 @@ class CardStreamSession:
         idx = len(self._tool_entries)
         self._tool_entries.append({"tool": tool_name, "preview": preview, "status": "running"})
         self._tool_offsets.append(len(self.full_text))
+        # Register before awaiting card creation so a fast tool_end during the network round-trip
+        # closes this entry instead of appending a duplicate and stranding it in "running".
+        self._active_tools.setdefault(tool_name, []).append(idx)
         await self._maybe_open_for_tools()
         self._maybe_schedule_chips_flush()
-        self._active_tools.setdefault(tool_name, []).append(idx)
         await self._maybe_flush_panel()
 
     async def record_tool_end(self, tool_name: str, *, result: Any = None, error: Any = None) -> None:
