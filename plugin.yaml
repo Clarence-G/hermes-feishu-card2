@@ -3,7 +3,7 @@ label: Feishu Card 2.0
 kind: platform
 manifest_version: 2
 api_version: 1
-version: 0.2.2
+version: 0.2.3
 requires_hermes: ">=0.23.0"
 license: MIT
 description: Full Feishu/Lark Card JSON 2.0 & CardKit v1 streaming adapter for Hermes Agent
@@ -48,7 +48,7 @@ optional_env:
     prompt: "Allowed user open_ids"
     password: false
   - name: FEISHU_CARD2_ALLOW_ALL_USERS
-    description: "Allow all direct-message users (true/1/yes; defaults to false). DM-only: group/topic chats still require FEISHU_CARD2_GROUP_ALLOWED_CHATS or FEISHU_CARD2_ALLOWED_USERS"
+    description: "Allow all direct-message users (true/1/yes; defaults to false). DM-only: group/topic chats still check chat, user, pairing, or gateway permissions"
     prompt: "Allow all DM users (true/false)"
     password: false
   - name: FEISHU_CARD2_GROUP_ALLOWED_CHATS
@@ -89,10 +89,12 @@ config_schema:
     type: bool
     default: true
     label: "Require @mention in group chats"
+    description: "Require an @mention in group chats (selected mention_free_chat_ids and pending clarification replies can work without an @mention)"
   mention_free_chat_ids:
     type: str
     default: ""
     label: "Group chat IDs exempt from @mention requirement (CSV list)"
+    description: "Comma-separated group chat_ids exempt from the @mention requirement; pending clarification replies may also bypass @mention"
   language:
     type: str
     default: "en"
@@ -149,7 +151,7 @@ config_schema:
     type: bool
     default: false
     label: "Send completion push message after card finishes"
-    description: "After card finalization, send a separate completion reply (triggers push; non-blocking)"
+    description: "After card finalization, send a separate completion reply mentioning the requester and optionally including elapsed time (triggers push; non-blocking)"
   completion_notify_min_seconds:
     type: int
     default: 0

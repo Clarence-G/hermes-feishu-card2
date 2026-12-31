@@ -85,7 +85,7 @@ hermes gateway setup
 | `processing_reactions` | `true` | React `Typing` while processing and `CrossMark` on failure |
 | `footer_stats` | `true` | Append grey one-line elapsed time & tool count footer to finished reply cards (also shows a live 🔄 background-subagent badge that updates in place and turns into ✓ when they finish) |
 | `footer_capture_unflagged` | `true` | Capture unflagged Hermes runtime footer sends into the just-finalized card footer |
-| `completion_notify` | `false` | After card finalization, send a separate completion text reply (with `@user` mention; triggers Feishu push notification; non-blocking) |
+| `completion_notify` | `false` | After card finalization, send a separate completion text reply (mentions requester and may include elapsed time; triggers Feishu push notification; non-blocking) |
 | `completion_notify_min_seconds` | `0` | Only send `completion_notify` when turn duration reaches this many seconds (`0` = all turns) |
 | `panels_position` | `"top"` | Position of the reasoning/tool execution panel relative to reply body: `"top"` (above body) or `"bottom"` (below body, above footer stats) |
 
@@ -299,7 +299,7 @@ hermes gateway setup
 - `FEISHU_CARD2_APP_ID` / `FEISHU_CARD2_APP_SECRET`
 - `FEISHU_CARD2_DOMAIN`（`feishu` 或 `lark`）
 - `FEISHU_CARD2_ALLOWED_USERS` / `FEISHU_CARD2_ALLOW_ALL_USERS` / `FEISHU_CARD2_GROUP_ALLOWED_CHATS`
-  - `FEISHU_CARD2_ALLOW_ALL_USERS` 只放开私聊（仅认 `true`/`1`/`yes`）；群聊/话题群仍须命中 `FEISHU_CARD2_GROUP_ALLOWED_CHATS` 或 `FEISHU_CARD2_ALLOWED_USERS`，否则丢弃
+  - `FEISHU_CARD2_ALLOW_ALL_USERS` 只放开私聊（仅认 `true`/`1`/`yes`）；群聊/话题群仍须通过 `FEISHU_CARD2_GROUP_ALLOWED_CHATS`、`FEISHU_CARD2_ALLOWED_USERS`、配对或网关权限校验，否则丢弃
 - `FEISHU_CARD2_HOME_CHANNEL`（用于 `hermes cron run` 与 `hermes send --deliver feishu_card2`）
 
 ### 2. 调整插件卡片开关（`config_schema`）
