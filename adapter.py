@@ -50,6 +50,7 @@ from .card_builder import (
     build_static_card,
     build_update_prompt_card,
     build_vault_code_card,
+    clarify_checker_entries,
     normalize_clarify_multi_options,
 )
 from .card_stream import (
@@ -2361,8 +2362,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     return True
             if stale_ids:
                 with lock_ctx:
+                    forget = getattr(router, "_forget_clarify", None)
                     for clarify_id in stale_ids:
-                        if hasattr(messages, "pop"):
+                        if callable(forget):
+                            forget(clarify_id)
+                        elif hasattr(messages, "pop"):
                             messages.pop(clarify_id, None)
             return False
         except Exception as exc:  # noqa: BLE001 - clarify lookup must fail closed to mention gate
@@ -2953,6 +2957,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         )
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        # Shared normalization (deduped (label, value) pairs, capped to the checker limit) so cached
+        # indices match rendered clr_chk_<i> rows and dict labels are preserved for display answers.
+        checker_choices: Optional[list[tuple[str, str]]] = None
+        if multi_select and choices:
+            checker_choices, _total = clarify_checker_entries(choices)
         res = await self.send(chat_id, question, metadata=meta)
         if res.success and res.message_id:
             self._action_router.remember_clarify(
@@ -2961,6 +2970,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 question,
                 chat_id=chat_id,
                 option_value_map=option_value_map,
+                choices=checker_choices,
             )
         return res
 

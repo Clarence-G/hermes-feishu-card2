@@ -46,7 +46,7 @@ class TestFormSubmitBehaviors(unittest.TestCase):
 
     def test_multi_clarify_form_submit_has_behaviors(self):
         card = build_clarify_card("cid_2", "选哪些？", ["A", "B"], multi_select=True, lang="zh")
-        self._assert_submit_has_callback_behaviors(card, "clarify", "multi_form")
+        self._assert_submit_has_callback_behaviors(card, "clarify", "multi_submit")
 
     def test_vault_code_form_submit_has_behaviors(self):
         card = build_vault_code_card(prompt_id="pid_1", site="example.com", lang="zh")

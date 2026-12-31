@@ -385,11 +385,16 @@ class ForumClarifyMentionExemptTest(_EnvCase):
         os.environ["FEISHU_CARD2_GROUP_ALLOWED_CHATS"] = "oc_A"
         a = _adapter()
         self._register_clarify(a, "clr_done", "oc_A", None)
+        a._action_router.remember_clarify(
+            "clr_done", "om_card_clr_done", "Q?", chat_id="oc_A", choices=["x", "y"]
+        )
+        self.assertIn("clr_done", a._action_router._clarify_choices)
         cg.mark_awaiting_text("clr_done")
         self.assertTrue(cg.resolve_gateway_clarify("clr_done", "done"))
         await a._on_ws_message(_ws(sender="ou_alice", chat_id="oc_A", mid="om_x2"))
         a.handle_message.assert_not_awaited()
         self.assertNotIn("clr_done", a._action_router._clarify_messages)
+        self.assertNotIn("clr_done", a._action_router._clarify_choices)
 
 
 class AllowAllColdDmCardTest(_EnvCase):

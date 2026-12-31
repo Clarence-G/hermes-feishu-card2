@@ -96,7 +96,8 @@ class ClarifyInlineCustomInputTests(unittest.IsolatedAsyncioTestCase):
         forms = _top_level_forms(card)
         self.assertEqual(len(forms), 1)
         tags = [e.get("tag") for e in forms[0].get("elements", [])]
-        self.assertIn("multi_select_static", tags)
+        self.assertNotIn("multi_select_static", tags)
+        self.assertIn("button", tags)
         self.assertIn("input", tags)
 
     async def test_single_custom_form_submit_resolves_exact_custom_string(self):

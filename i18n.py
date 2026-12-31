@@ -292,6 +292,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Submit Selection",
         "zh": "提交选择",
     },
+    "clarify_multi_toggle_hint": {
+        "en": "*Tick one or more options below, optionally add a note, then submit.*",
+        "zh": "*直接勾选下方选项（可多选），可填补充说明后提交。*",
+    },
+    "clarify_multi_truncated_note": {
+        "en": "*Showing first {shown} of {total} options — add anything else in the note box.*",
+        "zh": "*共 {total} 项，当前展示前 {shown} 项，其余可在补充说明中填写。*",
+    },
     "clarify_custom_button": {
         "en": "Other (Custom Reply)",
         "zh": "其他（自定义回复）",

@@ -115,18 +115,42 @@ class TestMultiSelectClarifyContract(_CoreClarifyCase):
         await adapter.send_clarify(CHAT, "Pick envs", choices, cid, entry.session_key, metadata={"thread_id": None})
         card = _sent_card(tr)
         self.assertIn("form", [el["tag"] for el in card["body"]["elements"]])
-        opts = card["body"]["elements"][1]["elements"][0]["options"]
-        picked = [o["value"] for o in opts]
-
+        import json as _json
+        self.assertEqual(_json.dumps(card, ensure_ascii=False).count('"tag": "checker"'), 2)
         resp = adapter._on_card_action(
             _trigger(
-                {"hermes_route": "clarify", "clarify_id": cid, "mode": "multi_form"},
-                form={"clarify_choices": picked, "clarify_custom_text": "canary"},
+                {"hermes_route": "clarify", "clarify_id": cid, "mode": "multi_submit"},
+                form={"clr_chk_0": True, "clr_chk_1": True, "clarify_custom_text": "canary"},
             )
         )
         self.assertEqual(resp.toast.type, "success")
         self.assertEqual(json.loads(entry.response), ["dev (Recommended)", "prod, eu", "canary"])
         self.assertEqual(_clean_answer(entry.response, True), ["dev", "prod, eu", "canary"])
+
+    async def test_send_clarify_caches_deduped_pairs_with_labels(self) -> None:
+        adapter, tr = _adapter()
+        choices = [
+            {"label": "生产", "value": "prod"},
+            {"label": "生产", "value": "prod"},
+            {"label": "开发", "value": "dev"},
+        ]
+        cid, entry = self._register("Pick envs", choices, multi=True)
+        await adapter.send_clarify(CHAT, "Pick envs", choices, cid, entry.session_key)
+        self.assertEqual(
+            adapter._action_router._clarify_choices[cid],
+            [("生产", "prod"), ("开发", "dev")],
+        )
+        card = _sent_card(tr)
+        checkers = json.dumps(card, ensure_ascii=False).count('"tag": "checker"')
+        self.assertEqual(checkers, 2)
+        resp = adapter._on_card_action(
+            _trigger(
+                {"hermes_route": "clarify", "clarify_id": cid, "mode": "multi_submit"},
+                form={"clr_chk_1": True},
+            )
+        )
+        self.assertEqual(resp.toast.type, "success")
+        self.assertEqual(json.loads(entry.response), ["dev"])
 
 
 class TestDuplicateClickKeepsResultCard(_CoreClarifyCase):
