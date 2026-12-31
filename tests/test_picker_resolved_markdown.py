@@ -6,7 +6,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_card_stream as _cs  # noqa: E402,F401
 
-from hermes_feishu_card2.card_builder import build_picker_resolved_card  # noqa: E402
+from hermes_feishu_card2.card_builder import (  # noqa: E402
+    _escape_feishu_tags,
+    _escape_feishu_tags_and_links,
+    _escape_untrusted_block,
+    build_choice_picker_card,
+    build_picker_resolved_card,
+    build_slash_confirm_card,
+    build_slash_confirm_resolved_card,
+)
 
 
 class TestPickerResolvedMarkdown(unittest.TestCase):
@@ -87,6 +95,77 @@ class TestOtherPickerAndConfirmCardsMarkdown(unittest.TestCase):
                                               actor_id="ou_u1")
         self.assertNotIn("**", r["header"]["title"]["content"])
         self.assertNotIn("`", r["header"]["title"]["content"])
+
+
+class TestPickerBoundaryFixes(unittest.TestCase):
+    VALID_OU = "ou_" + "a" * 32
+
+    def test_code_span_mention_is_neutralized(self):
+        text = f"`<at id={self.VALID_OU}></at>`"
+        for escaped in (_escape_feishu_tags(text), _escape_feishu_tags_and_links(text), _escape_untrusted_block(text)):
+            self.assertNotIn(f"<at id={self.VALID_OU}>", escaped)
+        body = build_picker_resolved_card("T", text, "u", markdown_body=True)["body"]["elements"][0]["content"]
+        self.assertNotIn(f"<at id={self.VALID_OU}>", body)
+
+    def test_escaped_brackets_do_not_flip_into_live_links(self):
+        # Previously-escaped brackets must stay odd-parity (no ``\\[`` parity flip).
+        out = _escape_feishu_tags_and_links(r"\[a \[b\]\](https://evil.example)")
+        self.assertNotIn(r"\\[", out)
+        self.assertNotIn(r"\\]", out)
+        # Reference-style / multi-line links that miss the inline regex still get brackets escaped.
+        for sample in ("[ref][id]\n\n[id]: https://evil.example", "[label]\n(https://evil.example)", "[a]"):
+            res = _escape_feishu_tags_and_links(sample)
+            for pos, ch in enumerate(res):
+                if ch not in "[]":
+                    continue
+                slashes = 0
+                k = pos - 1
+                while k >= 0 and res[k] == "\\":
+                    slashes += 1
+                    k -= 1
+                self.assertEqual(slashes % 2, 1, f"live {ch} in {res!r}")
+        # Idempotent for already-escaped brackets; even leading backslashes become odd.
+        self.assertEqual(_escape_feishu_tags_and_links(r"\[x\]"), r"\[x\]")
+        self.assertEqual(_escape_feishu_tags_and_links(r"\\[x]"), r"\\\[x\]")
+
+    def test_header_picks_first_non_empty_cleaned_line(self):
+        cp = build_choice_picker_card(picker_id="p", title="**\nReal Title", choices=[{"value": "a", "label": "A"}])
+        self.assertEqual(cp["header"]["title"]["content"], "Real Title")
+        sc = build_slash_confirm_card(confirm_id="c", session_key="s", title="```bash\nls\n```", message="m")
+        self.assertEqual(sc["header"]["title"]["content"], "ls")
+        # All lines clean to empty -> single-line raw fallback, never multi-line leak.
+        fence_only = build_slash_confirm_card(confirm_id="c2", session_key="s", title="```\n**", message="m")
+        header = fence_only["header"]["title"]["content"]
+        self.assertTrue(header.strip())
+        self.assertNotIn("\n", header)
+        resolved = build_picker_resolved_card("**\nReal Title", "x", "u", markdown_body=True)
+        self.assertEqual(resolved["header"]["title"]["content"], "✅ Real Title")
+
+    def test_fences_closed_before_following_fields(self):
+        cp = build_choice_picker_card(
+            picker_id="p", title="Intro\n```py\nprint(1)", choices=[{"value": "a", "label": "A"}],
+            page_size=1, lang="en",
+        )
+        cp_body = cp["body"]["elements"][0]["content"]
+        self.assertEqual(cp_body.count("```") % 2, 0)
+        self.assertLess(cp_body.find("print(1)"), cp_body.rfind("```"))
+
+        card = build_picker_resolved_card(
+            "T\nnote\n```py\nx = 1",
+            "```sh\nls",
+            "ou_actor",
+            lang="en",
+            markdown_body=True,
+        )
+        body = card["body"]["elements"][0]["content"]
+        lines = body.splitlines()
+        # Both title-extra and label fences close before the actor line, and blocks are balanced.
+        self.assertEqual(body.count("```") % 2, 0)
+        actor_idx = next(i for i, ln in enumerate(lines) if "`ou_actor`" in ln)
+        ls_idx = next(i for i, ln in enumerate(lines) if ln == "ls")
+        self.assertLess(ls_idx, actor_idx)
+        self.assertEqual(lines[ls_idx + 1], "```")
+        self.assertEqual("\n".join(lines[:actor_idx]).count("```") % 2, 0)
 
 
 if __name__ == "__main__":

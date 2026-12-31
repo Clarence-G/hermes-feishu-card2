@@ -376,7 +376,29 @@ def _sanitize_inline_code(value: str, *, max_len: int = 120) -> str:
     return cleaned[:max_len]
 
 
+def _clean_header_title(title: str, *, max_len: Optional[int] = None) -> str:
+    """Return the first Markdown-stripped non-empty line of ``title`` for a ``plain_text`` header.
+
+    Falls back to the first non-empty raw line when every line cleans to empty (e.g. ``"**"`` or a
+    lone code-fence line), so multi-line input never leaks verbatim into a header.
+    """
+    raw_lines = [" ".join(ln.split()) for ln in str(title or "").splitlines() if ln.strip()]
+    pick = ""
+    for ln in raw_lines:
+        cleaned = _clean_summary_text(ln)
+        if cleaned:
+            pick = cleaned
+            break
+    else:
+        if raw_lines:
+            pick = raw_lines[0]
+    return pick[:max_len] if max_len is not None else pick
+
+
 _UNTRUSTED_MD_ESCAPE_RE = re.compile(r"([\\`\[\]()*_~#|])")
+# Escape ``[`` / ``]`` preceded by an even number of backslashes (incl. none) so ``\\[`` cannot
+# flip parity into an escaped backslash + live bracket, while already-escaped ``\[`` stays intact.
+_SQUARE_BRACKET_ESCAPE_RE = re.compile(r"(?<!\\)((?:\\\\)*)([\[\]])")
 
 
 def _escape_untrusted_markdown(text: str, *, max_len: Optional[int] = 300, preserve_newlines: bool = False) -> str:
@@ -393,7 +415,10 @@ def _escape_untrusted_markdown(text: str, *, max_len: Optional[int] = 300, prese
         collapsed = " ".join(raw.split())
     if max_len is not None:
         collapsed = collapsed[:max_len]
-    escaped = escape_lark_tag_openers(neutralize_invalid_user_tags(collapsed), allow_mentions=False)
+    escaped = escape_lark_tag_openers(
+        neutralize_invalid_user_tags(collapsed, allow_mentions=False),
+        allow_mentions=False,
+    )
     return _UNTRUSTED_MD_ESCAPE_RE.sub(r"\\\1", escaped)
 
 
@@ -407,8 +432,12 @@ def _escape_feishu_tags(text: str) -> str:
 
     Uses the same zero-width opener breaking as the main pipeline (idempotent; keeps ordinary
     comparisons/ampersands like ``1 < 2`` or ``a & b`` untouched instead of HTML entities, which
-    Feishu Card 2.0 markdown displays literally)."""
-    return escape_lark_tag_openers(neutralize_invalid_user_tags(str(text or "")), allow_mentions=False)
+    Feishu Card 2.0 markdown displays literally). Mentions are neutralized even inside code spans,
+    which ``escape_lark_tag_openers`` leaves untouched."""
+    return escape_lark_tag_openers(
+        neutralize_invalid_user_tags(str(text or ""), allow_mentions=False),
+        allow_mentions=False,
+    )
 
 
 def _escape_feishu_tags_and_links(text: str) -> str:
@@ -424,7 +453,7 @@ def _escape_feishu_tags_and_links(text: str) -> str:
         if nxt == out:
             break
         out = nxt
-    out = out.replace("[", "\\[").replace("]", "\\]")
+    out = _SQUARE_BRACKET_ESCAPE_RE.sub(r"\1\\\2", out)
     return _escape_feishu_tags(out)
 
 
@@ -1376,7 +1405,7 @@ def build_choice_picker_card(
     def _render_cp_info(title_txt: str, *, truncated: bool = False) -> str:
         # Core choice-picker titles carry Markdown (e.g. "**Effort:** `high`"); keep it rendered
         # while neutralizing Feishu/HTML tags and Markdown links.
-        safe_title = _escape_feishu_tags_and_links(title_txt)
+        safe_title = _close_open_fence(_escape_feishu_tags_and_links(title_txt))
         if truncated:
             safe_title = f"{safe_title}\n{trunc_notice}"
         return (
@@ -1429,7 +1458,7 @@ def build_choice_picker_card(
         "schema": "2.0",
         "config": {"width_mode": "fill", "update_multi": True},
         "header": {
-            "title": {"tag": "plain_text", "content": ((_clean_summary_text(resolved_title.splitlines()[0]) or resolved_title.strip())[:60]) if resolved_title.strip() else resolved_title[:60]},
+            "title": {"tag": "plain_text", "content": _clean_header_title(resolved_title, max_len=60)},
             "template": "indigo",
         },
         "body": {"elements": elements},
@@ -1463,7 +1492,7 @@ def build_picker_resolved_card(
     raw_title = str(title or "").strip()
     raw_lines = raw_title.splitlines()
     first_idx = next((i for i, ln in enumerate(raw_lines) if ln.strip()), None)
-    header_title = _clean_summary_text(raw_lines[first_idx].strip()) if first_idx is not None else ""
+    header_title = _clean_header_title(raw_title)
     extra_title_md = "\n".join(raw_lines[first_idx + 1:]).strip() if first_idx is not None else ""
     # "model" pickers pass a plain server label -> keep full Markdown escaping (anti-phishing).
     # "choice" pickers (e.g. /reasoning) return core-authored Markdown -> keep inline code and
@@ -1473,13 +1502,16 @@ def build_picker_resolved_card(
     else:
         safe_label = _escape_untrusted_block(str(chosen_label or ""))
         extra_title_md = _escape_untrusted_block(extra_title_md) if extra_title_md else ""
+    # Close open fences per piece before appending fields so an unclosed block in title/label
+    # cannot swallow the chosen option or actor lines below it.
     body_parts = []
     if extra_title_md:
-        body_parts.append(_escape_feishu_tags_and_links(extra_title_md) if markdown_body else extra_title_md)
-    body_parts.append(f"{t('picker_option_label', lang)} {safe_label}")
+        extra_safe = _escape_feishu_tags_and_links(extra_title_md) if markdown_body else extra_title_md
+        body_parts.append(_close_open_fence(extra_safe))
+    body_parts.append(f"{t('picker_option_label', lang)} {_close_open_fence(safe_label)}")
     body_parts.append(f"{t('actor_label', lang)} `{actor_display}`")
     return build_static_card(
-        _close_open_fence("\n".join(body_parts)),
+        "\n".join(body_parts),
         title=f"✅ {header_title or t('picker_resolved_default_title', lang)}",
         template="green",
         summary=t("picker_selected_summary", lang, label=_clean_summary_text(str(chosen_label or ""))[:40]),
@@ -1536,7 +1568,7 @@ def build_slash_confirm_card(
         "schema": "2.0",
         "config": {"width_mode": "fill", "update_multi": True},
         "header": {
-            "title": {"tag": "plain_text", "content": ((_clean_summary_text(resolved_title.splitlines()[0]) or resolved_title.strip())[:100]) if resolved_title.strip() else resolved_title[:100]},
+            "title": {"tag": "plain_text", "content": _clean_header_title(resolved_title, max_len=100)},
             "template": "orange",
         },
         "body": {
@@ -1604,7 +1636,7 @@ def build_slash_confirm_resolved_card(
         summary = decision_label
     card = build_static_card(
         _render_sc_resolved(clean_result),
-        title=_clean_summary_text(resolved_title.splitlines()[0]) if resolved_title.strip() else resolved_title,
+        title=_clean_header_title(resolved_title) or resolved_title,
         template=template,
         summary=summary[:60],
         prepare_markdown=False,
