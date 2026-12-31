@@ -175,6 +175,7 @@ def build_streaming_card(
     chat_id: str = "",
     thread_id: Optional[str] = None,
     lang: Optional[str] = None,
+    width_mode: str = "fill",
 ) -> dict[str, Any]:
     """Build the initial CardKit v1 Schema 2.0 streaming card.
 
@@ -197,7 +198,7 @@ def build_streaming_card(
     card: dict[str, Any] = {
         "schema": "2.0",
         "config": {
-            "width_mode": "fill",
+            "width_mode": width_mode or "fill",
             "update_multi": True,
             "streaming_mode": True,
             "streaming_config": {
@@ -472,6 +473,7 @@ def build_settings_payload(
     summary: str,
     print_frequency_ms: Optional[int] = None,
     lang: Optional[str] = None,
+    width_mode: str = "fill",
 ) -> str:
     """Build serialized JSON ``settings`` string for ``PATCH /cardkit/v1/cards/:id/settings``.
 
@@ -482,7 +484,7 @@ def build_settings_payload(
     if not clean_summary:
         clean_summary = t("stream_summary_generating", lang) if streaming_mode else t("stream_summary_completed", lang)
     cfg: dict[str, Any] = {
-        "width_mode": "fill",
+        "width_mode": width_mode or "fill",
         "streaming_mode": bool(streaming_mode),
         "summary": {
             "content": clean_summary[:60],
@@ -497,6 +499,25 @@ def build_settings_payload(
     return json.dumps({"config": cfg}, ensure_ascii=False)
 
 
+EL_PANEL_WRAP = validate_element_id("thinking_panel_wrap")
+
+
+def wrap_auto_width_panel(panel: dict[str, Any]) -> dict[str, Any]:
+    """Wrap a collapsible panel in an auto-width column so the collapsed bar hugs its title.
+
+    Mirrors Kitty's ``thinking_bar_width=auto``: a full-width ``collapsible_panel`` always spans
+    the card, whereas an ``auto`` column shrinks the frame to the header text. The wrapper carries
+    ``EL_PANEL_WRAP`` so body-level siblings (footer) target the wrapper rather than landing
+    inside the narrow column, and deleting the panel removes the whole shell.
+    """
+    return {
+        "tag": "column_set",
+        "element_id": EL_PANEL_WRAP,
+        "horizontal_spacing": "0px",
+        "columns": [{"tag": "column", "width": "auto", "elements": [panel]}],
+    }
+
+
 def build_static_card(
     markdown_text: str,
     *,
@@ -505,6 +526,7 @@ def build_static_card(
     footer_note: Optional[str] = None,
     summary: Optional[str] = None,
     prepare_markdown: bool = True,
+    width_mode: str = "fill",
 ) -> dict[str, Any]:
     """Build a standalone static Schema 2.0 card dict."""
     content = prepare_card_markdown(markdown_text, escape_tags=True) if prepare_markdown else (markdown_text or " ")
@@ -527,7 +549,7 @@ def build_static_card(
             }
         )
     cfg: dict[str, Any] = {
-        "width_mode": "fill",
+        "width_mode": width_mode or "fill",
         "update_multi": True,
     }
     if summary:
@@ -1076,6 +1098,7 @@ def build_clarify_retired_card(notice: str, *, lang: Optional[str] = None) -> di
         template="grey",
         summary=(notice or t("clarify_retired_summary", lang))[:60],
         prepare_markdown=False,
+        width_mode="default",
     )
 
 
@@ -1438,6 +1461,7 @@ def build_picker_resolved_card(
         template="green",
         summary=t("picker_selected_summary", lang, label=str(chosen_label or "")[:40]),
         prepare_markdown=False,
+        width_mode="default",
     )
 
 
@@ -1668,6 +1692,7 @@ def build_vault_code_resolved_card(
             template="green",
             summary=t("vault_code_submitted_title", lang)[:60],
             prepare_markdown=False,
+            width_mode="default",
         )
     return build_clarify_retired_card(t("vault_code_expired_body", lang), lang=lang)
 
@@ -1783,4 +1808,5 @@ def build_update_prompt_resolved_card(
         template="green" if answer == "y" else "grey",
         summary=t("update_prompt_answered_title", lang, answer=label)[:60],
         prepare_markdown=False,
+        width_mode="default",
     )

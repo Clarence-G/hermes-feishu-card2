@@ -27,6 +27,7 @@ from .card_builder import (
     EL_FOOTER_NOTE,
     EL_MD_BODY,
     EL_PANEL_DIVIDER,
+    EL_PANEL_WRAP,
     EL_PANEL_NOTICE,
     EL_STATUS_PLACEHOLDER,
     EL_STOP_BAR,
@@ -43,6 +44,7 @@ from .card_builder import (
     build_streaming_card,
     build_thinking_panel_element,
     tool_slot_id,
+    wrap_auto_width_panel,
 )
 from .config import (
     DEFAULT_FIXED_WINDOW_TOOL_SLOTS,
@@ -58,8 +60,10 @@ from .config import (
     DEFAULT_TOOL_TIMELINE_MAX_ENTRIES,
     MAX_CARD_BYTES,
     MAX_FIXED_WINDOW_TOOL_SLOTS,
+    normalize_card_width_mode,
     normalize_language,
     normalize_panel_streaming_mode,
+    normalize_panel_width,
     normalize_panels_position,
 )
 from .i18n import t
@@ -631,6 +635,14 @@ def _make_throttled_mention_resolver(
     return _lookup
 
 
+def _is_active_state_session(session: Any) -> bool:
+    return getattr(session, "state", None) in {
+        StreamState.IDLE,
+        StreamState.CREATING,
+        StreamState.STREAMING,
+    }
+
+
 class CardStreamSession:
     """Manages one logical streaming reply (spanning 1+ CardKit cards on rollover)."""
 
@@ -657,6 +669,8 @@ class CardStreamSession:
         panel_max_bytes: int = DEFAULT_PANEL_MAX_BYTES,
         panel_streaming_mode: str = DEFAULT_PANEL_STREAMING_MODE,
         panels_position: str = "top",
+        panel_width: str = "full",
+        card_width_mode: str = "fill",
         thinking_preview_lines: int = DEFAULT_THINKING_PREVIEW_LINES,
         fallback_send_fn: Optional[Callable[[str, str, Optional[str], Optional[str]], Awaitable[bool]]] = None,
         on_card_created: Optional[Callable[[str, Optional[str]], None]] = None,
@@ -689,6 +703,9 @@ class CardStreamSession:
         self.panel_max_bytes = min(max(512, int(panel_max_bytes)), max(2048, self.max_card_bytes // 2))
         self.panel_streaming_mode = normalize_panel_streaming_mode(panel_streaming_mode)
         self.panels_position = normalize_panels_position(panels_position)
+        self._panels_enabled = self.panels_position != "off"
+        self.panel_width = normalize_panel_width(panel_width)
+        self.card_width_mode = normalize_card_width_mode(card_width_mode)
         self.thinking_preview_lines = max(1, min(6, int(thinking_preview_lines)))
         self._fallback_send_fn = fallback_send_fn
         self._on_card_created = on_card_created
@@ -822,10 +839,20 @@ class CardStreamSession:
         return base
 
     def _has_live_panel_activity(self) -> bool:
+        if not self._panels_enabled:
+            return False
         has_thinking = bool(self.show_thinking and self.thinking_text.strip())
         has_tools = bool(self.show_tool_timeline and self._tool_entries)
         has_notice = bool(self._status_notice.strip())
         return has_thinking or has_tools or has_notice
+
+    def _wrap_panel(self, panel: dict[str, Any]) -> dict[str, Any]:
+        """Wrap a panel for top-level insertion (``panel_width=auto``); PUT replaces stay unwrapped."""
+        return wrap_auto_width_panel(panel) if self.panel_width == "auto" else panel
+
+    def _panel_outer_id(self) -> str:
+        """Top-level element_id of the inserted panel (wrapper when ``panel_width=auto``)."""
+        return EL_PANEL_WRAP if self.panel_width == "auto" else EL_THINKING_PANEL
 
     def _format_panel_header_title(
         self,
@@ -982,6 +1009,8 @@ class CardStreamSession:
 
     def _prepare_panel_sections(self, *, budget_override: Optional[int] = None) -> tuple[str, str]:
         """Apply char cap + Markdown sanitization (0 tables in panel) + combined UTF-8 byte budget."""
+        if not self._panels_enabled:
+            return "", ""
         raw_thinking = self.thinking_text.strip() if self.show_thinking else ""
         if raw_thinking:
             thinking_capped = _apply_thinking_cap(raw_thinking, self.thinking_max_chars)
@@ -1015,8 +1044,10 @@ class CardStreamSession:
         return _tail_utf8(thinking_capped, half).strip(), self._render_tools_markdown_budgeted(budget - half).strip()
 
     def can_accept_status_notice(self) -> bool:
-        return self.state in {StreamState.IDLE, StreamState.CREATING, StreamState.STREAMING} and (
-            self.show_tool_timeline or self.show_thinking
+        return (
+            self._panels_enabled
+            and self.state in {StreamState.IDLE, StreamState.CREATING, StreamState.STREAMING}
+            and (self.show_tool_timeline or self.show_thinking)
         )
 
     async def set_status_notice(self, text: str) -> bool:
@@ -1140,7 +1171,7 @@ class CardStreamSession:
         else:
             res = await self._post_elements_safe(
                 target_element_id=(
-                    EL_THINKING_PANEL
+                    self._panel_outer_id()
                     if (getattr(self, "panels_position", "top") == "bottom" and self._panel_inserted)
                     else EL_MD_BODY
                 ),
@@ -1195,12 +1226,13 @@ class CardStreamSession:
             chat_id=self.chat_id,
             thread_id=self.thread_id,
             lang=self.language,
+            width_mode=self.card_width_mode,
         )
         if use_precomputed_panel:
             if precomputed_panel is not None:
                 elements = card.get("body", {}).get("elements")
                 if isinstance(elements, list):
-                    self._insert_panel_into_elements(elements, precomputed_panel)
+                    self._insert_panel_into_elements(elements, self._wrap_panel(precomputed_panel))
         elif self._panel_inserted or self._has_live_panel_activity():
             thinking_md, tools_md = self._prepare_panel_sections()
             has_thinking = bool(self.show_thinking and thinking_md)
@@ -1216,7 +1248,7 @@ class CardStreamSession:
                 )
                 elements = card.get("body", {}).get("elements")
                 if isinstance(elements, list):
-                    self._insert_panel_into_elements(elements, panel)
+                    self._insert_panel_into_elements(elements, self._wrap_panel(panel))
         if self.footer_stats or self._gateway_footer or self._footer_note:
             elements = card.get("body", {}).get("elements")
             if isinstance(elements, list):
@@ -1539,13 +1571,21 @@ class CardStreamSession:
             self._thinking_trimmed_chars += max(0, prev_len - len(self.thinking_text))
         await self._maybe_flush_panel()
 
+    def _should_record_tools(self) -> bool:
+        # Recording feeds footer stats and panel rendering independently; hiding the panel
+        # must not silently drop tool counts (and vice versa).
+        return bool(self.show_tool_timeline or self.footer_stats)
+
     async def record_tool_start(self, tool_name: str, args: Any = None) -> None:
-        if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+        if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+            return
+        # Terminal-session tracking drives overlay stripping even when recording is off.
+        if str(tool_name or "").strip() == "terminal":
+            self._seen_terminal_tool = True
+        if not self._should_record_tools():
             return
         self._touch_activity()
         self._clear_approval_notice_if_active()
-        if str(tool_name or "").strip() == "terminal":
-            self._seen_terminal_tool = True
         preview = _format_tool_preview(
             args,
             max_len=self.tool_preview_chars,
@@ -1557,7 +1597,7 @@ class CardStreamSession:
         await self._maybe_flush_panel()
 
     async def record_tool_end(self, tool_name: str, *, result: Any = None, error: Any = None) -> None:
-        if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+        if not self._should_record_tools() or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
         self._touch_activity()
         self._clear_approval_notice_if_active()
@@ -1578,7 +1618,7 @@ class CardStreamSession:
         goal: str = "",
         child_id: str = "",
     ) -> None:
-        if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+        if not self._should_record_tools() or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
         self._touch_activity()
         self._clear_approval_notice_if_active()
@@ -1605,7 +1645,7 @@ class CardStreamSession:
         duration_ms: Any = None,
         tool_count: int = 0,
     ) -> None:
-        if not self.show_tool_timeline or self.state == StreamState.FALLBACK_STATIC:
+        if not self._should_record_tools() or self.state == StreamState.FALLBACK_STATIC:
             return
         self._touch_activity()
         is_closed_or_finalizing = self.state in {StreamState.FINALIZING, StreamState.CLOSED}
@@ -1690,7 +1730,7 @@ class CardStreamSession:
         else:
             res = await self._post_elements_safe(
                 **self._panel_post_kwargs(),
-                elements=[panel],
+                elements=[self._wrap_panel(panel)],
             )
             if res.ok:
                 self._panel_inserted = True
@@ -1811,6 +1851,7 @@ class CardStreamSession:
             chat_id=self.chat_id,
             thread_id=self.thread_id,
             lang=self.language,
+            width_mode=self.card_width_mode,
         )
         card_json = json.dumps(card_dict, ensure_ascii=False)
         try:
@@ -2383,6 +2424,7 @@ class CardStreamSession:
                 title=worst_title,
                 summary=md_chunk[:60],
                 prepare_markdown=False,
+                width_mode=self.card_width_mode,
             )
 
         chunks = split_markdown_for_cards(
@@ -2399,7 +2441,9 @@ class CardStreamSession:
                 if (self._part_index > 1 or idx > 0)
                 else None
             )
-            card = build_static_card(chunk, title=title, summary=chunk[:60], prepare_markdown=False)
+            card = build_static_card(
+                chunk, title=title, summary=chunk[:60], prepare_markdown=False, width_mode=self.card_width_mode
+            )
             card_json = json.dumps(card, ensure_ascii=False)
             try:
                 if self._fallback_send_fn is not None:
@@ -2431,6 +2475,7 @@ class CardStreamSession:
                                     title=title,
                                     summary=sub[:60],
                                     prepare_markdown=False,
+                                    width_mode=self.card_width_mode,
                                 )
                                 retry = await self._send_card_reference(json.dumps(sub_card, ensure_ascii=False))
                                 if not retry.ok:
@@ -2496,7 +2541,7 @@ class CardStreamSession:
             self._schedule_panel_flush((self.thinking_throttle_ms - elapsed_ms) / 1000.0)
 
     async def _flush_panel_locked(self) -> None:
-        if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+        if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC} or not self._panels_enabled:
             return
         if self.panel_streaming_mode == "compact":
             await self._flush_compact_panel_locked()
@@ -2592,7 +2637,7 @@ class CardStreamSession:
 
         if not has_thinking and not tool_lines and not notice_text:
             if self._panel_inserted and self.card_id:
-                res = await self._delete_element_safe(EL_THINKING_PANEL)
+                res = await self._delete_element_safe(self._panel_outer_id())
                 if res:
                     self._panel_inserted = False
                     self._reset_live_panel_state()
@@ -2625,7 +2670,7 @@ class CardStreamSession:
             )
             res = await self._post_elements_safe(
                 **self._panel_post_kwargs(),
-                elements=[panel],
+                elements=[self._wrap_panel(panel)],
             )
             if res.ok:
                 self._panel_inserted = True
@@ -2892,13 +2937,22 @@ class CardStreamSession:
         """Replace live preview/status bar with the complete collapsed panel AFTER ``streaming_mode=False``."""
         if not self.card_id:
             return
+        if not self._panels_enabled:
+            if self._panel_inserted:
+                if await self._delete_element_safe(self._panel_outer_id()):
+                    self._panel_inserted = False
+                    self._reset_live_panel_state()
+            if not self._status_deleted:
+                await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
+                self._status_deleted = True
+            return
         thinking_md, tools_md = self._prepare_panel_sections(budget_override=budget_override)
         has_thinking = bool(self.show_thinking and thinking_md)
         has_tools = bool(tools_md)
 
         if not has_thinking and not has_tools:
             if self._panel_inserted:
-                res = await self._delete_element_safe(EL_THINKING_PANEL)
+                res = await self._delete_element_safe(self._panel_outer_id())
                 if res:
                     self._panel_inserted = False
                     self._reset_live_panel_state()
@@ -2922,7 +2976,7 @@ class CardStreamSession:
             actions.append(
                 {
                     "action": "add_elements",
-                    "params": self._panel_add_params([final_panel]),
+                    "params": self._panel_add_params([self._wrap_panel(final_panel)]),
                 }
             )
             res = await self._batch_update_safe(actions)
@@ -2950,7 +3004,7 @@ class CardStreamSession:
         if not self._panel_inserted:
             res = await self._post_elements_safe(
                 **self._panel_post_kwargs(),
-                elements=[final_panel],
+                elements=[self._wrap_panel(final_panel)],
             )
             if res.ok:
                 self._panel_inserted = True
@@ -3242,6 +3296,7 @@ class CardStreamSession:
             streaming_mode=streaming_mode,
             summary=summary,
             lang=self.language,
+            width_mode=self.card_width_mode,
         )
         res = await self._cardkit_request(
             "PATCH",
@@ -3722,6 +3777,8 @@ class CardStreamManager:
                 thinking_max_chars=settings.thinking_max_chars,
                 panel_streaming_mode=settings.panel_streaming_mode,
                 panels_position=getattr(settings, "panels_position", "top"),
+                panel_width=getattr(settings, "panel_width", "full"),
+                card_width_mode=getattr(settings, "card_width_mode", "fill"),
                 thinking_preview_lines=settings.thinking_preview_lines,
                 fallback_send_fn=_fallback_send,
                 on_card_created=getattr(self._adapter, "remember_message_thread", None),
@@ -3931,10 +3988,12 @@ class CardStreamManager:
             _pop_recent_final_if_eligible()
 
     def has_active_session(self, chat_id: str, thread_id: Optional[str] = None) -> bool:
-        return self._find_active_session(chat_id, thread_id) is not None
+        # State-only predicate: panel visibility flags must not mute body-level callers
+        # (e.g. gateway progress-overlay suppression in the adapter).
+        return self._find_active_session(chat_id, thread_id, predicate=_is_active_state_session) is not None
 
     def has_active_terminal_session(self, chat_id: str, thread_id: Optional[str] = None) -> bool:
-        sess = self._find_active_session(chat_id, thread_id)
+        sess = self._find_active_session(chat_id, thread_id, predicate=_is_active_state_session)
         return bool(sess is not None and getattr(sess, "_seen_terminal_tool", False))
 
     async def clear_approval_waiting_notice(self, chat_id: str, thread_id: Optional[str] = None) -> None:

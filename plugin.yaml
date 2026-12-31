@@ -160,6 +160,18 @@ config_schema:
   panels_position:
     type: str
     default: "top"
-    choices: ["top", "bottom"]
-    label: "Thinking and tool panel position (top / bottom)"
-    description: "Where to place reasoning/tool panels: top above reply body, bottom below reply body"
+    choices: ["top", "bottom", "off"]
+    label: "Thinking and tool panel position (top / bottom / off)"
+    description: "Where to place reasoning/tool panels: top above reply body, bottom below reply body, off to hide the thinking/tool panel entirely (stop button and footer stats stay; status notices fall back to normal messages)"
+  panel_width:
+    type: str
+    default: "full"
+    choices: ["full", "auto"]
+    label: "Thinking/tool panel width (full / auto)"
+    description: "full spans the card width; auto wraps the panel in an auto-width column so the collapsed bar hugs its title"
+  card_width_mode:
+    type: str
+    default: "fill"
+    choices: ["fill", "default", "compact"]
+    label: "Reply card width mode (fill / default / compact)"
+    description: "Card 2.0 width_mode for reply cards: fill stretches to the chat width, default is 600px, compact is 400px"

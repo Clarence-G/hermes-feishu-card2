@@ -40,8 +40,11 @@ from hermes_feishu_card2.config import (  # noqa: E402
     ENV_HOME_CHANNEL,
     FeishuCard2BehaviorSettings,
     MAX_CARD_BYTES,
+    SUPPORTED_CARD_WIDTH_MODES,
     SUPPORTED_LANGUAGES,
     SUPPORTED_PANEL_STREAMING_MODES,
+    SUPPORTED_PANEL_WIDTHS,
+    SUPPORTED_PANELS_POSITIONS,
     resolve_behavior_settings,
 )
 from hermes_feishu_card2.media import MAX_FEISHU_FILE_BYTES, MAX_FEISHU_IMAGE_BYTES  # noqa: E402
@@ -492,7 +495,7 @@ class TestManifestConfigParity(unittest.TestCase):
         defaults_obj = resolve_behavior_settings(lambda _k, d=None: d)
 
         self.assertEqual(set(schema.keys()), set(dc_fields.keys()))
-        self.assertEqual(len(schema), 21)
+        self.assertEqual(len(schema), 23)
 
         type_map = {"bool": bool, "int": int, "str": str}
         for key, spec in schema.items():
@@ -504,6 +507,9 @@ class TestManifestConfigParity(unittest.TestCase):
 
         self.assertEqual(set(schema["language"]["choices"]), set(SUPPORTED_LANGUAGES))
         self.assertEqual(set(schema["panel_streaming_mode"]["choices"]), set(SUPPORTED_PANEL_STREAMING_MODES))
+        self.assertEqual(set(schema["panels_position"]["choices"]), set(SUPPORTED_PANELS_POSITIONS))
+        self.assertEqual(set(schema["panel_width"]["choices"]), set(SUPPORTED_PANEL_WIDTHS))
+        self.assertEqual(set(schema["card_width_mode"]["choices"]), set(SUPPORTED_CARD_WIDTH_MODES))
 
     def test_manifest_hooks_env_and_version_parity(self) -> None:
         import tomllib

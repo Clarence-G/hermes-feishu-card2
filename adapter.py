@@ -1128,6 +1128,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 footer_note=footer_text,
                 summary=footer_text[:60],
                 prepare_markdown=False,
+                width_mode=getattr(self.behavior_settings, "card_width_mode", "fill"),
             )
             return await self._send_one_card_or_text(
                 chat_id=chat_id,
@@ -1188,7 +1189,6 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 return SendResult(success=True, message_id=virtual_id)
         if (
             not isinstance(explicit_card, str)
-            and self.behavior_settings.show_tool_timeline
             and self._stream_manager.has_active_session(chat_id, thread_id=thread_id)
             and _is_progress_overlay_block(
                 content or "",
@@ -1274,6 +1274,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 footer_note=footer or None,
                 summary=chunk_md[:60],
                 prepare_markdown=False,
+                width_mode=getattr(self.behavior_settings, "card_width_mode", "fill"),
             )
 
         # The card JSON rides as a string inside the request body, so quotes/backslashes are
@@ -1299,6 +1300,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 footer_note=footer if idx == len(chunks) - 1 else None,
                 summary=chunk[:60],
                 prepare_markdown=False,
+                width_mode=getattr(self.behavior_settings, "card_width_mode", "fill"),
             )
             card_json = json.dumps(card, ensure_ascii=False)
             if idx == 0:
@@ -1388,6 +1390,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 template=str(meta.get("template") or "blue"),
                 footer_note=footer_note,
                 summary=body_text[:60],
+                width_mode=getattr(self.behavior_settings, "card_width_mode", "fill"),
             )
             card_json = json.dumps(card, ensure_ascii=False)
         try:
@@ -1625,6 +1628,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     )
                     # Kitty-style rich-block downgrade on the real production fallback path:
                     # tables -> aligned code blocks, no mentions/pills, re-split to stay <= 30 KB.
+                    width_mode = getattr(self.behavior_settings, "card_width_mode", "fill")
                     simplified = prepare_card_markdown(
                         _strip_plugin_chip_rows(plain_fallback or ""), max_tables=0, escape_tags=True, allow_mentions=False
                     )
@@ -1632,7 +1636,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                         sub_chunks = split_markdown_for_cards(
                             simplified,
                             card_factory=lambda md: build_static_card(
-                                md, prepare_markdown=False
+                                md, prepare_markdown=False, width_mode=width_mode
                             ),
                             size_fn=measure_cardkit_create_bytes,
                             render_fn=lambda s: s,
@@ -1644,6 +1648,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                                     sub,
                                     summary=sub[:60],
                                     prepare_markdown=False,
+                                    width_mode=width_mode,
                                 ),
                                 ensure_ascii=False,
                             )
