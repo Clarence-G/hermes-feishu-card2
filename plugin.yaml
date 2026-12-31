@@ -163,6 +163,11 @@ config_schema:
     choices: ["top", "bottom", "off"]
     label: "Thinking and tool panel position (top / bottom / off)"
     description: "Where to place reasoning/tool panels: top above reply body, bottom below reply body, off to hide the thinking/tool panel entirely (stop button and footer stats stay; status notices fall back to normal messages)"
+  inline_tool_chips:
+    type: bool
+    default: false
+    label: "Inline tool chips between interim narration"
+    description: "Render compact tool-call chips inline in the card body while tools run (independent of show_tool_timeline; requires tool events to be recorded, which happens whenever inline_tool_chips=true)"
   panel_width:
     type: str
     default: "full"

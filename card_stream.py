@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from .card_budget import (
     _active_table_header_at,
+    _FENCE_LINE_RE,
     _open_fence_state_at,
     downgrade_invalid_image_refs,
     find_markdown_split_point,
@@ -545,9 +546,33 @@ _AT_MENTION_RE = re.compile(r"(^|(?<=[\s\*_~|,.!?;:，。！？、；：（(【�
 _AT_BOUNDARY_CHARS = set("，。！？、；：,.!?;:（(【《）)】]》>\"'“”‘’*_~|/\\-—–…")
 _OU_ID_RE = re.compile(r"ou_[A-Za-z0-9]{1,64}")
 _AT_TAG_STRIP_RE = re.compile(r"<at\b[^>]*>([\s\S]*?)</at>", re.IGNORECASE)
-# Control chars (except \t\n\r) are stripped at ingress/render (NUL etc. can break JSON/tag parsing).
+# Plugin-generated tool chips only (strict shape); model-emitted tags are escaped during prose sanitization.
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _PLUGIN_CHIP_ROW_RE = re.compile(r"[^\S\n]*(?:<text_tag[^>]*>[^<\n]*</text_tag>[^\n]*)+\n?")
+
+
+def _after_open_fence_close(text: str, pos: int, state: Optional[tuple[str, str]] = None) -> int:
+    """Given ``text[:pos]`` sits inside an open code fence, return the offset right after that fence
+    closes (next line start), or ``len(text)`` when the fence stays unclosed."""
+    st = state if state is not None else _open_fence_state_at(text[:pos])
+    if st is None:
+        return pos
+    marker = st[0]
+    off = pos
+    # Advance to the end of the current line first (we may sit mid-line inside the fence).
+    nl = text.find("\n", off)
+    if nl < 0:
+        return len(text)
+    off = nl + 1
+    for m in re.finditer(r"[^\n]*(?:\n|$)", text[off:]):
+        line = m.group(0)
+        fm = _FENCE_LINE_RE.match(line)
+        if fm:
+            _indent, mm, info = fm.groups()
+            if mm and mm[0] == marker[0] and len(mm) >= len(marker) and not info.strip():
+                return off + len(line)
+        off += len(line)
+    return len(text)
 
 
 def _rewrite_mentions_in_plain(seg: str, resolver: Callable[[str], Optional[str]], budget: list[int]) -> str:
@@ -635,6 +660,45 @@ def _make_throttled_mention_resolver(
     return _lookup
 
 
+def _format_tool_chips(entries: list[dict[str, Any]], *, max_chips: int = 8) -> str:
+    """Render tool entries as a compact row of Card 2.0 text_tag chips.
+
+    Consecutive identical tool names in the same state are collapsed into ``Name xN`` (matching
+    the live narration style); running calls render as an orange ``⚡`` pill and settled calls as
+    a neutral ``⚙️`` pill (Kitty's ``tool_pill`` convention), so in-flight work is visible at a
+    glance. Overflow beyond ``max_chips`` is summarized as a trailing ``+N`` chip.
+    """
+    groups: list[tuple[str, bool, int]] = []
+    for e in entries or ():
+        raw = str((e or {}).get("tool") or "")
+        # Strip angle brackets and all control/line-separator chars so names cannot break tags.
+        cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069<>]", "", raw)
+        cleaned = cleaned.replace("&", "&amp;")
+        name = cleaned.strip()[:32].strip() or "tool"
+        running = str((e or {}).get("status") or "") == "running"
+        if groups and groups[-1][0] == name and groups[-1][1] == running:
+            groups[-1] = (name, running, groups[-1][2] + 1)
+        else:
+            groups.append((name, running, 1))
+    if not groups:
+        return ""
+    shown = groups[:max_chips]
+    hidden_groups = groups[max_chips:]
+    hidden = sum(n for _, _, n in hidden_groups)
+    chips: list[str] = []
+    for nm, running, n in shown:
+        badge = f" x{n}" if n > 1 else ""
+        if running:
+            chips.append(f"<text_tag color='orange'>⚡ {nm}{badge}</text_tag>")
+        else:
+            chips.append(f"<text_tag color='neutral'>⚙️ {nm}{badge}</text_tag>")
+    if hidden:
+        if any(r for _, r, _ in hidden_groups):
+            chips.append(f"<text_tag color='orange'>⚡ +{hidden}</text_tag>")
+        else:
+            chips.append(f"<text_tag color='neutral'>+{hidden}</text_tag>")
+    return " ".join(chips)
+
 def _is_active_state_session(session: Any) -> bool:
     return getattr(session, "state", None) in {
         StreamState.IDLE,
@@ -679,7 +743,9 @@ class CardStreamSession:
         completion_notify: bool = False,
         completion_notify_min_seconds: int = 0,
         mention_resolver: Optional[Callable[[str], Optional[str]]] = None,
+        inline_tool_chips: bool = False,
     ) -> None:
+        self.inline_tool_chips = bool(inline_tool_chips)
         self.mention_resolver = mention_resolver
         self.transport = transport
         self.chat_id = chat_id
@@ -738,11 +804,15 @@ class CardStreamSession:
         self._active_subagents: dict[str, int] = {}
         self._had_background_subagent: bool = False
         self._seen_terminal_tool: bool = False
+        self._final_answer_installed: bool = False
         self._status_notice: str = ""
         # Completed unstreamed assistant commentary (core `_interim_send` prose) is buffered
         # here in order and composed ahead of the live native-stream tail on every non-final
         # `md_body` write; `finalize=True` clears it and installs the authoritative answer.
         self._interim_body_parts: list[str] = []
+        self._interim_tool_marks: list[int] = []
+        # Parallel to _tool_entries: len(full_text) when each tool was recorded.
+        self._tool_offsets: list[int] = []
         self._stream_tail_text: str = ""
         self._footer_note: str = ""
         # Footer stats (grey one-line turn summary, HFC/HLS style): computed at finalize
@@ -785,10 +855,14 @@ class CardStreamSession:
         tail = self.full_text[self.segment_start_offset :]
         if self._carry_prefix:
             tail = f"{self._carry_prefix}{tail}"
-        # Interim commentary is composed only at render time on the first card; keeping
-        # ``full_text`` pure stream text preserves rollover offset/prefix accounting.
-        if self._interim_body_parts and self.segment_start_offset == 0:
-            return self._compose_interim_body(tail)
+        # Interim commentary and inline tool chips are render-layer additions: this returns ONLY
+        # chip-free text (interim paragraphs composed for display but still no chip rows), so
+        # rollover splits and ``segment_start_offset`` stay in clean stream/prose coordinates.
+        # Inline tool chips render on continuation cards too (filtered to this segment's tools).
+        if self._interim_body_parts and self.segment_start_offset == 0 and not getattr(
+            self, "_final_answer_installed", False
+        ):
+            return self._compose_interim_body(tail, with_chips=False)
         return tail
 
     @staticmethod
@@ -803,12 +877,171 @@ class CardStreamSession:
         return rewrite_at_mentions(prepare_card_markdown(cleaned, escape_tags=escape_tags), self.mention_resolver)
 
     def _render_body(self, raw: str) -> str:
-        """Single choke point for outbound body markdown (budget probes, split sizing, writes)."""
+        """Single choke point for outbound body markdown (chip-free prose).
+
+        Used by byte-budget probes, split sizing and pure-prose writes. Chips are composed by
+        :meth:`_render_with_chips` as separate trusted segments (no placeholder tokens).
+        """
         return self._render_prose(raw, escape_tags=False)
 
     def _render_body_static(self, raw: str) -> str:
-        """Static-fallback variant (escape_tags=True)."""
+        """Static-fallback variant (escape_tags=True). Chips never pass through as trusted markup."""
         return self._render_prose(raw, escape_tags=True)
+
+    def _chips_active(self) -> bool:
+        return bool(
+            self.inline_tool_chips
+            and self._tool_entries
+            and not getattr(self, "_final_answer_installed", False)
+        )
+
+    def _chips_budget_reserve(self) -> int:
+        """Extra byte budget reserved for render-layer chip rows so chip-free splits stay under cap."""
+        if not self._chips_active():
+            return 0
+        base = self.segment_start_offset
+        visible = sum(
+            1
+            for idx in range(len(self._tool_entries))
+            if (self._tool_offsets[idx] if idx < len(self._tool_offsets) else base) >= base
+        )
+        return min(1536, 48 + 64 * min(visible, 12))
+
+    def _render_with_chips(
+        self,
+        seg_raw: str,
+        *,
+        stream_base: Optional[int] = None,
+        compose_interim: bool = True,
+    ) -> str:
+        """Render a chip-free segment (as returned by :meth:`_current_raw_segment` or its head slice)
+        with trusted chip rows composed as independent segments."""
+        if not self._chips_active():
+            return self._render_body(seg_raw)
+        segs = self._display_segments(seg_raw, stream_base=stream_base, compose_interim=compose_interim)
+        return self._render_segments(segs)
+
+    def _render_segments(self, segments: list[tuple[str, str]], *, escape_tags: bool = False) -> str:
+        out: list[tuple[str, str]] = []
+        for kind, text in segments:
+            if kind == "chips":
+                if text:
+                    out.append(("chips", text))
+                continue
+            rendered = self._render_prose(text, escape_tags=escape_tags)
+            if rendered.strip():
+                out.append(("prose", rendered.strip()))
+        merged = ""
+        prev_kind: Optional[str] = None
+        for kind, text in out:
+            if merged:
+                merged += "\n\n" if (prev_kind == "prose" and kind == "prose") else "\n"
+            merged += text
+            prev_kind = kind
+        return merged
+
+    def _display_segments(
+        self,
+        seg_raw: str,
+        *,
+        stream_base: Optional[int] = None,
+        compose_interim: bool = True,
+    ) -> list[tuple[str, str]]:
+        """Build ``[("prose"|"chips", text)]`` for a chip-free segment.
+
+        Carry prefix (fence/table continuation added by rollover) is never spliced into: chips
+        apply only to the live stream slice, mapped by stream offsets relative to ``stream_base``.
+        """
+        base = self.segment_start_offset if stream_base is None else stream_base
+        carry = self._carry_prefix if stream_base is None else ""
+        rest = seg_raw[len(carry):] if (carry and seg_raw.startswith(carry)) else seg_raw
+        segs: list[tuple[str, str]] = []
+        if carry:
+            segs.append(("prose", carry.rstrip("\n")))
+        if compose_interim and self._interim_body_parts and base == 0:
+            # Interim narration mode: marks record how many tool entries ran before each paragraph;
+            # remaining tool entries splice into the raw stream tail by offset.
+            marks = self._interim_tool_marks
+            kept: list[tuple[str, int]] = []
+            tail_plain = self._strip_control_chars(rest).strip()
+            for idx, p in enumerate(self._interim_body_parts):
+                clean_p = sanitize_untrusted_prose(p, allow_mentions=False)
+                if clean_p.strip() and clean_p.strip() != tail_plain:
+                    mark = marks[idx] if idx < len(marks) else len(self._tool_entries)
+                    kept.append((clean_p, mark))
+            prev = 0
+            total = len(self._tool_entries)
+            for text, mark in kept:
+                end = max(prev, min(mark, total))
+                chips = _format_tool_chips(self._tool_entries[prev:end])
+                if chips:
+                    segs.append(("chips", chips))
+                segs.append(("prose", text))
+                prev = end
+            segs.extend(
+                self._splice_chips_segments(
+                    self.full_text[base:],
+                    base=base,
+                    min_entry_index=prev if kept else 0,
+                )
+            )
+            return segs
+        segs.extend(self._splice_chips_segments(rest, base=base))
+        return segs
+
+    def _splice_chips_segments(
+        self,
+        stream_slice: str,
+        *,
+        base: int,
+        min_entry_index: int = 0,
+        exclude_offsets_before: Optional[int] = None,
+    ) -> list[tuple[str, str]]:
+        """Interleave chip segments into a raw stream slice (chip-free, carry excluded).
+
+        Never snaps backwards across already-rendered prose; advances past newlines at the offset;
+        defers a bucket that lands inside an open code fence to just past that fence's close
+        (or to the end of the slice while unclosed) so chips never inject into code blocks.
+        """
+        n = len(stream_slice)
+        buckets: dict[int, list[dict[str, Any]]] = {}
+        for idx in range(min_entry_index, len(self._tool_entries)):
+            entry = self._tool_entries[idx]
+            raw_off = self._tool_offsets[idx] if idx < len(self._tool_offsets) else base + n
+            if base > 0 and raw_off < base:
+                # Tool ran on an earlier (already rolled-over) card; don't repeat its chip here.
+                continue
+            if exclude_offsets_before is not None and raw_off < exclude_offsets_before:
+                continue
+            pos = max(0, min(raw_off - base, n))
+            while pos < n and stream_slice[pos] == "\n":
+                pos += 1
+            if _open_fence_state_at(stream_slice[:pos]) is not None:
+                pos = _after_open_fence_close(stream_slice, pos)
+            buckets.setdefault(pos, []).append(entry)
+        segs: list[tuple[str, str]] = []
+        cursor = 0
+        pending: list[dict[str, Any]] = []
+        for pos in sorted(buckets):
+            pos = max(pos, cursor)
+            chunk = stream_slice[cursor:pos]
+            if chunk.strip():
+                if pending:
+                    chips = _format_tool_chips(pending)
+                    if chips:
+                        segs.append(("chips", chips))
+                    pending = []
+                segs.append(("prose", chunk))
+            # No prose between this bucket and the previous one -> merge into the same chip row.
+            pending.extend(buckets[pos])
+            cursor = pos
+        if pending:
+            chips = _format_tool_chips(pending)
+            if chips:
+                segs.append(("chips", chips))
+        if stream_slice[cursor:].strip():
+            segs.append(("prose", stream_slice[cursor:]))
+        return segs
 
     def _format_hidden_tools_line(self, count: int) -> str:
         if count == 1:
@@ -1324,6 +1557,7 @@ class CardStreamSession:
 
         cutoff = len(self._tool_entries) if tool_prefix_len is None else min(tool_prefix_len, len(self._tool_entries))
         kept_entries: list[dict[str, str]] = []
+        kept_offsets: list[int] = []
         new_active: dict[str, list[int]] = {}
         old_to_new: dict[int, int] = {}
         for old_idx, entry in enumerate(self._tool_entries):
@@ -1334,10 +1568,15 @@ class CardStreamSession:
                 continue
             new_idx = len(kept_entries)
             kept_entries.append(entry)
+            kept_offsets.append(
+                self._tool_offsets[old_idx] if old_idx < len(self._tool_offsets) else len(self.full_text)
+            )
             if entry.get("status") == "running":
                 new_active.setdefault(entry.get("tool", ""), []).append(new_idx)
             old_to_new[old_idx] = new_idx
         self._tool_entries = kept_entries
+        # Keep offsets aligned with entries after compaction (never drop old offsets silently).
+        self._tool_offsets = kept_offsets
         self._active_tools = new_active
         self._active_subagents = {
             cid: old_to_new[old_idx]
@@ -1345,23 +1584,71 @@ class CardStreamSession:
             if old_idx in old_to_new
         }
 
-    def _compose_interim_body(self, stream_text: str) -> str:
-        """Ordered interim commentary followed by the live native-stream tail (exact-match deduped)."""
+    def _clear_interim_body(self) -> None:
+        """Clear interim narration parts and their parallel tool-mark cursors together."""
+        self._interim_body_parts = []
+        self._interim_tool_marks = []
+
+    def _maybe_schedule_chips_flush(self) -> None:
+        """Refresh md_body (throttled) so inline tool chips appear as tools run."""
+        if (
+            self.inline_tool_chips
+            and not getattr(self, "_final_answer_installed", False)
+            and self.state == StreamState.STREAMING
+        ):
+            self._schedule_body_flush(max(0.05, self.throttle_ms / 1000.0))
+
+    def _compose_interim_body(self, stream_text: str, *, with_chips: bool = True) -> str:
+        """Ordered interim commentary followed by the live native-stream tail (exact-match deduped).
+
+        When ``inline_tool_chips`` is enabled, tool calls that ran between two narration
+        paragraphs are rendered inline as a compact chip row above the following paragraph
+        (and any still-running trailing tools after the last paragraph).
+        """
+        # Tail arrives already sanitized at ingress (handle_frame) and must NOT be re-transformed
+        # here: rollover math relies on len(raw_seg) - len(full_text) - len(carry_prefix) being
+        # the exact interim prefix length. Interim parts are idempotently re-sanitized as a guard.
         tail = (stream_text or "").strip()
-        parts = [
-            sanitize_untrusted_prose(self._strip_control_chars(p), allow_mentions=False)
-            for p in self._interim_body_parts
-            if p.strip() and p.strip() != tail
-        ]
+        raw_parts = self._interim_body_parts
+        marks = self._interim_tool_marks
+        kept: list[tuple[str, int]] = []
+        for idx, p in enumerate(raw_parts):
+            clean_p = sanitize_untrusted_prose(p, allow_mentions=True)
+            if clean_p.strip() and clean_p.strip() != tail:
+                mark = marks[idx] if idx < len(marks) else len(self._tool_entries)
+                kept.append((clean_p, mark))
+        if not with_chips or not self.inline_tool_chips:
+            parts = [p for p, _m in kept]
+            if tail:
+                parts.append(tail)
+            return "\n\n".join(parts)
+        if not kept and tail and self._tool_entries:
+            # Compose-only helper (tests): splice chips into the stream slice using current offsets.
+            segs = self._splice_chips_segments(stream_text or "", base=self.segment_start_offset)
+            return self._render_segments(segs)
+        out: list[str] = []
+        prev = 0
+        total = len(self._tool_entries)
+        for text, mark in kept:
+            end = max(prev, min(mark, total))
+            chips = _format_tool_chips(self._tool_entries[prev:end])
+            if chips:
+                out.append(chips)
+            out.append(text)
+            prev = end
+        trailing = _format_tool_chips(self._tool_entries[prev:total])
+        if trailing:
+            out.append(trailing)
         if tail:
-            parts.append(tail)
-        return "\n\n".join(parts)
+            out.append(tail)
+        return "\n".join(out)
 
     def _update_full_text(self, clean_text: str, *, finalize: bool) -> None:
         """Update cumulative ``full_text``, handling post-rollover replacement/shorter text safely."""
         if finalize:
             # Authoritative final answer replaces any interim commentary shown during tools.
-            self._interim_body_parts = []
+            self._clear_interim_body()
+            self._final_answer_installed = True
             self._stream_tail_text = ""
         else:
             self._stream_tail_text = clean_text or ""
@@ -1392,15 +1679,21 @@ class CardStreamSession:
         clean = _strip_stream_cursor(text or "").strip()
         if not clean:
             return True
-        # Sanitize at ingress so interim parts and ``full_text`` share exact coordinates.
-        clean = downgrade_invalid_image_refs(
-            sanitize_untrusted_prose(self._strip_control_chars(clean), allow_mentions=False)
-        )
+        # Sanitize at ingress so interim parts and ``full_text`` share exact coordinates with
+        # ``_compose_interim_body`` (rollover offset accounting depends on this).
+        clean = downgrade_invalid_image_refs(sanitize_untrusted_prose(self._strip_control_chars(clean), allow_mentions=False))
         if clean in self._interim_body_parts or clean == (self._stream_tail_text or "").strip():
             return True
+        _interim_budget = (
+            min(_MAX_INTERIM_BODY_CHARS, max(1024, self.max_card_bytes // 2))
+            if self.inline_tool_chips
+            else _MAX_INTERIM_BODY_CHARS
+        )
         if (
             len(self._interim_body_parts) >= _MAX_INTERIM_BODY_PARTS
-            or sum(len(p) for p in self._interim_body_parts) + len(clean) > _MAX_INTERIM_BODY_CHARS
+            or (len(self._compose_interim_body("").encode("utf-8")) + len(clean.encode("utf-8"))
+                 if self.inline_tool_chips
+                 else sum(len(p) for p in self._interim_body_parts) + len(clean)) > _interim_budget
         ):
             # Cap accumulated interim prose so narration-heavy turns cannot grow md_body
             # without bound; caller falls back to a standalone send instead of dropping text.
@@ -1418,10 +1711,13 @@ class CardStreamSession:
                 return True
             if (
                 len(self._interim_body_parts) >= _MAX_INTERIM_BODY_PARTS
-                or sum(len(p) for p in self._interim_body_parts) + len(clean) > _MAX_INTERIM_BODY_CHARS
+                or (len(self._compose_interim_body("").encode("utf-8")) + len(clean.encode("utf-8"))
+                 if self.inline_tool_chips
+                 else sum(len(p) for p in self._interim_body_parts) + len(clean)) > _interim_budget
             ):
                 return False
             self._interim_body_parts.append(clean)
+            self._interim_tool_marks.append(len(self._tool_entries))
         if not self._current_raw_segment().strip():
             return True
 
@@ -1451,13 +1747,13 @@ class CardStreamSession:
         clean_text = text or ""
         if not finalize:
             clean_text = _strip_stream_cursor(clean_text)
-            if self.show_tool_timeline:
-                clean_text = _strip_tool_progress_overlay(
-                    clean_text,
-                    allow_bare_code_blocks=self._seen_terminal_tool,
-                )
+            # Progress overlays are gateway-side noise regardless of panel visibility settings.
+            clean_text = _strip_tool_progress_overlay(
+                clean_text,
+                allow_bare_code_blocks=self._seen_terminal_tool,
+            )
         # Sanitize once at ingress: keeps ``full_text`` offsets identical to what is rendered
-        # (rollover math subtracts ``len(full_text)``).
+        # (rollover math subtracts ``len(full_text)``) and avoids re-sanitizing in split probes.
         clean_text = downgrade_invalid_image_refs(
             sanitize_untrusted_prose(self._strip_control_chars(clean_text), allow_mentions=False)
         )
@@ -1483,11 +1779,11 @@ class CardStreamSession:
                         if clean_text.strip() in {"", "✅"}:
                             # Neither thinking/tools nor real text ever arrived: emit nothing so
                             # Gateway run_turn delivers the single authoritative answer cleanly.
-                            self._interim_body_parts = []
+                            self._clear_interim_body()
                             self._stream_tail_text = ""
                             self.state = StreamState.CLOSED
                             return True
-                        self._interim_body_parts = []
+                        self._clear_interim_body()
                         self._stream_tail_text = ""
                         self.full_text = clean_text
                         self.state = StreamState.FALLBACK_STATIC
@@ -1509,10 +1805,11 @@ class CardStreamSession:
             self._cancel_timers()
             stripped_final = clean_text.strip()
             if stripped_final in {"", "✅"}:
-                # Empty terminal frame (e.g. pure MEDIA: reply): do not leave interim
-                # commentary as the closed card's body.
+                # Empty terminal frame (e.g. pure MEDIA: reply): final answer is installed too,
+                # so chips collapse and interim commentary never remains as the closed card body.
+                self._final_answer_installed = True
                 had_interim = bool(self._interim_body_parts)
-                self._interim_body_parts = []
+                self._clear_interim_body()
                 self._stream_tail_text = ""
                 if (
                     (stripped_final == "✅" or had_interim)
@@ -1572,14 +1869,42 @@ class CardStreamSession:
         await self._maybe_flush_panel()
 
     def _should_record_tools(self) -> bool:
-        # Recording feeds footer stats and panel rendering independently; hiding the panel
-        # must not silently drop tool counts (and vice versa).
-        return bool(self.show_tool_timeline or self.footer_stats)
+        # Tool recording feeds chips, the footer tool count and panel rendering independently;
+        # hiding panels must not silently drop recording (and vice versa).
+        return bool(self.show_tool_timeline or self.inline_tool_chips or self.footer_stats)
+
+    def _wants_eager_tool_card(self) -> bool:
+        """Open the streaming card on the first tool event instead of waiting for prose.
+
+        Body-side tool feedback (inline chips) needs a card to render into, and hidden panels
+        leave a tool-only stretch with zero visible progress in group chats. Panel-visible
+        sessions already open the card via the panel flush path, so this helper stays a
+        no-op for them (no duplicate/competing creation when chips are off).
+        """
+        if self.inline_tool_chips:
+            return True
+        return not (self._panels_enabled and (self.show_thinking or self.show_tool_timeline))
+
+    async def _maybe_open_for_tools(self) -> None:
+        if self.state != StreamState.IDLE or not self._wants_eager_tool_card():
+            return
+        async with self._card_lock:
+            if self.state != StreamState.IDLE:
+                return
+            created = await self._create_initial_card()
+        if not created:
+            # _create_initial_card() leaves state=CREATING on API/send failure; restore IDLE
+            # so later frames/tool events can retry (or fall back statically) instead of
+            # wedging the session in CREATING (interrupted/closed sessions keep their state).
+            if not self._interrupted and self.state == StreamState.CREATING:
+                self.state = StreamState.IDLE
+            return
+        await self._flush_body_once()
 
     async def record_tool_start(self, tool_name: str, args: Any = None) -> None:
         if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
-        # Terminal-session tracking drives overlay stripping even when recording is off.
+        # Terminal-session tracking drives overlay stripping even when tool recording is off.
         if str(tool_name or "").strip() == "terminal":
             self._seen_terminal_tool = True
         if not self._should_record_tools():
@@ -1593,6 +1918,9 @@ class CardStreamSession:
         )
         idx = len(self._tool_entries)
         self._tool_entries.append({"tool": tool_name, "preview": preview, "status": "running"})
+        self._tool_offsets.append(len(self.full_text))
+        await self._maybe_open_for_tools()
+        self._maybe_schedule_chips_flush()
         self._active_tools.setdefault(tool_name, []).append(idx)
         await self._maybe_flush_panel()
 
@@ -1609,6 +1937,9 @@ class CardStreamSession:
                 self._tool_entries[idx]["status"] = new_status
         else:
             self._tool_entries.append({"tool": tool_name, "preview": "", "status": new_status})
+            self._tool_offsets.append(len(self.full_text))
+            await self._maybe_open_for_tools()
+        self._maybe_schedule_chips_flush()
         await self._maybe_flush_panel()
 
     async def record_subagent_start(
@@ -1631,9 +1962,12 @@ class CardStreamSession:
         )
         idx = len(self._tool_entries)
         self._tool_entries.append({"tool": label, "preview": preview, "status": "running"})
+        self._tool_offsets.append(len(self.full_text))
         key = (child_id or "").strip() or f"{clean_role}:{idx}"
         self._active_subagents[key] = idx
         self._active_tools.setdefault(label, []).append(idx)
+        await self._maybe_open_for_tools()
+        self._maybe_schedule_chips_flush()
         await self._maybe_flush_panel()
 
     async def record_subagent_stop(
@@ -1691,6 +2025,7 @@ class CardStreamSession:
                 self._tool_entries[idx]["preview"] = f"{existing} ({meta_suffix})" if existing else meta_suffix
         else:
             self._tool_entries.append({"tool": label, "preview": meta_suffix, "status": new_status})
+            self._tool_offsets.append(len(self.full_text))
 
         if is_closed_or_finalizing:
             async with self._card_lock:
@@ -1699,6 +2034,7 @@ class CardStreamSession:
                 elif self.card_id and self.state not in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
                     await self._flush_panel_locked()
             return
+        self._maybe_schedule_chips_flush()
         await self._maybe_flush_panel()
 
     async def _refresh_closed_panel_locked(self, *, budget_override: Optional[int] = None) -> None:
@@ -1793,7 +2129,7 @@ class CardStreamSession:
                 if entry.get("status") == "running":
                     entry["status"] = "error"
             raw_seg = self._current_raw_segment()
-            seg = self._render_body(raw_seg)
+            seg = self._render_with_chips(raw_seg)
             notice_block = f"> [{resolved_reason}]"
             if seg.strip():
                 open_fence = _open_fence_state_at(seg)
@@ -1949,6 +2285,32 @@ class CardStreamSession:
                 return True
         raw_seg = self._current_raw_segment()
         if not raw_seg.strip():
+            # Tool events (or interim narration) may have opened the card before any streamed
+            # prose exists: render chips/interim-only content directly (prose cannot overflow
+            # an empty segment, so no rollover/splitting is needed here).
+            has_visible = bool(self._interim_body_parts) or (
+                self.inline_tool_chips and not self._final_answer_installed and bool(self._tool_entries)
+            )
+            if is_final or not has_visible:
+                return True
+            chips_only = self._render_with_chips("")
+            if not chips_only.strip():
+                return True
+            keep_compact_bar = (
+                not self._status_deleted
+                and self.panel_streaming_mode == "compact"
+                and self._has_live_panel_activity()
+            )
+            if not self._status_deleted and not keep_compact_bar:
+                await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
+            if chips_only != self._last_sent_body:
+                res = await self._put_content_with_recovery(EL_MD_BODY, chips_only)
+                if res == "ok":
+                    self._last_sent_body = chips_only
+                    self._last_body_flush_at = time.monotonic()
+                    self._body_recovery_pending = False
+                elif res == "scheduled" and not self._body_recovery_pending:
+                    self._body_recovery_pending = True
             return True
 
         if not self._status_deleted:
@@ -1965,17 +2327,23 @@ class CardStreamSession:
 
         # Fast path: skip building full card probe & panel serialization when clearly under budget.
         probe: Optional[Callable[[str], dict[str, Any]]] = None
-        head_prepared = self._render_body(raw_seg)
+        head_prepared = self._render_body(raw_seg) if is_final else self._render_with_chips(raw_seg)
         has_panel = self._panel_inserted or self._has_live_panel_activity()
         overhead_bound = (self.panel_max_bytes + 3072) if has_panel else 2048
         body_json_bytes = len(json.dumps(head_prepared, ensure_ascii=False).encode("utf-8"))
-        if body_json_bytes + overhead_bound > self.max_card_bytes:
+        chip_reserve = 0 if is_final else self._chips_budget_reserve()
+        if body_json_bytes + overhead_bound + chip_reserve > self.max_card_bytes:
             probe = self._make_cached_budget_probe()
-            cut, head_prepared, carry_prefix = find_markdown_split_point(
+            cut, split_head, carry_prefix = find_markdown_split_point(
                 raw_seg,
-                max_bytes=self.max_card_bytes,
+                max_bytes=max(1024, self.max_card_bytes - chip_reserve),
                 card_factory=probe,
                 render_fn=self._render_body,
+            )
+            head_prepared = (
+                (self._render_body(raw_seg) if is_final else self._render_with_chips(raw_seg))
+                if cut >= len(raw_seg)
+                else split_head
             )
             if cut < len(raw_seg):
                 return await self._perform_rollover_locked(
@@ -2083,16 +2451,18 @@ class CardStreamSession:
             probe = self._make_cached_budget_probe()
             cut, head_prepared, carry_prefix = find_markdown_split_point(
                 raw_seg,
-                max_bytes=self.max_card_bytes,
+                max_bytes=max(1024, self.max_card_bytes - self._chips_budget_reserve()),
                 card_factory=probe,
                 render_fn=self._render_body,
             )
             if cut >= len(raw_seg):
                 # Dropping _carry_prefix freed enough budget for the entire remaining segment to fit
                 # on the current card — write in place instead of opening an empty continuation card.
-                pre_write_res = await self._put_content_with_recovery(EL_MD_BODY, head_prepared or " ")
+                full_render = head_prepared if is_final else self._render_with_chips(raw_seg)
+                pre_write_res = await self._put_content_with_recovery(EL_MD_BODY, full_render or " ")
                 if pre_write_res == "ok":
-                    self._last_sent_body = head_prepared or " "
+                    self._last_sent_body = full_render or " "
+                    head_prepared = full_render
                     self._last_committed_raw_len = len(raw_seg)
                     self._last_body_flush_at = time.monotonic()
                     return True
@@ -2104,21 +2474,28 @@ class CardStreamSession:
         effective_cut = cut
         effective_carry = carry_prefix
         if not skip_head_write:
+            head_display = (
+                head_prepared
+                if (is_final or not self._chips_active() or pre_write_res is not None)
+                else self._render_with_chips(raw_seg[:cut], compose_interim=False)
+            )
             write_res = (
                 pre_write_res
                 if pre_write_res is not None
-                else await self._put_content_with_recovery(EL_MD_BODY, head_prepared or " ")
+                else await self._put_content_with_recovery(EL_MD_BODY, head_display or " ")
             )
+            if pre_write_res is None and write_res != "rollover":
+                head_prepared = head_display
             if write_res == "fallback":
                 self.state = StreamState.FALLBACK_STATIC
                 return False
             if write_res == "rollover":
                 if self._last_put_failed_code != ERR_STREAM_TIMEOUT_CLOSED:
                     # Server rejected the split chunk with 200860; retry once with a 30% smaller budget.
-                    # Measure the already-rendered chunk without double-escaping; split with a
-                    # splitter feeds RAW markdown to render_fn and RENDERED text to card_factory.
+                    # Measure the already-rendered chunk without double-escaping (splitter
+                    # feeds RAW markdown to render_fn, RENDERED text to card_factory).
                     cur_bytes = measure_card_envelope_bytes(
-                        self._make_cached_budget_probe(render=False)(head_prepared or " ")
+                        self._make_cached_budget_probe(render=False)(head_display or " ")
                     )
                     smaller_max = max(1024, int(cur_bytes * 0.7))
                     cut_r, head_r, carry_r = find_markdown_split_point(
@@ -2127,12 +2504,17 @@ class CardStreamSession:
                         card_factory=self._make_cached_budget_probe(),
                         render_fn=self._render_body,
                     )
-                    retry_res = await self._put_content_with_recovery(EL_MD_BODY, head_r or " ")
+                    head_r_disp = (
+                        head_r
+                        if (is_final or not self._chips_active())
+                        else self._render_with_chips(raw_seg[:cut_r], compose_interim=False)
+                    )
+                    retry_res = await self._put_content_with_recovery(EL_MD_BODY, head_r_disp or " ")
                     if retry_res == "ok":
                         effective_cut = cut_r
                         effective_carry = carry_r
-                        head_prepared = head_r
-                        self._last_sent_body = head_r or " "
+                        head_prepared = head_r_disp
+                        self._last_sent_body = head_r_disp or " "
                         self._last_committed_raw_len = effective_cut
                         if effective_cut >= len(raw_seg) and not effective_carry:
                             # Entire remaining segment landed on the current card — do not open an empty continuation card.
@@ -2196,7 +2578,7 @@ class CardStreamSession:
             # Interim commentary was composed onto the card we just closed; never recompose it
             # on the continuation card — even when the prefix alone exhausted the budget
             # (consumed_from_full == 0), which would otherwise loop until _MAX_ROLLOVER_DEPTH.
-            self._interim_body_parts = []
+            self._clear_interim_body()
         self._carry_prefix = effective_carry
         self._part_index += 1
 
@@ -3779,6 +4161,7 @@ class CardStreamManager:
                 panels_position=getattr(settings, "panels_position", "top"),
                 panel_width=getattr(settings, "panel_width", "full"),
                 card_width_mode=getattr(settings, "card_width_mode", "fill"),
+                inline_tool_chips=getattr(settings, "inline_tool_chips", False),
                 thinking_preview_lines=settings.thinking_preview_lines,
                 fallback_send_fn=_fallback_send,
                 on_card_created=getattr(self._adapter, "remember_message_thread", None),

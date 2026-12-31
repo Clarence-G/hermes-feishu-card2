@@ -273,6 +273,7 @@ class FeishuCard2BehaviorSettings:
     streaming_enabled: bool = True
     show_thinking: bool = True
     show_tool_timeline: bool = True
+    inline_tool_chips: bool = False
     footer_stats: bool = True
     footer_capture_unflagged: bool = True
     throttle_ms: int = DEFAULT_THROTTLE_MS
@@ -337,6 +338,7 @@ def resolve_behavior_settings(
         streaming_enabled=parse_bool(reader("streaming_enabled", True), True),
         show_thinking=parse_bool(reader("show_thinking", True), True),
         show_tool_timeline=parse_bool(reader("show_tool_timeline", True), True),
+        inline_tool_chips=parse_bool(reader("inline_tool_chips", False), False),
         footer_stats=parse_bool(reader("footer_stats", True), True),
         footer_capture_unflagged=parse_bool(reader("footer_capture_unflagged", True), True),
         throttle_ms=parse_int(reader("throttle_ms", DEFAULT_THROTTLE_MS), DEFAULT_THROTTLE_MS, min_value=50, max_value=2000),
