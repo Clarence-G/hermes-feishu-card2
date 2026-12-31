@@ -57,7 +57,7 @@ hermes gateway setup
    - `im:message.reactions:write_only` (optional; enables `Typing` / `CrossMark` processing-status reactions)
    - `im:resource` (inbound/outbound images, files, audio, and video)
    - `im:chat:readonly` (chat metadata & `chat_mode` resolution)
-  - `im:chat.members:read` (optional): for **authorized senders in group chats only** (never DMs, never before mention/allowlist gating), call `GET /open-apis/im/v1/chats/:chat_id/members` at most once per chat per `user_names_ttl_seconds` (single-flight, with per-chat failure cooldown) to resolve human display names for shared-session `[sender]` labels. Missing scope fails open with `unknown:<id>` labels. Never calls the contact API. Display names are presentation-only; authorization always keys on `open_id`.
+   - `im:chat.members:read` (optional): for **authorized senders in group chats only** (never DMs, never before mention/allowlist gating), call `GET /open-apis/im/v1/chats/:chat_id/members` at most once per chat per `user_names_ttl_seconds` (single-flight, with per-chat failure cooldown) to resolve human display names for shared-session `[sender]` labels. Names (and known group membership) also feed a strictly **chat-scoped** `@name` → `open_id` resolver (DMs and unknown chats resolve to empty; never falls back across chats). Missing scope fails open with `unknown:<id>` labels. Never calls the contact API. Display names are presentation-only; authorization always keys on `open_id`.
    - `cardkit:card:write`, `cardkit:card:read` (required for CardKit v1 streaming cards)
 3. Under **Events & Callbacks**, choose **Receive events via persistent WebSocket connection**:
    - Event subscription: `im.message.receive_v1`
@@ -281,7 +281,7 @@ FEISHU_E2E_CHAT_ID=oc_xxx \
    - **只读权限（Read Scopes）**：
      - `im:message:readonly`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`：接收单聊与群 `@机器人` 消息；**仅对通过白名单鉴权的发送者**调用 `GET /open-apis/im/v1/messages/:message_id` 拉取引用回复原文、展开 `merge_forward` 合并转发记录与回填独立 Card 2.0 存根（未鉴权用户不触发任何外发 REST 读取）。
      - `im:chat:readonly`：仅调用 `GET /open-apis/im/v1/chats/:chat_id` 获取群名称与 `chat_mode`（区分单聊/群聊/话题群），绝不拉取无关群历史。
-     - `im:chat.members:read`（可选）：**仅对通过门禁与白名单鉴权的群聊发送者**（单聊不调用、门禁前不调用），按 `user_names_ttl_seconds` 缓存拉取 `GET /open-apis/im/v1/chats/:chat_id/members`（单飞防惊群；失败按冷却重试；>300 人群按 ≤300s TTL 刷新；首条消息若拉取超时将以 `unknown:<id>` 诚实标注，后续消息命中缓存），用于共享会话 `[发送者]` 标签；未开通时降级为 `unknown:<id>`（记 WARNING 日志）。不调用通讯录接口。显示名仅用于展示，身份与鉴权一律以 `open_id` 为准。
+     - `im:chat.members:read`（可选）：**仅对通过门禁与白名单鉴权的群聊发送者**（单聊不调用、门禁前不调用），按 `user_names_ttl_seconds` 缓存拉取 `GET /open-apis/im/v1/chats/:chat_id/members`（单飞防惊群；失败按冷却重试；>300 人群按 ≤300s TTL 刷新；首条消息若拉取超时将以 `unknown:<id>` 诚实标注，后续消息命中缓存），用于共享会话 `[发送者]` 标签；姓名与已知群成员归属同时仅按**群作用域**用于 `@名字` → `open_id` 解析（单聊与未知群返回空，不跨群回退）。未开通时降级为 `unknown:<id>`（记 WARNING 日志）。不调用通讯录接口。显示名仅用于展示，身份与鉴权一律以 `open_id` 为准。
      - `cardkit:card:read`：配合 CardKit v1 流式卡片状态读取与校验。
    - **写入与媒体权限（Write / Media Scopes）**：
      - `im:message`、`im:message:send_as_bot`：发送、回复、更新与撤回机器人消息。

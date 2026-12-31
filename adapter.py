@@ -648,10 +648,14 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         # open_id -> (name, fetched_at), chat_id -> last successful roster fetch,
         # chat_id -> (failed_at, cooldown_s) per-chat failure backoff, and per-chat single-flight tasks.
         self._user_names: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        # Bounded LRU of group chat_id -> known member open_ids (populated from roster fetches,
+        # inbound authorized messages, and harvested mentions) for chat-scoped mention resolution.
+        self._chat_member_ids: OrderedDict[str, set[str]] = OrderedDict()
         self._chat_members_fetched: OrderedDict[str, float] = OrderedDict()
         self._chat_members_failed: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self._chat_members_inflight: dict[str, Any] = {}
         self._max_user_name_cache = 2048
+        self._max_chat_members_per_chat = 512
         # Bounded LRU cache mapping chat_id -> normalized chat_type ("dm" | "group" | "forum").
         # Feishu DM and group chat_ids both start with "oc_", so prefix matching is invalid.
         self._chat_types: OrderedDict[str, str] = OrderedDict()
@@ -820,6 +824,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self._cache_lock = threading.RLock()
         if not hasattr(self, "_user_names"):
             self._user_names = OrderedDict()
+        if not hasattr(self, "_chat_member_ids"):
+            self._chat_member_ids = OrderedDict()
         if not hasattr(self, "_chat_members_fetched"):
             self._chat_members_fetched = OrderedDict()
         if not hasattr(self, "_chat_members_failed"):
@@ -828,6 +834,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self._chat_members_inflight = {}
         if not hasattr(self, "_max_user_name_cache"):
             self._max_user_name_cache = 2048
+        if not hasattr(self, "_max_chat_members_per_chat"):
+            self._max_chat_members_per_chat = 512
         if not hasattr(self, "_max_chat_type_cache"):
             self._max_chat_type_cache = 2048
 
@@ -843,7 +851,46 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         ).strip()
         return cleaned[:64]
 
-    def remember_user_name(self, open_id: Optional[str], name: Optional[str]) -> None:
+    def _is_dm_chat_for_mentions(self, chat_id: str) -> bool:
+        """True when ``chat_id`` is definitely a 1:1 DM (``ou_`` target or cached DM chat_type)."""
+        cid = str(chat_id or "").strip()
+        if not cid:
+            return True
+        if cid.startswith("ou_"):
+            return True
+        chat_types = getattr(self, "_chat_types", None)
+        if chat_types:
+            with self._cache_lock:
+                if chat_types.get(cid) == "dm":
+                    return True
+        return False
+
+    def _record_chat_member(self, chat_id: Optional[str], open_id: Optional[str]) -> None:
+        """Track ``open_id`` as a known member of group ``chat_id`` (bounded LRU of chats)."""
+        cid = str(chat_id or "").strip()
+        oid = str(open_id or "").strip()
+        if not cid.startswith("oc_") or not _OU_ID_FULL_RE.fullmatch(oid):
+            return
+        if self._bot_open_id and oid == self._bot_open_id:
+            return
+        self._ensure_name_caches()
+        if self._is_dm_chat_for_mentions(cid):
+            return
+        cap = self._max_chat_members_per_chat
+        with self._cache_lock:
+            members = self._chat_member_ids.get(cid)
+            if members is None:
+                members = set()
+                self._chat_member_ids[cid] = members
+            self._chat_member_ids.move_to_end(cid)
+            if oid in members or len(members) < cap:
+                members.add(oid)
+            while len(self._chat_member_ids) > self._max_user_name_cache:
+                self._chat_member_ids.popitem(last=False)
+
+    def remember_user_name(
+        self, open_id: Optional[str], name: Optional[str], *, chat_id: Optional[str] = None
+    ) -> None:
         """Cache an ``open_id -> display name`` pair (e.g. harvested free from message mentions)."""
         oid = str(open_id or "").strip()
         nm = self._sanitize_display_name(name)
@@ -857,21 +904,53 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self._user_names.move_to_end(oid)
             while len(self._user_names) > self._max_user_name_cache:
                 self._user_names.popitem(last=False)
+        if chat_id:
+            self._record_chat_member(chat_id, oid)
 
-    def mention_snapshot(self) -> Callable[[str], Optional[str]]:
+    def mention_snapshot(self, chat_id: Optional[str] = None) -> Callable[[str], Optional[str]]:
         """Build an O(1) ``name -> open_id`` lookup snapshot for one render/flush pass.
 
         Avoids re-reading ``behavior_settings`` and scanning the 2048-entry LRU under lock for
-        every ``@`` candidate during markdown rendering. Ambiguous names map to ``None``.
+        every ``@`` candidate during markdown rendering. Ambiguous names (two members with the
+        same sanitized name) map to ``None``; ambiguity is evaluated per scope, so same-named
+        members in different chats still resolve inside their own chat.
+
+        Scope rules:
+        - ``chat_id`` given (group/forum): only open_ids known to belong to that chat (via roster
+          fetch, authorized inbound messages, or harvested mentions there) are eligible; static
+          ``user_names`` config entries override cache entries for members of that chat only.
+        - ``chat_id`` empty/omitted, a DM/p2p chat (``ou_`` target or cached ``dm`` chat_type), or
+          a chat with no known members: returns an empty lookup (no global fallback) when
+          ``chat_id`` is passed. Passing ``chat_id=None`` explicitly keeps the legacy
+          process-wide snapshot for internal helpers such as :meth:`open_id_for_name`.
         """
+        scoped = chat_id is not None
+        cid = str(chat_id or "").strip()
+        if scoped and (not cid or self._is_dm_chat_for_mentions(cid)):
+            return lambda _name: None
+
         settings = self.behavior_settings
         bot_oid = self._bot_open_id or ""
         table: dict[str, Optional[str]] = {}
         ambiguous: set[str] = set()
+        allowed_oids: Optional[set[str]] = None
+        ttl = self._name_ttl()
+        now = time.monotonic()
+        self._ensure_name_caches()
+        if scoped:
+            with self._cache_lock:
+                members = self._chat_member_ids.get(cid)
+                if members:
+                    self._chat_member_ids.move_to_end(cid)
+                    allowed_oids = set(members)
+            if not allowed_oids:
+                return lambda _name: None
 
         def _add(oid: str, raw_name: Any) -> None:
             oid_s = str(oid or "").strip()
             if not _OU_ID_FULL_RE.fullmatch(oid_s) or (bot_oid and oid_s == bot_oid):
+                return
+            if allowed_oids is not None and oid_s not in allowed_oids:
                 return
             nm = self._sanitize_display_name(raw_name)
             if not nm or nm in ambiguous:
@@ -882,31 +961,31 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             else:
                 table[nm] = oid_s
 
-        ttl = self._name_ttl()
-        now = time.monotonic()
-        self._ensure_name_caches()
         with self._cache_lock:
             for oid, (nm, ts) in self._user_names.items():
                 if (now - ts) <= ttl:
                     _add(oid, nm)
-        # Static config overrides cache entries.
+        # Static config overrides cache entries (within scope when chat-scoped).
         for oid, nm in (getattr(settings, "user_names", None) or {}).items():
+            oid_s = str(oid)
+            if allowed_oids is not None and oid_s not in allowed_oids:
+                continue
             nm_s = self._sanitize_display_name(nm)
             if nm_s:
                 ambiguous.discard(nm_s)
-                if _OU_ID_FULL_RE.fullmatch(str(oid)) and str(oid) != bot_oid:
-                    table[nm_s] = str(oid)
+                if _OU_ID_FULL_RE.fullmatch(oid_s) and oid_s != bot_oid:
+                    table[nm_s] = oid_s
 
         def _lookup(name: str) -> Optional[str]:
             return table.get(self._sanitize_display_name(name))
 
         return _lookup
 
-    def open_id_for_name(self, name: Optional[str]) -> Optional[str]:
+    def open_id_for_name(self, name: Optional[str], *, chat_id: Optional[str] = None) -> Optional[str]:
         """Reverse lookup ``display name -> open_id`` (static map first, then cache; unique only)."""
-        return self.mention_snapshot()(str(name or ""))
+        return self.mention_snapshot(chat_id)(str(name or ""))
 
-    def _harvest_mention_names(self, mentions: Any) -> None:
+    def _harvest_mention_names(self, mentions: Any, *, chat_id: Optional[str] = None) -> None:
         """Learn ``open_id -> name`` pairs carried for free inside an inbound event's mentions."""
         if not getattr(self.behavior_settings, "resolve_user_names", True):
             return
@@ -916,7 +995,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if not oid and isinstance(m, dict):
                 oid = (m.get("id") or {}).get("open_id") if isinstance(m.get("id"), dict) else None
             nm = getattr(m, "name", None) if not isinstance(m, dict) else m.get("name")
-            self.remember_user_name(oid, nm)
+            self.remember_user_name(oid, nm, chat_id=chat_id)
 
     def _name_ttl(self) -> float:
         return float(getattr(self.behavior_settings, "user_names_ttl_seconds", 3600) or 3600)
@@ -980,7 +1059,13 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if task is None:
             task = asyncio.ensure_future(self._fetch_roster(chat_id))
             self._chat_members_inflight[chat_id] = task
-            task.add_done_callback(lambda _t, c=chat_id: self._chat_members_inflight.pop(c, None))
+
+            def _clear_inflight(_t: Any, c: str = chat_id) -> None:
+                # Guard against clearing a newer task registered after reconnect/clear.
+                if self._chat_members_inflight.get(c) is _t:
+                    self._chat_members_inflight.pop(c, None)
+
+            task.add_done_callback(_clear_inflight)
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=3.0)
         except Exception as exc:  # noqa: BLE001 - name lookup must never break inbound
@@ -993,8 +1078,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if res is None or not getattr(res, "ok", False):
                 code = getattr(res, "code", None)
                 msg = getattr(res, "msg", "")
-                # Permission errors (missing im:chat.members:read) cool down longer than 5xx.
-                cooldown = 1800.0 if code in (99991672, 99991663) else 120.0
+                # Permission errors (missing scope 99991672 / no access 99991679) cool down longer;
+                # 99991663 is an expired/invalid tenant token (transient) and uses the short cooldown.
+                cooldown = 1800.0 if code in (99991672, 99991679) else 120.0
                 logger.warning(
                     "[feishu_card2] get_chat_members(%s) failed code=%s msg=%s (cooldown=%ss)",
                     chat_id, code, msg, int(cooldown),
@@ -1004,7 +1090,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             data = res.data if isinstance(res.data, dict) else {}
             for item in (data.get("items") or []):
                 if isinstance(item, dict):
-                    self.remember_user_name(item.get("member_id"), item.get("name"))
+                    self.remember_user_name(item.get("member_id"), item.get("name"), chat_id=chat_id)
             self._mark_roster_ok(chat_id, truncated=bool(data.get("truncated")))
         except asyncio.CancelledError:
             raise
@@ -2325,25 +2411,18 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         mentions = getattr(message, "mentions", None) or []
         settings = self.behavior_settings
         mention_free_ids = set(parse_csv_list(getattr(settings, "mention_free_chat_ids", "")))
-        # Pure in-memory, zero-API harvest before mention gating, restricted to allowlisted group
-        # chats (supports "*" wildcard): any message in an allowed group that @s a user or bot
-        # teaches us their display name even when it does not @ this bot, without letting
-        # arbitrary non-allowlisted chats write the shared cache.
-        _creds = self._admission_credentials()
-        _allowed_group_chats = set(getattr(_creds, "group_allowed_chats", None) or ())
-        _allowed_users = set(getattr(_creds, "allowed_users", None) or ())
-        # Align with inbound admission: if a group allowlist exists the chat must be in it;
-        # otherwise (e.g. users-only config) harvest for authorized senders too, so bot/user
-        # names still get learned without any API call.
-        _group_scope_ok = (not _allowed_group_chats) or ("*" in _allowed_group_chats or chat_id in _allowed_group_chats)
-        _sender_authorized = (
-            not _allowed_users
-            or "*" in _allowed_users
-            or sender_open_id in _allowed_users
-            or bool(getattr(_creds, "allow_all_users", False))
-        )
-        if is_group and _group_scope_ok and _sender_authorized and (_allowed_group_chats or _allowed_users or getattr(_creds, "allow_all_users", False)):
-            self._harvest_mention_names(mentions)
+        # Pure in-memory, zero-REST harvest before mention gating: any authorized message in an
+        # admitted group that @s a user or bot teaches us their display name even when it does
+        # not @ this bot. Reuse the single inbound authorization check (local only, includes
+        # allow_all_users DM-only group gating, GATEWAY_ALLOWED_USERS and pairing) so
+        # unauthorized groups/senders can never poison the shared name or membership caches.
+        if is_group and self._is_inbound_fetch_authorized(
+            sender_open_id=sender_open_id,
+            chat_type=chat_type,
+            chat_id=chat_id,
+            thread_id=thread_id,
+        ):
+            self._harvest_mention_names(mentions, chat_id=chat_id)
         need_mention = settings.require_mention_in_group and (chat_id not in mention_free_ids)
         if is_group and need_mention:
             if not self._bot_open_id and mentions:
@@ -2446,6 +2525,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
 
         if fetch_allowed:
             self.remember_chat_type(chat_id, chat_type)
+            if is_group:
+                self._record_chat_member(chat_id, sender_open_id)
             self.remember_message_thread(message_id, thread_id)
             if thread_id and str(thread_id).startswith("om_"):
                 # Also index root/parent so stream frames resolve via lookup_thread_for_reply.

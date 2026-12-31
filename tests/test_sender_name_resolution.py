@@ -10,11 +10,7 @@ import test_adapter_e2e_mock as _e2e  # noqa: E402
 
 from gateway.config import PlatformConfig  # noqa: E402
 from hermes_feishu_card2.adapter import FeishuCard2Adapter  # noqa: E402
-from hermes_feishu_card2.transport import FeishuApiResult  # noqa: E402
-
-"""RED/GREEN: cached, low-permission sender display-name resolution on inbound messages."""
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hermes_feishu_card2.transport import FeishuApiResult, FeishuTransport  # noqa: E402
 
 MockE2ETransport = _e2e.MockE2ETransport
 
@@ -377,4 +373,205 @@ class TestRound2ReviewRegressions(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPR31Rework(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        clear_hermes_session_env(self)
+
+    def _adapter(self, tr=None, extra=None, plugin_cfg=None, connect=False):
+        base = {
+            "app_id": "cli_nm",
+            "app_secret": "sec_nm",
+            "allowed_users": ["ou_owner", "ou_alice"],
+            "group_allowed_chats": ["oc_a", "oc_b"],
+        }
+        base.update(extra or {})
+        cfg = {"throttle_ms": 0, **(plugin_cfg or {})}
+        adapter = FeishuCard2Adapter(
+            PlatformConfig(enabled=True, extra=base),
+            get_plugin_config=lambda k, d=None: cfg.get(k, d),
+            transport=tr if tr is not None else _TransportWithNames(),
+        )
+        adapter._acquire_platform_lock = MagicMock(return_value=True)
+        adapter._release_platform_lock = MagicMock()
+        adapter.handle_message = AsyncMock()
+        return adapter
+
+    async def test_allow_all_users_does_not_bypass_harvest_authz(self):
+        """allow_all_users is DM-only: unauthorized groups/senders must not poison caches."""
+        tr = _TransportWithNames()
+        adapter = self._adapter(
+            tr,
+            extra={
+                "allow_all_users": True,
+                "allowed_users": ["ou_alice"],
+                "group_allowed_chats": ["oc_a"],
+                "require_mention_in_group": False,
+            },
+        )
+        await adapter.connect()
+        try:
+            for cid, sender in (("oc_unlisted", "ou_alice"), ("oc_a", "ou_stranger"), ("oc_unlisted", "ou_stranger")):
+                msg = _inbound(cid, sender, f"om_e_{cid}_{sender}", '{"text":"hi"}',
+                               mentions=[_mention("ou_fakeboss", "FakeBoss", key="@_user_2")])
+                await adapter._on_ws_message(msg)
+            self.assertIsNone(adapter.open_id_for_name("FakeBoss"))
+            self.assertIsNone(adapter.mention_snapshot("oc_unlisted")("FakeBoss"))
+            self.assertNotIn("ou_fakeboss", adapter._user_names)
+            self.assertEqual(tr.member_calls, 0)
+            # An authorized sender in an allowed group still harvests before mention gating.
+            msg = _inbound("oc_a", "ou_alice", "om_ok", '{"text":"hi"}',
+                           mentions=[_mention("ou_real", "RealUser", key="@_user_2")])
+            msg.event.message.mentions = [_mention("ou_real", "RealUser", key="@_user_2")]
+            await adapter._on_ws_message(msg)
+            self.assertEqual(adapter.mention_snapshot("oc_a")("RealUser"), "ou_real")
+        finally:
+            await adapter.disconnect()
+
+    async def test_chat_scoped_snapshot_isolation_dm_and_unknown(self):
+        tr = _TransportWithNames(members=[
+            {"member_id": "ou_alice", "name": "Alice"},
+            {"member_id": "ou_zhanga", "name": "张三"},
+            {"member_id": "ou_zhangb", "name": "张三"},
+            {"member_id": "ou_dup1", "name": "Lily"},
+            {"member_id": "ou_dup2", "name": "Lily"},
+        ])
+        adapter = self._adapter(tr)
+        # Chat A learns Alice + zhanga; chat B learns zhangb (different people, same name).
+        adapter.remember_user_name("ou_alice", "Alice", chat_id="oc_a")
+        adapter.remember_user_name("ou_zhanga", "张三", chat_id="oc_a")
+        adapter.remember_user_name("ou_zhangb", "张三", chat_id="oc_b")
+        # Cross-chat isolation
+        snap_a = adapter.mention_snapshot("oc_a")
+        snap_b = adapter.mention_snapshot("oc_b")
+        self.assertEqual(snap_a("Alice"), "ou_alice")
+        self.assertIsNone(snap_b("Alice"), "chat A member must not leak into chat B")
+        self.assertIsNone(adapter.mention_snapshot("oc_unknown")("Alice"), "no global fallback")
+        self.assertIsNone(adapter.mention_snapshot("")("Alice"))
+        # Cross-chat same name resolves per chat
+        self.assertEqual(snap_a("张三"), "ou_zhanga")
+        self.assertEqual(snap_b("张三"), "ou_zhangb")
+        # Same-chat collision is skipped (chat B), other chats unaffected
+        adapter.remember_user_name("ou_dup1", "Lily", chat_id="oc_b")
+        adapter.remember_user_name("ou_dup2", "Lily", chat_id="oc_b")
+        adapter.remember_user_name("ou_lilya", "Lily", chat_id="oc_a")
+        self.assertIsNone(adapter.mention_snapshot("oc_b")("Lily"))
+        self.assertEqual(adapter.mention_snapshot("oc_a")("Lily"), "ou_lilya")
+        # DM exclusion: ou_ targets and cached dm chat_ids resolve to empty
+        self.assertIsNone(adapter.mention_snapshot("ou_alice")("Alice"))
+        adapter.remember_chat_type("oc_dm", "p2p")
+        adapter._chat_member_ids["oc_dm"] = {"ou_alice"}
+        self.assertIsNone(adapter.mention_snapshot("oc_dm")("Alice"))
+        # Legacy global snapshot (chat_id=None) would see 张三/Lily as ambiguous; per-chat resolves
+        self.assertIsNone(adapter.mention_snapshot(None)("张三"))
+        # Static config override only applies to members of that chat
+        adapter._get_plugin_config = lambda k, d=None: {"throttle_ms": 0, "user_names": {"ou_outsider": "Boss", "ou_alice": "AlicePro"}}.get(k, d)
+        self.assertEqual(adapter.mention_snapshot("oc_a")("AlicePro"), "ou_alice")
+        self.assertIsNone(adapter.mention_snapshot("oc_a")("Boss"))
+
+    async def test_roster_and_inbound_sender_populate_membership(self):
+        tr = _TransportWithNames(members=[{"member_id": "ou_bob", "name": "Bob"}])
+        adapter = self._adapter(tr)
+        await adapter.connect()
+        try:
+            await adapter._on_ws_message(_inbound("oc_a", "ou_alice", "om_m1", '{"text":"hi"}'))
+            self.assertEqual(adapter.mention_snapshot("oc_a")("Bob"), "ou_bob")
+            self.assertIsNone(adapter.mention_snapshot("oc_b")("Bob"))
+            # Inbound authorized sender is recorded as a member even when their name came from roster
+            self.assertIn("ou_alice", adapter._chat_member_ids["oc_a"])
+            # DM senders are never recorded into membership
+            dm = _inbound("oc_dm_x", "ou_alice", "om_dm", '{"text":"hi"}')
+            dm.event.message.chat_type = "p2p"
+            dm.event.message.mentions = []
+            await adapter._on_ws_message(dm)
+            self.assertNotIn("oc_dm_x", adapter._chat_member_ids)
+        finally:
+            await adapter.disconnect()
+
+    def test_membership_bounded_eviction(self):
+        adapter = self._adapter()
+        adapter._max_user_name_cache = 3
+        for i in range(5):
+            adapter.remember_user_name(f"ou_u{i}", f"U{i}", chat_id=f"oc_{i}")
+        self.assertEqual(list(adapter._chat_member_ids.keys()), ["oc_2", "oc_3", "oc_4"])
+        self.assertIsNone(adapter.mention_snapshot("oc_0")("U0"))
+        self.assertEqual(adapter.mention_snapshot("oc_4")("U4"), "ou_u4")
+        # Per-chat cap
+        adapter._max_chat_members_per_chat = 2
+        for i in range(4):
+            adapter.remember_user_name(f"ou_c{i}", f"C{i}", chat_id="oc_cap")
+        self.assertEqual(len(adapter._chat_member_ids["oc_cap"]), 2)
+        adapter.remember_user_name("ou_c0", "C0", chat_id="oc_cap")  # already present -> kept
+        self.assertEqual(adapter.mention_snapshot("oc_cap")("C0"), "ou_c0")
+
+    async def test_cooldown_codes_treat_token_error_as_transient(self):
+        for code, expected in ((99991672, 1800.0), (99991679, 1800.0), (99991663, 120.0), (500, 120.0)):
+            tr = _TransportWithNames()
+            tr.get_chat_members = AsyncMock(return_value=FeishuApiResult(ok=False, code=code, msg="err"))
+            adapter = self._adapter(tr)
+            await adapter._fetch_roster("oc_a")
+            self.assertEqual(adapter._chat_members_failed["oc_a"][1], expected, code)
+
+    async def test_inflight_done_callback_does_not_drop_newer_task(self):
+        import asyncio as _aio
+
+        adapter = self._adapter()
+        gate = _aio.Event()
+        calls = []
+
+        async def _slow(cid):
+            calls.append(cid)
+            await gate.wait()
+
+        adapter._fetch_roster = _slow
+        t = _aio.ensure_future(adapter._fetch_roster_once("oc_a"))
+        await _aio.sleep(0)
+        # Simulate reconnect/clear + a newer inflight task registered for the same chat
+        adapter._chat_members_inflight.clear()
+        newer = _aio.ensure_future(adapter._fetch_roster("oc_a"))
+        adapter._chat_members_inflight["oc_a"] = newer
+        gate.set()
+        await t
+        await newer
+        await _aio.sleep(0)
+        self.assertIs(adapter._chat_members_inflight.get("oc_a"), newer)
+        adapter._chat_members_inflight.clear()
+
+    async def test_transport_get_chat_members_pagination_and_truncation(self):
+        tr = FeishuTransport("cli_t", "sec_t")
+        pages = [
+            FeishuApiResult(ok=True, code=0, data={"items": [{"member_id": "ou_1", "name": "A"}], "has_more": True, "page_token": "p2"}),
+            FeishuApiResult(ok=True, code=0, data={"items": [{"member_id": "ou_2", "name": "B"}, "bad"], "has_more": False}),
+        ]
+        seen = []
+
+        async def _req(method, path, *, paths=None, queries=None, **kw):
+            seen.append(dict(queries or ()))
+            return pages[len(seen) - 1]
+
+        tr.request_json = _req
+        res = await tr.get_chat_members("oc_g", max_pages=3)
+        self.assertTrue(res.ok)
+        self.assertEqual([x["member_id"] for x in res.data["items"]], ["ou_1", "ou_2"])
+        self.assertFalse(res.data["truncated"])
+        self.assertNotIn("page_token", seen[0])
+        self.assertEqual(seen[1]["page_token"], "p2")
+
+        # Truncated when max_pages is exhausted while has_more stays true
+        tr2 = FeishuTransport("cli_t2", "sec_t2")
+        tr2.request_json = AsyncMock(return_value=FeishuApiResult(
+            ok=True, code=0, data={"items": [{"member_id": "ou_x", "name": "X"}], "has_more": True, "page_token": "n"}
+        ))
+        res2 = await tr2.get_chat_members("oc_g", max_pages=2)
+        self.assertEqual(len(res2.data["items"]), 2)
+        self.assertTrue(res2.data["truncated"])
+
+        # Error result is propagated
+        tr3 = FeishuTransport("cli_t3", "sec_t3")
+        tr3.request_json = AsyncMock(return_value=FeishuApiResult(ok=False, code=99991672, msg="no scope"))
+        res3 = await tr3.get_chat_members("oc_g")
+        self.assertFalse(res3.ok)
+        self.assertEqual(res3.code, 99991672)
+
 
